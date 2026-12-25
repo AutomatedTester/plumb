@@ -28,6 +28,8 @@ var __spulIdle = (() => {
     MOVING_MS: () => MOVING_MS,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
+    TASK_CHECKS: () => TASK_CHECKS,
+    TASK_CHECK_MS: () => TASK_CHECK_MS,
     TASK_HOPS: () => TASK_HOPS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
@@ -250,6 +252,7 @@ var __spulIdle = (() => {
   }
   var TASK_HOPS = 1e3;
   var TASK_CHECK_MS = 500;
+  var TASK_CHECKS = 8;
   function trackTasks(win, tracker, setTimeout) {
     const Native = win.MessageChannel;
     if (!Native) return;
@@ -257,62 +260,98 @@ var __spulIdle = (() => {
     if (probe.MessageChannel) return;
     probe.MessageChannel = Native;
     const task = taskQueue(win);
-    const trackPosts = (from, to) => {
-      let tracked = true;
-      let onTheirWay = 0;
-      let inARow = 0;
-      let arrived = 0;
-      let end;
-      const finish = () => {
-        end?.();
-        end = void 0;
-        onTheirWay = 0;
-        inARow = 0;
-      };
-      let looking = false;
-      const look = (before, quiet) => {
-        looking = true;
-        setTimeout(() => {
-          looking = false;
-          if (!end) return;
-          const still = arrived === before;
-          if (still && quiet) {
-            tracked = false;
-            finish();
-          } else look(arrived, still);
-        }, TASK_CHECK_MS);
-      };
-      const post = from.postMessage;
-      from.postMessage = (...args) => {
-        post.apply(from, args);
-        if (!tracked) return;
-        onTheirWay++;
-        if (end) return;
-        end = tracker.begin("task");
-        if (!looking) look(arrived, false);
-      };
-      to.addEventListener("message", () => {
-        if (!end) return;
-        onTheirWay--;
-        arrived++;
-        if (++inARow >= TASK_HOPS) {
-          tracked = false;
-          finish();
-        } else if (onTheirWay === 0) {
-          task(() => {
-            if (onTheirWay === 0) finish();
-          });
+    const waiting = /* @__PURE__ */ new Set();
+    let end;
+    let background = false;
+    let hops = 0;
+    let checks = 0;
+    let arrivedSincePost = false;
+    let looking = false;
+    const letGo = () => {
+      end?.();
+      end = void 0;
+    };
+    const done = (posts) => {
+      posts.onTheirWay = 0;
+      if (!waiting.delete(posts) || waiting.size > 0) return;
+      letGo();
+      background = false;
+      hops = 0;
+      checks = 0;
+    };
+    const look = () => {
+      looking = true;
+      setTimeout(() => {
+        looking = false;
+        for (const posts of [...waiting]) {
+          if (posts.overdue && !posts.arrived) {
+            posts.lost = true;
+            done(posts);
+          }
+          posts.overdue = !posts.arrived;
+          posts.arrived = false;
         }
+        if (waiting.size === 0) return;
+        if (++checks >= TASK_CHECKS) background = true;
+        if (background) letGo();
+        look();
+      }, TASK_CHECK_MS);
+    };
+    const posted = (posts) => {
+      posts.onTheirWay++;
+      if (!waiting.has(posts)) {
+        waiting.add(posts);
+        posts.arrived = posts.overdue = false;
+      }
+      if (arrivedSincePost && ++hops >= TASK_HOPS) background = true;
+      arrivedSincePost = false;
+      if (background) letGo();
+      else end ??= tracker.begin("task");
+      if (!looking) look();
+    };
+    const arrived = (posts) => {
+      posts.lost = false;
+      if (!waiting.has(posts)) return;
+      posts.arrived = arrivedSincePost = true;
+      if (--posts.onTheirWay > 0) return;
+      posts.onTheirWay = 0;
+      task(() => {
+        if (posts.onTheirWay === 0) done(posts);
       });
-      win.addEventListener("pageshow", (e) => {
-        if (e?.persisted) finish();
-      });
+    };
+    win.addEventListener("pageshow", (e) => {
+      if (e?.persisted) [...waiting].forEach(done);
+    });
+    const replace = (port, name, then) => {
+      const native = port[name];
+      const value = {
+        [name](...args) {
+          native.apply(port, args);
+          then();
+        }
+      }[name];
+      Object.defineProperty(port, name, { value, configurable: true, writable: true });
     };
     win.MessageChannel = new Proxy(Native, {
       construct(target, args, newTarget) {
         const channel = Reflect.construct(target, args, newTarget);
-        trackPosts(channel.port1, channel.port2);
-        trackPosts(channel.port2, channel.port1);
+        const { port1, port2 } = channel;
+        let closed = false;
+        for (const [from, to] of [[port1, port2], [port2, port1]]) {
+          const posts = { onTheirWay: 0, arrived: false, overdue: false, lost: false };
+          let started = false;
+          replace(from, "postMessage", () => {
+            if (!closed && !posts.lost && (started || to.onmessage)) posted(posts);
+          });
+          replace(to, "start", () => started = true);
+          for (const port of [from, to]) {
+            replace(port, "close", () => {
+              closed = true;
+              done(posts);
+            });
+          }
+          to.addEventListener("message", () => arrived(posts));
+        }
         return channel;
       }
     });
