@@ -85,6 +85,10 @@ const STILL: Duration = Duration::from_millis(100);
 /// request is more likely at work that no probe reports (a file, a child
 /// process, a long computation) than waiting for a timer set before it.
 /// Work of that kind that takes longer than this is taken for waiting.
+///
+/// Also how long the rest must stand still before a `reorder` that holds
+/// fewer answers than its window lets one go: no probe says that a thread
+/// is about to make the call it lacks.
 const STILL_UNSURE: Duration = Duration::from_secs(3);
 
 /// How long a request already answered has to say so.
@@ -630,7 +634,8 @@ impl Live {
 
     /// Waits until the slice is idle, or waits for nothing but the clock.
     /// Each answer a `reorder` holds goes out on the way, one at a time,
-    /// whenever the rest has settled.
+    /// whenever the rest has settled. One that holds fewer than its window
+    /// has the rest stand still for longer first.
     pub(crate) async fn settle(&self) -> EngineResult<()> {
         self.settle_for(false).await
     }
@@ -638,7 +643,7 @@ impl Live {
     /// `turn` is for a page's request that waits to go: see
     /// [`Live::under_way`].
     async fn settle_for(&self, turn: bool) -> EngineResult<()> {
-        let deadline = tokio::time::Instant::now() + self.settle_within;
+        let mut deadline = tokio::time::Instant::now() + self.settle_within;
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
         loop {
             // Seen from here on: any later change wakes the waits below.
@@ -668,7 +673,9 @@ impl Live {
             let asked = tokio::time::timeout_at(deadline, self.hub.now(&self.session)).await;
             let states =
                 asked.map_err(|_| internal("the services' probes stopped answering"))??;
+            let short = self.gate.reorder_short();
             let still = match standing {
+                Standing::Waiting if short && !turn => STILL_UNSURE,
                 Standing::Waiting if was_still => Duration::ZERO,
                 Standing::Waiting if self.timers_set(&states, turn) => STILL,
                 Standing::Waiting => STILL_UNSURE,
@@ -678,15 +685,15 @@ impl Live {
                 continue;
             }
             self.reports.drain();
-            if let Ok(log) = std::env::var("TRY_LOG") {
-                use std::io::Write;
-                let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
-                let (busy, calls) = self.under_way(turn);
-                let held = calls.iter().map(|c| format!("{}{}", c.url, if c.held.is_some() { " held" } else { "" }));
-                let mut f = std::fs::OpenOptions::new().append(true).create(true).open(log).unwrap();
-                writeln!(f, "{ms} settled after {still:?}: calls {:?}, work {:?}", held.collect::<Vec<_>>(), busy.iter().map(|(s, w)| format!("{s} {:?} {}", w.kind, w.id)).collect::<Vec<_>>()).unwrap();
+            // The request whose turn it is may lead to the call one lacks.
+            if turn && short {
+                return Ok(());
             }
             if self.gate.release_reordered() {
+                // Spul chose to wait: it says nothing of the slice.
+                if short {
+                    deadline += still;
+                }
                 continue;
             }
             if standing == Standing::Idle {

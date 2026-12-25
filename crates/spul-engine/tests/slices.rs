@@ -30,17 +30,11 @@ use spul_timeline::{Query, Store, TimelineReader};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
-import ctypes
-def mark(what):
-    if "TRY_LOG" not in os.environ: return
-    if sys.platform == "win32":
-        t = ctypes.c_uint64(); ctypes.windll.kernel32.GetSystemTimeAsFileTime(ctypes.byref(t)); ms = t.value // 10000 - 11644473600000
-    else:
-        ms = int(os.popen("date +%s%3N").read())
-    with open(os.environ["TRY_LOG"], "a") as f: f.write("%d %s\n" % (ms, what))
 import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
-if "WARM" in os.environ:
-    mark("opener begins"); urllib.request.install_opener(urllib.request.build_opener()); mark("opener built")
+
+# The first request would build this, which takes most of a second on
+# Windows. Spul cannot see a request that a thread has yet to send, so it
+# could let one answer a reorder holds go before the others are asked for.
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -78,10 +72,12 @@ const listen = async () => {
   await fetch('/work');
   say('News at ' + at());
 };
+const asks = () => { fetch('/ask'); fetch('/ask/quick'); };
 const both = () => { order(); fetch('/remind'); };
 </script><body>
 <button onclick="order()">Order</button> <button onclick="wait()">Wait</button>
 <button onclick="later()">Later</button> <button onclick="both()">Both</button>
+<button onclick="asks()">Ask twice</button>
 <button onclick="fetch('/ask')">Ask</button> <button onclick="work()">Work</button>
 <button onclick="fetch('/minute')">Minute</button>
 <button onclick="setInterval(() => {}, 16)">Tick</button>
@@ -124,7 +120,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/":
             return self.answer(200, PAGE, "text/html")
         if self.path == "/healthz":
-            mark("healthz at pricing")
             if "NEEDS_SHOP" in os.environ:
                 self.shop("/up")
             if "PEEKS" in os.environ:
@@ -173,15 +168,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
         if self.path == "/quick":
-            mark("quick at pricing")
             return self.answer(200, {})
         if self.path == "/work":
             # Real time that no probe reports. Not a child process: on a
             # busy machine one can take seconds to start, and after three
             # Spul takes this for waiting on the clock.
-            mark("work begins")
-            (os.system("sleep 0.6") if "CHILD" in os.environ else threading.Event().wait(0.6))
-            mark("work ends")
+            threading.Event().wait(0.6)
             return self.answer(200, {"done": True})
         if self.path == "/poll":
             # Asked before this answers, so that it is under way by then.
@@ -192,16 +184,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path == "/both":
             got = []
-            mark("both begins")
             def ask(path):
-                mark("ask " + path)
                 self.pricing(path)
-                mark("answered " + path)
                 got.append(path)
             asks = [threading.Thread(target=ask, args=[path]) for path in ("/work", "/healthz", "/quick")]
             for one in asks: one.start()
             for one in asks: one.join()
             return self.answer(200, got)
+        if self.path == "/late":
+            def late():
+                # Nothing tells Spul that this thread is about to ask.
+                threading.Event().wait(0.5)
+                self.pricing("/quick")
+            asks = [threading.Thread(target=self.pricing, args=["/healthz"]), threading.Thread(target=late)]
+            for one in asks: one.start()
+            for one in asks: one.join()
+            return self.answer(200, {})
         if self.path == "/stock":
             try:
                 self.shop("/count")
@@ -210,6 +208,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {"stock": 1})
         if self.path == "/restock":
             return self.answer(200, self.pricing("/stock"))
+        if self.path == "/ask/quick":
+            return self.answer(200, self.pricing("/quick"))
         if self.path == "/ask":
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
@@ -397,6 +397,16 @@ impl Api {
             ..Query::default()
         };
         self.store.events(&self.run, &query).unwrap()
+    }
+
+    /// The URLs a reorder held, in the order it let their answers go.
+    fn reordered(&self) -> Vec<String> {
+        let answers = self
+            .events(Stream::Network)
+            .into_iter()
+            .filter(|e| e.body["phase"] == "response" && e.body["faults"][0]["kind"] == "reorder");
+        let urls = answers.map(|e| e.body["url"].as_str().unwrap().into());
+        urls.collect()
     }
 }
 
@@ -927,6 +937,55 @@ async fn answers_a_world_reorders_come_in_the_order_its_seed_draws() {
         orders.insert(got.remove(0));
     }
     assert!(orders.len() > 1, "{orders:?}");
+}
+
+#[tokio::test]
+async fn an_answer_a_reorder_holds_waits_for_one_that_comes_late() {
+    // This seed draws /quick first, which is asked for last.
+    let world = "seed = 0\nfaults = [{ kind = \"reorder\", window = 2, \
+                 match = { url = \"http://pricing/*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/late").await;
+    assert_eq!(
+        api.reordered(),
+        ["http://pricing/quick", "http://pricing/healthz"]
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn answers_a_reorder_holds_alone_do_not_use_up_the_time_to_settle() {
+    let world = "faults = [{ kind = \"reorder\", window = 2, match = { url = \"*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "");
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join(".spul/timelines")).unwrap();
+    // Less than Spul waits for the two of them, one after the other.
+    let engine = engine.settling_services_within(Duration::from_secs(5));
+    let api = start_on(Daemon::new(engine), dir.path()).await.unwrap();
+    let reply = api.send("shop", "GET", "/restock").await;
+    assert_eq!(reply["body"], json!({"stock": 1}), "{reply:#}");
+    assert_eq!(
+        api.reordered(),
+        ["http://shop/count", "http://pricing/stock"]
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_reorder_waits_for_what_the_page_s_next_request_leads_to() {
+    // This seed draws /quick first, which is asked for last.
+    let world = "seed = 0\nfaults = [{ kind = \"reorder\", window = 2, \
+                 match = { from = \"shop\", url = \"http://pricing/*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Ask twice").await;
+    assert_eq!(
+        api.reordered(),
+        ["http://pricing/quick", "http://pricing/healthz"]
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
 
 #[tokio::test]

@@ -362,6 +362,18 @@ impl State {
         }
     }
 
+    /// The answers the first `reorder` with any holds, by its index.
+    fn turns(&self) -> Option<(usize, Vec<u64>)> {
+        let turns = self.open.iter().filter_map(|(id, call)| match call.held {
+            Some(Held::Turn(index)) => Some((index, *id)),
+            _ => None,
+        });
+        let turns: Vec<_> = turns.collect();
+        let first = turns.iter().map(|(index, _)| *index).min()?;
+        let its = turns.iter().filter(|(index, _)| *index == first);
+        Some((first, its.map(|(_, id)| *id).collect()))
+    }
+
     /// The held calls that wait for the clock, soonest first. Those due
     /// together go by what they asked, not by which happened to come first.
     fn waiting(&self) -> Vec<(f64, &str, u64)> {
@@ -671,6 +683,22 @@ impl ServiceGate {
         true
     }
 
+    /// Whether the next answer [`Self::release_reordered`] would let go is
+    /// one of fewer than its `reorder` holds at once. Any more that come
+    /// first change the order.
+    pub fn reorder_short(&self) -> bool {
+        let state = self.shared.lock();
+        if state
+            .releasing
+            .iter()
+            .any(|id| state.holding.contains_key(id))
+        {
+            return false;
+        }
+        let turns = state.turns();
+        turns.is_some_and(|(index, held)| held.len() < state.faults.window(index))
+    }
+
     /// Lets the next answer a `reorder` holds go, if there is one. Call it
     /// once the world has otherwise settled: of each `reorder` in turn, up
     /// to its window go, in an order drawn from the seed. Which go first is
@@ -686,17 +714,10 @@ impl ServiceGate {
                 }
                 continue;
             }
-            let turns = state.open.iter().filter_map(|(id, call)| match call.held {
-                Some(Held::Turn(index)) => Some((index, *id)),
-                _ => None,
-            });
-            let turns: Vec<_> = turns.collect();
-            let Some(index) = turns.iter().map(|(index, _)| *index).min() else {
+            let Some((index, mut batch)) = state.turns() else {
                 return false;
             };
-            let its = turns.iter().filter(|(i, _)| *i == index);
             let window = state.faults.window(index);
-            let mut batch: Vec<u64> = its.map(|(_, id)| *id).collect();
             let round = state.rounds;
             state.rounds += 1;
             batch.sort_by_cached_key(|id| {
