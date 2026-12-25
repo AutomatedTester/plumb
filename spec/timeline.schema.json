@@ -276,11 +276,20 @@
             "queue": { "type": "string", "minLength": 1 },
             "job": { "description": "The job's kind, such as send-order-email.", "type": "string", "minLength": 1 },
             "id": { "description": "This job's id in its queue.", "type": "string", "minLength": 1 },
-            "error": { "description": "Why it failed, for phase failed.", "type": "string" }
+            "error": { "description": "Why it failed, for phase failed.", "type": "string" },
+            "due_ms": { "description": "When a job queued for later falls due, as a Date.now value. Only for phase queued. See spec/probe.md.", "type": "number" }
           },
-          "if": { "properties": { "phase": { "const": "failed" } } },
-          "then": { "required": ["error"] },
-          "else": { "not": { "required": ["error"] } },
+          "allOf": [
+            {
+              "if": { "properties": { "phase": { "const": "failed" } } },
+              "then": { "required": ["error"] },
+              "else": { "not": { "required": ["error"] } }
+            },
+            {
+              "if": { "properties": { "phase": { "const": "queued" } } },
+              "else": { "not": { "required": ["due_ms"] } }
+            }
+          ],
           "additionalProperties": false
         }
       ]
