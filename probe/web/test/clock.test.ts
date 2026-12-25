@@ -309,6 +309,18 @@ test("frames that a timer's callback asks for end soon_ms after the first of the
   assert.equal(frames, 3);
 });
 
+test("a frame that a timer asks for is no chain with frames before the timer, but ends with the timers", async () => {
+  const { win, clock } = installed(SOON);
+  const drawn: number[] = [];
+  const step = () => {
+    drawn.push(Math.round(clock.now - START));
+    win.setTimeout(() => void win.requestAnimationFrame(step), 45);
+  };
+  win.requestAnimationFrame(step);
+  for (let due; (due = clock.soonDue()) !== undefined; ) await clock.advance(due);
+  assert.deepEqual([drawn[0], drawn[1], drawn.length, drawn.at(-1)], [17, 67, 20, 967]);
+});
+
 test("an animation that never ends is soon for soon_ms, and a frame asked for later is again", async () => {
   const { win, clock } = installed(SOON);
   let frames = 0;
@@ -331,13 +343,15 @@ test("an animation that never ends is soon for soon_ms, and a frame asked for la
   assert.equal(clock.soonDue(), undefined);
 });
 
-test("what an interval's callback sets begins a chain each time", async () => {
+test("what an interval's callbacks set is one chain with the interval", async () => {
   const { win, clock } = installed(SOON);
-  win.setInterval(() => void win.setTimeout(() => {}, 5), 40);
+  // One of its timers is always waiting: without an end each wait would
+  // follow them for as long as it may.
+  win.setInterval(() => void win.setTimeout(() => {}, 45), 40);
   await clock.advance(START + 40);
-  assert.equal(clock.soonDue(), START + 45);
-  await clock.advance(START + 80);
   assert.equal(clock.soonDue(), START + 85);
+  await clock.advance(START + 1000);
+  assert.equal(clock.soonDue(), undefined);
 });
 
 test("moving the clock backwards is a tool error", async () => {
