@@ -66,6 +66,7 @@ globalThis.__spulProbe = {
   | `clock.advance` | `ProbeClockState`: `{ now_ms, fired, pending, next_due_ms }` |
   | `clock.now` | `ProbeClockState` |
   | `navigation.ended` | `null` |
+  | `import.started` | `null` |
 
   `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
   `Node`'s `bounds`. `register` declares app work: periodic work is never
@@ -77,13 +78,19 @@ globalThis.__spulProbe = {
 - `navigation.ended` tells the top-level document that its navigation to
   `url` is over and brought no new page (see "Leaving the page").
 
+- `import.started` tells a document that the browser reported a request of
+  its own for a script that `import()` may have asked for. The probe reports
+  the page busy with `import GET <url>` before it replies, until the module
+  has run or failed. The daemon takes no `idle` for the page's last word
+  while one is unanswered.
+
 - A missing hook, a missing handler, a thrown error or a rejected promise
   is a tool error, never a pass or a fail.
 
 ## Busy reasons
 
 A `busy` message lists why the page is not settled. Most reasons are free
-text for people to read, such as `fetch GET /api/cart`. Five have a fixed
+text for people to read, such as `fetch GET /api/cart`. Six have a fixed
 meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
 - `load`: the probe is fresh and its page has not fired `load`. The first
@@ -123,6 +130,59 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   the page's own handlers run. The daemon settles on the idle after it,
   as it does after an input's mark. A push runs in a service worker,
   which has no probe; platforms.md says how Spul settles after one.
+- `hydration`: the document came from a server, and the framework that will
+  take over its markup has not done so yet (see "Hydration").
+
+Code a page loads on demand is work too, from when it is asked for until the
+module has run or failed, with the reason `import GET <url>`, so a screen is
+not taken for settled while the code that draws it is on its way. A script
+element shows both ends in the page. An `import()` is syntax that a page
+cannot watch, so its start is the request, which the world sees; its end is
+when importing the same URL again resolves or rejects, since the page's
+module map answers that once the module has run. The daemon says that it
+started with `import.started`. The probe never imports what the page only
+asked to have at hand: for a URL that a `modulepreload` or `preload` link
+names, the end is that link's `load` or `error`, because importing it could
+run code the page never runs. It sends nothing for code it follows already,
+such as a script element's.
+
+An answer can wait for the clock to move (a delay in the world, a service's
+own timer), and settling does not wait for that answer. So neither
+`hydration` nor an `import` keeps the page from settling while all that is
+left are requests whose answers wait for the clock: the page may be held up
+by them, and only `clock.advance` can end it. An `import` is such a request
+itself, and its reason names it as a `fetch`'s does.
+
+## Hydration
+
+A page rendered on a server shows its controls before any script has run.
+A tap that lands before the framework has attached its handlers does
+nothing, or, worse, does what the bare HTML says, such as submitting a form.
+So the probe holds the page busy with `hydration` until what the server sent
+is live:
+
+- The probe knows a page is one a framework will hydrate from marks the
+  framework itself leaves in the document, and that it has hydrated from
+  what the framework itself sets. Neither needs a change to the app.
+- Each root in the document is waited for, and each part that streams in
+  later counts from when it arrives. Where the framework hydrates a page in
+  pieces, all the pieces it means to hydrate now are waited for.
+- A part the app puts off until something happens is not waited for once only
+  such parts are left. One put off until it is seen or touched is made live
+  by the input that reaches it, and the input's own settling covers that. One
+  put off until something an input does not bring about (a delay, a media
+  query, a condition of the app's) can lose a tap, for a person too: the
+  probe logs a warning that names it, and does not wait.
+- A page that no framework will hydrate, such as one from Rails or Django,
+  is not waited for. When a framework fails to start (its scripts have run
+  or failed, and nothing is left that could hydrate the page), the probe
+  stops waiting and logs a warning: the dead controls are the app's failure,
+  for the test to find.
+- When the probe can see that a framework will hydrate the page and cannot
+  tell when it has (a version it does not know, say), it does not guess. It
+  sends `hydration.unknown` with the framework's name and stops waiting for
+  it. The daemon logs a warning and declares `hydration: <framework>` as
+  nondeterminism.
 
 ## Leaving the page
 

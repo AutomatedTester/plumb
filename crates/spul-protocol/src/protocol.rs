@@ -571,6 +571,14 @@ pub enum ProbeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The server's markup is one this framework will hydrate, and the
+    /// probe cannot tell when it has. Settling does not wait for it.
+    #[serde(rename = "hydration.unknown")]
+    HydrationUnknown {
+        framework: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 /// The BiDi channel the in-page probe sends [`ProbeMessage`]s on: the
@@ -600,10 +608,14 @@ pub const BUSY_CLOCK: &str = "clock";
 /// produces exactly one busy with only this reason.
 pub const BUSY_LIFECYCLE: &str = "lifecycle";
 
+/// The busy reason while markup the server sent is not live yet, because
+/// the framework that will take it over has not.
+pub const BUSY_HYDRATION: &str = "hydration";
+
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
-/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`
-/// and `navigation.ended`.
+/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`,
+/// `navigation.ended` and `import.started`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeCommand {
@@ -630,6 +642,11 @@ pub enum ProbeCommand {
     /// waiting for one. Replies null.
     #[serde(rename = "navigation.ended")]
     NavigationEnded { url: String },
+    /// The browser asked for `url`, a script that the page may have asked
+    /// for with `import()`: the probe reports the page busy until the module
+    /// has run or failed. Replies null.
+    #[serde(rename = "import.started")]
+    ImportStarted { url: String },
 }
 
 /// The probe's reply to [`ProbeCommand::Snapshot`].

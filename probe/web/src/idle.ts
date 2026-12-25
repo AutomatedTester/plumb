@@ -31,6 +31,10 @@
 // no page is coming. A fetch stays pending until
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
+// Code the page loads on demand is pending until it has run or failed
+// (`trackCode`). The daemon says when a script is asked for
+// (`import.started`), as a page cannot see its own `import()`.
+//
 // Work re-armed from its own callback (a polling setTimeout, an animation
 // loop) counts as periodic, so it cannot keep the page busy forever. So do
 // tasks that a page goes on posting itself on a MessageChannel, after
@@ -214,6 +218,9 @@ interface IdleWindow {
   cancelAnimationFrame: (id: number) => void;
   addEventListener: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
   MessageChannel?: typeof MessageChannel;
+  MutationObserver?: typeof MutationObserver;
+  Element?: { prototype: { attachShadow?: (init: ShadowRootInit) => ShadowRoot } };
+  performance?: { getEntriesByName?: (name: string) => ArrayLike<{ responseStatus?: number }> };
   top?: unknown;
   closed?: boolean;
   location?: { href: string };
@@ -467,6 +474,219 @@ function trackTasks(
   });
 }
 
+/** How many frames a preloaded chunk has to be imported in once it is there. */
+export const PRELOAD_FRAMES = 2;
+
+/** The types of script that a browser runs, besides `module`. */
+const CLASSIC_SCRIPT = /^(text|application)\/(x-)?(java|ecma)script$/i;
+
+/** A script or link element, as far as `trackCode` looks. */
+interface CodeElement {
+  localName: string;
+  src?: string;
+  href?: string;
+  rel?: string;
+  as?: string;
+  type?: string;
+  sheet?: unknown;
+  disabled?: boolean;
+  isConnected?: boolean;
+  addEventListener: (type: string, cb: () => void, options?: unknown) => void;
+}
+
+/** A script element's code: whether it is still to run, and what ends the wait. */
+interface Script {
+  module: boolean;
+  done: boolean;
+  end?: () => void;
+}
+
+/** What `trackCode` is told, by the daemon. */
+export type CodeStarted = (url: string) => void;
+
+/**
+ * Code the page loads on demand is pending until it has run or failed.
+ *
+ * A link shows both ends in the page: a style sheet, which bundlers wait for
+ * before they import the chunk it goes with, and a preloaded chunk. That one
+ * is never imported here, as the page may never run it, so once it is there
+ * the page has PRELOAD_FRAMES to import it in.
+ *
+ * A script's start is its request, which the daemon passes on to `started`:
+ * an element may never ask for its script (one made by `innerHTML`), and an
+ * `import()` is syntax that nothing in the page sees. An element says when
+ * its script has run. For an `import()` the page's module map does: importing
+ * the same URL again runs and fetches nothing, and answers once the module
+ * has run.
+ *
+ * That holds for what the page itself imports. A module that one of those
+ * needs is reported as well (Firefox does not say which is which), and to
+ * import that would run it before its turn. So only one is imported at a
+ * time, in the order they were asked for, and none while the page loads or a
+ * module's element is to run: by its turn, a module others need has run.
+ */
+function trackCode(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  later: (cb: () => void) => void,
+  load: (url: string) => Promise<unknown>,
+): CodeStarted {
+  const doc = win.document as unknown as (Node & { readyState?: string }) | undefined;
+  const scripts = new Map<string, Script>();
+  const preloaded = new Set<string>();
+  const seen = new WeakSet<object>();
+
+  /** Those to import again, in the order they were asked for. */
+  let queue: Array<{ url: string; nth: number; end: () => void }> = [];
+  let current: string | undefined;
+  let loaded = doc?.readyState === undefined || doc.readyState === "complete";
+  /** How often each URL was asked for, but by script elements. */
+  const asked = new Map<string, number>();
+
+  // Whether the nth request for a module is known to have failed. The module
+  // map forgets it then, and to import it again would ask the server again.
+  const hasFailed = (url: string, nth: number): boolean => {
+    const status = win.performance?.getEntriesByName?.(url)[nth - 1]?.responseStatus;
+    return status !== undefined && (status === 0 || status >= 400);
+  };
+  const drop = () => {
+    for (const { end } of queue.splice(0)) end();
+  };
+  const next = () => {
+    if (current !== undefined || !loaded) return;
+    for (const script of scripts.values()) if (script.module && script.end) return;
+    const module = queue.shift();
+    if (!module) return;
+    const over = () => {
+      current = undefined;
+      module.end();
+      next();
+    };
+    if (hasFailed(module.url, module.nth)) return over();
+    current = module.url;
+    load(module.url).then(over, () => {
+      // Those it needs may not have run, and now never will.
+      drop();
+      over();
+    });
+  };
+  if (!loaded) {
+    win.addEventListener(
+      "load",
+      (e?: unknown) => {
+        if ((e as { target?: unknown } | undefined)?.target !== doc) return;
+        loaded = true;
+        next();
+      },
+      { capture: true },
+    );
+    // So it is with the modules of the page itself.
+    win.addEventListener("error", () => void (loaded || drop()), { capture: true });
+  }
+
+  const watchLink = (link: CodeElement) => {
+    const rel = (link.rel ?? "").toLowerCase().split(/\s+/);
+    const sheet = rel.includes("stylesheet") && !rel.includes("alternate");
+    const chunk = rel.includes("modulepreload") || (rel.includes("preload") && link.as === "script");
+    if (!link.href || !(sheet || chunk)) return;
+    if (sheet && (link.sheet || link.disabled || !/^(text\/css)?$/i.test(link.type ?? ""))) return;
+    const { href } = link;
+    if (!sheet) {
+      preloaded.add(href);
+      asked.set(href, (asked.get(href) ?? 0) + 1);
+    }
+    let done = false;
+    const end = tracker.begin(`${sheet ? "stylesheet" : "import GET"} ${href}`);
+    const over = () => {
+      done = true;
+      end();
+    };
+    const arrived = (frames: number) => {
+      if (frames === 0) over();
+      else later(() => arrived(frames - 1));
+    };
+    // One taken out of the page says nothing more.
+    const look = () => {
+      if (done) return;
+      if (link.isConnected) later(look);
+      else over();
+    };
+    link.addEventListener("load", () => arrived(sheet ? 0 : PRELOAD_FRAMES), { once: true });
+    const failed = () => {
+      // To import it asks for it again.
+      preloaded.delete(href);
+      over();
+    };
+    link.addEventListener("error", failed, { once: true });
+    later(look);
+  };
+  const watchScript = (element: CodeElement) => {
+    const type = element.type ?? "";
+    const module = type.toLowerCase() === "module";
+    if (!element.src || !(module || type === "" || CLASSIC_SCRIPT.test(type))) return;
+    const script: Script = { module, done: false };
+    scripts.set(element.src, script);
+    const over = (failed: boolean) => {
+      script.done = true;
+      script.end?.();
+      delete script.end;
+      if (failed && module) drop();
+      next();
+    };
+    element.addEventListener("load", () => over(false), { once: true });
+    element.addEventListener("error", () => over(true), { once: true });
+  };
+  const watch = (element: CodeElement) => {
+    if (seen.has(element)) return;
+    seen.add(element);
+    if (element.localName === "link") watchLink(element);
+    else watchScript(element);
+  };
+  const Observer = win.MutationObserver;
+  if (doc && Observer) {
+    const observer = new Observer((records) => {
+      for (const record of records) {
+        for (let i = 0; i < record.addedNodes.length; i++) {
+          const node = record.addedNodes[i] as Partial<Element> & Node;
+          if (node.localName === "script" || node.localName === "link") {
+            watch(node as unknown as CodeElement);
+          } else if (node.firstChild) {
+            node.querySelectorAll?.("script, link").forEach((e) => watch(e as unknown as CodeElement));
+          }
+        }
+      }
+    });
+    const watched = { childList: true, subtree: true };
+    observer.observe(doc, watched);
+    const element = win.Element?.prototype;
+    const attachShadow = element?.attachShadow;
+    if (element && attachShadow) {
+      element.attachShadow = function (this: object, init) {
+        const root = attachShadow.call(this, init);
+        observer.observe(root, watched);
+        return root;
+      };
+    }
+  }
+
+  return (url) => {
+    const script = scripts.get(url);
+    if (script) {
+      if (!script.done) script.end ??= tracker.begin(`import GET ${url}`);
+    } else if (!preloaded.has(url) && current !== url) {
+      const nth = (asked.get(url) ?? 0) + 1;
+      asked.set(url, nth);
+      if (!queue.some((module) => module.url === url)) {
+        queue.push({ url, nth, end: tracker.begin(`import GET ${url}`) });
+        next();
+      }
+    }
+    // Said before the daemon has its answer, so it never takes the page for
+    // idle in between.
+    tracker.flush();
+  };
+}
+
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
@@ -591,9 +811,15 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
       if (state === undefined) return;
       event?.stopImmediatePropagation?.();
       if (!fromFrame) return;
-      if (state.length > 0) frames.set(source, state);
-      else frames.delete(source);
-      tracker.recheck();
+      if (state.length === 0) {
+        frames.delete(source);
+        tracker.recheck();
+        return;
+      }
+      // Said at once: the daemon may have told the frame of its work, and
+      // now asks this page what is left.
+      frames.set(source, state);
+      tracker.flush();
     },
     { capture: true },
   );
@@ -648,9 +874,14 @@ export function nextFrame(
 
 /**
  * Instruments a window so the tracker sees its pending work. Run it before
- * any page script, from the preload script.
+ * any page script, from the preload script. `load` imports a module. Returns
+ * what to call when the page has asked for a script (see `trackCode`).
  */
-export function installIdle(target: Window, tracker: IdleTracker): void {
+export function installIdle(
+  target: Window,
+  tracker: IdleTracker,
+  load: (url: string) => Promise<unknown> = (url) => import(url),
+): CodeStarted {
   const win = target as unknown as IdleWindow;
   const isChild = win.top !== undefined && win.top !== target;
   // Under a virtual clock the clock probe owns timers and frames: it
@@ -755,7 +986,9 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
       return running ? ["animation"] : [];
     });
   }
+  const started = trackCode(win, tracker, later, load);
   installInputs(win, tracker, isChild, later, setTimeout);
+  return started;
 }
 
 /**
@@ -1271,10 +1504,14 @@ export function startIdle(
     setTimer(go, 50);
   };
   const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
-  installIdle(target, tracker);
-  if (!inFrame) {
-    registerIdleHandlers(probeGlobal(target), tracker);
-  }
+  const started = installIdle(target, tracker);
+  const probe = probeGlobal(target);
+  // The daemon tells the document that asked, a frame's too.
+  probe.handlers["import.started"] = (command) => {
+    started((command as { url: string }).url);
+    return null;
+  };
+  if (!inFrame) registerIdleHandlers(probe, tracker);
   return tracker;
 }
 

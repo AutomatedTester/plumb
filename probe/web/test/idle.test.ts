@@ -1365,3 +1365,63 @@ test("the clock probe's tasks are not the page's, whichever probe came first", a
   await p.deliver();
   assert.ok(ran);
 });
+
+/** A page that has loaded, and what imports its modules: each waits for its turn. */
+function withModules() {
+  const w = fakeWindow();
+  Object.assign(w.win.document, { readyState: "complete" });
+  const entries = new Map<string, Array<{ responseStatus: number }>>();
+  Object.assign(w.win, { performance: { getEntriesByName: (url: string) => entries.get(url) ?? [] } });
+  const { t, sent } = tracker();
+  const imported: string[] = [];
+  const settle = new Map<string, { run: () => void; fail: () => void }>();
+  const started = installIdle(w.win as never, t, (url) => {
+    imported.push(url);
+    return new Promise((run, fail) => settle.set(url, { run: () => run(null), fail: () => fail(new Error(url)) }));
+  });
+  return { sent, started, imported, entries, settle };
+}
+
+test("an import is busy from when the daemon tells of it, at once, until it has run", async () => {
+  const p = withModules();
+  await tick();
+  p.started("http://app.test/page.js");
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["import GET http://app.test/page.js"] });
+  p.settle.get("http://app.test/page.js")!.run();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a module is imported again only once those asked for before it have run", async () => {
+  // The page may never have asked for the later one: the first needs it.
+  const p = withModules();
+  p.started("/page.js");
+  p.started("/part.js");
+  await tick();
+  assert.deepEqual(p.imported, ["/page.js"]);
+  p.settle.get("/page.js")!.run();
+  await tick();
+  assert.deepEqual(p.imported, ["/page.js", "/part.js"]);
+});
+
+test("what a module that failed needed is not run in its place", async () => {
+  const p = withModules();
+  p.started("/page.js");
+  p.started("/part.js");
+  p.settle.get("/page.js")!.fail();
+  await tick();
+  assert.deepEqual(p.imported, ["/page.js"]);
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a module whose request has failed is not asked for again, until the page asks", async () => {
+  const p = withModules();
+  p.entries.set("/page.js", [{ responseStatus: 404 }]);
+  p.started("/page.js");
+  await tick();
+  assert.deepEqual(p.imported, []);
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  p.started("/page.js");
+  await tick();
+  assert.deepEqual(p.imported, ["/page.js"]);
+});
