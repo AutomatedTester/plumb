@@ -91,6 +91,8 @@ test("a search narrows the catalogue to products with every word in it", { skip 
   assert.deepEqual(await names("campfire MUG"), ["Enamel mug"]);
   assert.deepEqual(await names("no batteries & filters"), []);
   assert.equal((await names("")).length, 4);
+  // Longer than pricing's server reads in one request line.
+  assert.deepEqual(await names("mug".repeat(3000)), []);
 });
 
 test("a product is found by its slug, and an unknown one is 404", { skip }, async () => {
@@ -107,7 +109,7 @@ test("a product is found by its slug, and an unknown one is 404", { skip }, asyn
     },
   });
   // A slug is one step of pricing's path, whatever is in it.
-  for (const slug of ["teapot", "../healthz", "teapot/../enamel-mug", "?q=mug"]) {
+  for (const slug of ["teapot", "../healthz", "teapot/../enamel-mug", "?q=mug", "mug".repeat(3000)]) {
     const r = await call("GET", `/api/products/${encodeURIComponent(slug)}`);
     assert.deepEqual(r, { status: 404, body: { error: "unknown_product", slug } });
   }
@@ -258,7 +260,11 @@ test("a delivery that cannot be made is refused, with each field that is wrong",
       body: { error: "bad_delivery", fields: ["name", "address", "town", "postcode"] },
     });
   }
-  assert.equal((await pay(HOME)).status, 201, "the cart stayed open");
+  // Neither is text that Postgres can keep.
+  for (const name of ["Sam\0", "Sam\ud800"]) assert.deepEqual((await pay({ ...HOME, name })).body, { error: "bad_delivery", fields: ["name"] });
+  const paid = await pay(HOME);
+  assert.equal(paid.status, 201, "the cart stayed open");
+  assert.deepEqual((await pay({})).body, { error: "cart_closed", order: paid.body.order.number }, "a paid cart says so first");
 });
 
 test("the orders are listed, newest first", { skip }, async () => {
