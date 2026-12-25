@@ -22,7 +22,7 @@ use spul_world::{
     authority::Authority,
     gate::Mode,
     internet::Internet,
-    services::{Options, Outside, Service, ServiceGate, Step},
+    services::{connection_url, Options, Outside, Service, ServiceGate, Step},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -490,10 +490,11 @@ async fn a_tunnel_with_nothing_to_read_in_it_is_refused() {
     its.at_rest().await;
     let last = its.gate.refused().pop().unwrap();
     assert_eq!(last, "CONNECT tcp://api.mail.test:5000");
-    // What a probe refuses is told the same way.
-    its.gate.blocked(SHOP, "SMTP.mail.test", 587);
-    let last = its.gate.refused().pop().unwrap();
-    assert_eq!(last, "CONNECT tcp://smtp.mail.test:587");
+    assert_eq!(
+        connection_url("SMTP.mail.test", 587),
+        "tcp://smtp.mail.test:587"
+    );
+    assert_eq!(connection_url("2001:db8::7", 25), "tcp://[2001:db8::7]:25");
     assert_eq!(its.told().last().unwrap(), &format!("Refused {last}"));
 }
 

@@ -61,7 +61,7 @@ use crate::{
 
 mod outside;
 
-pub use outside::Outside;
+pub use outside::{connection_url, Outside};
 
 /// The largest request or response body the gate carries, in bytes.
 pub const MAX_BODY: usize = 16 * 1024 * 1024;

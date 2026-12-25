@@ -125,12 +125,12 @@ impl ServiceGate {
         }
         Ok(Some(vars))
     }
+}
 
-    /// Records a connection of `service` to another machine that did not
-    /// pass the gate and that its probe refused, as a refused request.
-    pub fn blocked(&self, service: &str, host: &str, port: u16) {
-        self.shared.unreadable(service, &there(host, port));
-    }
+/// What a connection to another machine is called, of which Spul reads no
+/// request.
+pub fn connection_url(host: &str, port: u16) -> String {
+    format!("tcp://{}", there(host, port).authority())
 }
 
 /// The host at `name` and `port`, before anything says what it speaks.
@@ -439,7 +439,7 @@ impl Shared {
 
     fn connection(&self, from: &str, host: &Host) -> Call<'_> {
         let origin = Origin::process(format!("service:{from}"));
-        let url = format!("tcp://{}", host.authority());
+        let url = connection_url(&host.name, host.port);
         Call::open(self, from, &host.authority(), "CONNECT", url, origin)
     }
 }
