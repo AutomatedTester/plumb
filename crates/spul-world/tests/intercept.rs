@@ -1794,18 +1794,16 @@ async fn each_page_asks_once_for_a_file_that_may_be_kept() {
         .into_iter()
         .map(|h| h.url.as_str())
         .collect();
-    assert_eq!(
-        urls,
-        [
-            "http://app.test/one",
-            "http://app.test/site.css",
-            "http://app.test/site.js",
-            "http://app.test/two",
-            "http://app.test/site.css",
-            "http://app.test/site.js",
-            "http://app.test/three",
-            "http://app.test/site.css",
-            "http://app.test/site.js",
-        ]
-    );
+    // Firefox asks for a stylesheet again after it preloaded it, whether it may
+    // keep files or not. Each page still asks for as much as the last.
+    let mut files = vec!["site.css", "site.js"];
+    if browser.kind() == BrowserKind::Firefox {
+        files.push("site.css");
+    }
+    let expected: Vec<_> = ["one", "two", "three"]
+        .iter()
+        .flat_map(|page| std::iter::once(page).chain(&files))
+        .map(|path| format!("http://app.test/{path}"))
+        .collect();
+    assert_eq!(urls, expected);
 }
