@@ -127,6 +127,32 @@ pub(crate) fn walk_all(dir: &Path) -> ToolResult<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Every file under `dir`, sorted, with nothing skipped: a directory that is
+/// served whole. Follows links, but none back to a directory it is in.
+pub(crate) fn walk_all(dir: &Path) -> ToolResult<Vec<PathBuf>> {
+    fn visit(dir: &Path, inside: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+        let real = dir.canonicalize().map_err(|e| io(dir, e))?;
+        if inside.contains(&real) {
+            return Ok(());
+        }
+        inside.push(real);
+        for entry in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
+            let path = entry.map_err(|e| io(dir, e))?.path();
+            if path.is_dir() {
+                visit(&path, inside, out)?;
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+        inside.pop();
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(dir, &mut Vec::new(), &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
 /// The manifests of the packages Spul builds: what a package is and needs.
 pub const MANIFESTS: &[&str] = &["package.json", "pyproject.toml", "Cargo.toml"];
 

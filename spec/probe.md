@@ -335,6 +335,10 @@ loaded at start-up with no change to the application:
   `sitecustomize.py` loads the probe and then imports any `sitecustomize`
   the interpreter would otherwise have found.
 
+- Ruby (3.3 or later): Spul puts the probe's directory first on `RUBYLIB`
+  and adds `-rspul_probe` to any `RUBYOPT` the service has, so `bundle exec`
+  and binstubs load it too.
+
 Probes for different languages
 follow this one contract, and one conformance suite checks each. The
 messages are `ServiceProbeMessage` (probe to daemon) and
@@ -367,7 +371,8 @@ A service can run several processes: workers forked by gunicorn or Node.js
 connects on its own with its own `pid`, and a process forked after its
 parent connected reconnects in the child (`os.register_at_fork` in
 Python). The service is idle when every connected process is idle, and
-its clock moves when every process's clock has. A probe that cannot
+its clock moves when every process's clock has. A service's workers
+([`services.md`](services.md)) are processes of it like these. A probe that cannot
 connect, or whose variables are missing, leaves the service running
 unchanged and reports nothing: the daemon then treats the service as one
 without a probe.
@@ -382,6 +387,22 @@ without a probe.
   when `items` is empty, leaving out items marked `periodic`.
   `next_due_ms` is when the earliest timer not yet due falls due, leaving
   out periodic work, so advancing to the next timer ends.
+- A job can be queued in one process and run in another, which the first
+  cannot see. So a job that waits to run is an item with `queued` true, whose
+  `id` is the queue and the job's `id` from its `record`s with a space
+  between. The daemon stops counting such an item, whichever process reports
+  it, once the service's processes together have recorded that job `started`
+  as many times as `queued`, whatever order the messages arrive in. The
+  process that runs the job reports it as an item without `queued` before it
+  records `started`, and that one counts until it ends. A probe that only
+  ever sees jobs run where they were queued can leave `queued` out.
+- Where the queue has room for it, the probe sends the trace along with the
+  job, so the job runs in the trace it was queued in. A job scheduled for
+  later is not work until it is due: `next_due_ms` counts it instead.
+- A queue library that looks for work over and over does so on real time, a
+  different number of times in each run. The statements it runs to look for
+  jobs, to claim them and to say it is alive are not recorded as queries:
+  the `job` records tell that story.
 - Each probe offers the application one call to declare work, in its own
   language's style (such as `declare(id)`, which returns a function that
   ends it). Work declared with the name of one of `welcome`'s `periodic`
@@ -403,6 +424,11 @@ without a probe.
 - `escaped`: a time source, thread or native extension the probe could not
   take over, once per kind. The daemon records it on the clock stream and
   declares it as nondeterminism.
+- `blocked`: a connection to another machine that did not go through Spul's
+  proxy, which the probe refused, each time ([`services.md`](services.md),
+  "Requests to the outside"). `host` is the name the service asked for, or
+  the address when the probe saw no name. The daemon records it as a refused
+  request.
 - `log`: as in the page.
 
 ### What the daemon asks
@@ -418,7 +444,14 @@ without a probe.
   `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval` and
   `setImmediate`; in Python `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
-  `utcnow` and `date.today`, and the asyncio loop's clock and timers.
+  `utcnow` and `date.today`, and the asyncio loop's clock and timers; in
+  Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
+  `DateTime.now`, `Process.clock_gettime` for the real and monotonic
+  clocks, `sleep`, `Random`, `Kernel#rand` and `SecureRandom`. A wait with a
+  deadline inside Ruby's own library (`Queue#pop`, `ConditionVariable#wait`,
+  `Thread#join`, `IO.select`) keeps to real time, and so does
+  `Timeout.timeout`, so that a server's idle threads and its database's
+  timeouts still work.
   Anything else that reads time or schedules on it is reported as
   `escaped`. Under a real clock it takes nothing over and only reports.
 - A `reply` with `error` instead of `result` is a tool error, never a pass

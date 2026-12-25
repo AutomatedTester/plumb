@@ -339,6 +339,8 @@ export interface ServiceWork {
   detail?: string;
   /** Declared periodic work, which settling never waits for. */
   periodic?: boolean;
+  /** A job that waits to run, here or in another process of the service. */
+  queued?: boolean;
   trace_id?: string;
 }
 
@@ -348,6 +350,7 @@ export type ServiceProbeMessage =
   /** Idle when items has nothing but periodic work. */
   | { type: "work"; items: ServiceWork[]; next_due_ms: number | null }
   | { type: "escaped"; api: string; detail?: string }
+  | { type: "blocked"; host: string; port: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   | { type: "record"; origin: Origin; body: ServiceBody }
   /** The answer to the command with the same id. */
