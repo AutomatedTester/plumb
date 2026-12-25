@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import pg from "pg";
@@ -33,18 +34,34 @@ test("a server that pg_ctl cannot stop is ended all the same, and deleted", { sk
   assert.equal(existsSync(dirname(data)), false, "its directory is still there");
 });
 
-test("another program in a server's directory does not fail the tests that used it", { skip, timeout: 60_000 }, async () => {
-  const { server, ended, data } = await start();
-  // Windows does not delete a directory that a program works in.
-  const other = spawn(process.execPath, ["-e", "console.log('here'); process.stdin.resume()"], { cwd: data });
+/** Runs a program that works in `data`, which Windows does not delete until
+ * the program has ended. It says when it is there, and then runs `script`. */
+async function hold(data: string, script: string) {
+  const other = spawn(process.execPath, ["-e", `console.log("here"); ${script}`], { cwd: data });
+  const exited = once(other, "exit");
   await once(other.stdout, "data");
+  return { other, exited };
+}
+
+test("a directory that a program soon leaves is deleted", { skip, timeout: 60_000 }, async () => {
+  const { server, ended, data } = await start();
+  const { exited } = await hold(data, "setTimeout(() => process.exit(), 2000)");
+  server.stop();
+  await ended;
+  assert.equal(existsSync(dirname(data)), false, "its directory is still there");
+  await exited;
+});
+
+test("a program that stays in a server's directory does not fail the tests that used it", { skip, timeout: 60_000 }, async () => {
+  const { server, ended, data } = await start();
+  const { other, exited } = await hold(data, "process.stdin.resume()");
   try {
     server.stop();
     await ended;
     assert.equal(existsSync(data), process.platform === "win32");
   } finally {
     other.stdin.end();
-    await once(other, "exit");
-    rmSync(dirname(data), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await exited;
+    await rm(dirname(data), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
