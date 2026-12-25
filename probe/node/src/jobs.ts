@@ -98,7 +98,7 @@ function why(error: unknown): string {
 
 /** The steps of each job the service queues or runs: `(queue, kind, id)` names one. */
 export function jobSteps(probe: JobProbe): (queue: string, job: string, id: string) => Steps {
-  const queued = new Map<string, { end: () => void; trace: Trace | undefined }>();
+  const queued = new Map<string, { end: () => void; trace: Trace | undefined; due: number | undefined }>();
   // Jobs running here: queued() for one of them (the worker claimed it
   // before the application said it was queued) adds no work. Once a run
   // ends, queued() is new work: a failed job queued again for a retry.
@@ -115,7 +115,10 @@ export function jobSteps(probe: JobProbe): (queue: string, job: string, id: stri
     const wait = (trace: Trace | undefined, due?: number) => {
       // Queued again: the latest trace is the one it runs in.
       const before = queued.get(key);
-      const it = { end: () => {}, trace };
+      // As it is already: many jobs queued at once are not each a change of
+      // the work, which is sent whole.
+      if (before && before.trace === trace && before.due === undefined && due === undefined) return before;
+      const it = { end: () => {}, trace, due };
       if (due === undefined) it.end = work(trace, true);
       else {
         it.end = probe.at(due, () => {
