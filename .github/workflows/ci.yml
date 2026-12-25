@@ -14,7 +14,12 @@ name: CI
 on:
   push:
     branches: [trunk]
+  # One on top of another waits: the machines are shared, and it is tested
+  # once the one below it has merged and it is on trunk itself, with trunk
+  # merged in. Run it by hand on its branch to know sooner.
   pull_request:
+    branches: [trunk]
+  workflow_dispatch:
 
 permissions:
   contents: read
