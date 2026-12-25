@@ -58,7 +58,8 @@ describe('checking out', () => {
     await user.click(await card(VISA));
     const answer = api.hold('POST /api/carts/1/checkout');
     await user.click(await pay());
-    expect(await pay()).toBeDisabled();
+    expect(await pay()).toHaveAttribute('aria-disabled', 'true');
+    await user.click(await pay());
     answer();
     expect(await screen.findByRole('heading', { name: 'Order 1001' })).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Thank you. Your order is confirmed.');
@@ -81,7 +82,9 @@ describe('checking out', () => {
     await goTo('Catalogue');
     await screen.findByRole('heading', { name: 'Catalogue' });
     answer();
-    await vi.waitFor(() => expect(localStorage).toHaveLength(0));
+    await vi.waitFor(() =>
+      expect(localStorage.getItem('larkrise.basket')).toContain('"cart":null'),
+    );
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Catalogue');
   });
 
@@ -134,5 +137,42 @@ describe('checking out', () => {
     await openShopWith({}, '/checkout');
     expect(await screen.findByText('Your basket is empty.')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Pay/ })).not.toBeInTheDocument();
+  });
+
+  it('goes to the cards when only a card is missing', async () => {
+    const { user } = await checkout();
+    await fillIn(user);
+    await user.click(await pay());
+    const cards = await screen.findByRole('radiogroup', { name: 'Pay with' });
+    expect(cards).toHaveAccessibleDescription('Choose a card.');
+    expect(cards).toHaveAttribute('aria-invalid', 'true');
+    expect(await card(VISA)).toHaveFocus();
+  });
+
+  it('pays only the total it shows', async () => {
+    const { api, user } = await checkout();
+    await fillIn(user);
+    await user.click(await card(VISA));
+    api.carts.get('1')!.items.set('MUG', 1);
+    await user.click(await pay());
+    expect(await screen.findByRole('alert')).toHaveTextContent('Your basket has changed.');
+    expect(api.orders).toHaveLength(0);
+    await user.click(screen.getByRole('button', { name: 'Pay £24.60' }));
+    expect(await screen.findByText('Paid £24.60 with Visa ending 4242.')).toBeInTheDocument();
+  });
+
+  it('never says the basket is empty on its way to the order', async () => {
+    const { user } = await checkout();
+    await fillIn(user);
+    await user.click(await card(VISA));
+    let saidEmpty = false;
+    const watcher = new MutationObserver(() => {
+      saidEmpty ||= document.body.textContent.includes('Your basket is empty.');
+    });
+    watcher.observe(document.body, { childList: true, subtree: true });
+    await user.click(await pay());
+    await screen.findByRole('heading', { name: 'Order 1001' });
+    watcher.disconnect();
+    expect(saidEmpty).toBe(false);
   });
 });

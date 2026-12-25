@@ -57,4 +57,10 @@ describe('the catalogue', () => {
     expect(await screen.findByRole('link', { name: 'Enamel mug' })).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('searches for the first when the address has several', async () => {
+    await openShop('/?q=mug&q=beans');
+    expect(await screen.findByRole('link', { name: 'Enamel mug' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /beans/ })).not.toBeInTheDocument();
+  });
 });

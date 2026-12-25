@@ -59,6 +59,7 @@ export class FakeApi implements HttpBackend {
 
   private readonly held = new Map<string, Promise<void>>();
   private readonly down = new Set<string>();
+  private readonly lost = new Set<string>();
   private readonly refusals = new Map<string, Answer>();
 
   /** Keeps every answer to `what`, such as `GET /api/cards`, until the function it gives is called. */
@@ -78,6 +79,11 @@ export class FakeApi implements HttpBackend {
 
   restore(): void {
     this.down.clear();
+  }
+
+  /** Does `what` once, and has its answer never arrive. */
+  loseAnswer(what: string): void {
+    this.lost.add(what);
   }
 
   /** Answers `what` this way once. */
@@ -106,6 +112,9 @@ export class FakeApi implements HttpBackend {
         const refusal = this.refusals.get(what);
         this.refusals.delete(what);
         const [status, given] = refusal ?? this.answer(request);
+        if (this.lost.delete(what)) {
+          return throwError(() => new HttpErrorResponse({ status: 504, url: request.url }));
+        }
         const body = structuredClone(given);
         return status < 400
           ? of(new HttpResponse({ status, body, url: request.url }))
