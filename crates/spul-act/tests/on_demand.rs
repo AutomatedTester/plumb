@@ -763,3 +763,135 @@ async fn an_import_in_a_frame_is_waited_for() {
     assert_eq!(log, "page,shown");
     close(browser).await;
 }
+
+#[tokio::test]
+async fn an_element_that_is_gone_is_no_import() {
+    // Bundlers take a script out once it has loaded, some at once. With
+    // `crossorigin` its request looks like an `import()`'s.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script>go.onclick = () => {\
+                       const add = (name, more) => {\
+                         const e = Object.assign(document.createElement(name), more);\
+                         e.crossOrigin = 'anonymous';\
+                         e.onload = () => { e.remove(); log.push('loaded'); };\
+                         return document.head.appendChild(e);\
+                       };\
+                       add('script', {src: '/chunk.js?50'});\
+                       add('link', {rel: 'preload', as: 'script', href: '/there.js?50'});\
+                       add('script', {src: '/gone.js?50', async: false}).remove();\
+                     }</script>"
+                ),
+            ),
+            ("/chunk.js", "log.push('chunk');"),
+            ("/there.js", "log.push('there');"),
+            ("/gone.js", "log.push('gone');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let mut log: Vec<&str> = log.split(',').collect();
+    log.sort_unstable();
+    assert_eq!(log, ["chunk", "gone", "loaded", "loaded", "loaded"]);
+    for path in ["/chunk.js", "/there.js", "/gone.js"] {
+        assert_eq!(site.asked(path), 1, "{path}");
+    }
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn a_modules_url_is_all_of_it() {
+    // Another fragment is another module, and a map gives a name another URL.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=importmap>\
+                       {\"imports\": {\"/a.js\": \"/b.js\", \"/b.js\": \"/c.js\"}}</script>\
+                     <script>go.onclick = async () => {\
+                       await import('/page.js?100#one');\
+                       await import('/a.js');\
+                     }</script>"
+                ),
+            ),
+            (
+                "/page.js",
+                "log.push('page' + new URL(import.meta.url).hash);",
+            ),
+            ("/b.js", "log.push('b');"),
+            ("/c.js", "log.push('c');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "page#one,b");
+    assert_eq!((site.asked("/page.js"), site.asked("/c.js")), (1, 0));
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn an_import_that_brings_no_module_is_asked_for_once() {
+    // A style sheet, and a module that its server keeps to its own origin.
+    const FILES: &[(&str, &str)] = &[
+        (
+            "/",
+            page!(
+                "<script>go.onclick = () => {\
+                   const other = location.href.replace('127.0.0.1', 'localhost');\
+                   const url = window.sheet ? '/sheet.css' : other + 'elsewhere.js';\
+                   import(url).catch(() => log.push('failed'));\
+                 }</script>"
+            ),
+        ),
+        ("/sheet.css", "a { color: red }"),
+        ("/elsewhere.js", "log.push('ran');"),
+    ];
+    let Some((browser, site, log)) = pressed("", FILES).await else {
+        return;
+    };
+    assert_eq!(log, "failed");
+    read(&browser, "window.sheet = true").await;
+    press(&browser).await;
+    assert_eq!(read(&browser, "log").await, "failed,failed");
+    for path in ["/sheet.css", "/elsewhere.js"] {
+        assert_eq!(site.asked(path), 1, "{path}");
+    }
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn what_an_inline_module_cannot_link_to_does_not_run() {
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script>go.onclick = () => {\
+                       const s = document.createElement('script');\
+                       s.type = 'module';\
+                       s.textContent = \"import {nope} from '/a.js?50'\";\
+                       document.head.append(s);\
+                     }</script>"
+                ),
+            ),
+            ("/a.js", "log.push('ran');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!((log.as_str(), site.asked("/a.js")), ("", 1));
+    close(browser).await;
+}
