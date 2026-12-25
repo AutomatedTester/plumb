@@ -68,10 +68,12 @@ const listen = async () => {
   await fetch('/work');
   say('News at ' + at());
 };
+const asks = () => { fetch('/ask'); fetch('/ask/quick'); };
 const both = () => { order(); fetch('/remind'); };
 </script><body>
 <button onclick="order()">Order</button> <button onclick="wait()">Wait</button>
 <button onclick="later()">Later</button> <button onclick="both()">Both</button>
+<button onclick="asks()">Ask twice</button>
 <button onclick="fetch('/ask')">Ask</button> <button onclick="work()">Work</button>
 <button onclick="fetch('/minute')">Minute</button>
 <button onclick="setInterval(() => {}, 16)">Tick</button>
@@ -182,6 +184,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for one in asks: one.start()
             for one in asks: one.join()
             return self.answer(200, got)
+        if self.path == "/late":
+            def late():
+                # Nothing tells Spul that this thread is about to ask.
+                threading.Event().wait(0.25)
+                self.pricing("/quick")
+            asks = [threading.Thread(target=self.pricing, args=["/healthz"]), threading.Thread(target=late)]
+            for one in asks: one.start()
+            for one in asks: one.join()
+            return self.answer(200, {})
         if self.path == "/stock":
             try:
                 self.shop("/count")
@@ -190,6 +201,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {"stock": 1})
         if self.path == "/restock":
             return self.answer(200, self.pricing("/stock"))
+        if self.path == "/ask/quick":
+            return self.answer(200, self.pricing("/quick"))
         if self.path == "/ask":
             return self.answer(200, self.pricing("/healthz"))
         self.answer(404, {})
@@ -377,6 +390,19 @@ impl Api {
             ..Query::default()
         };
         self.store.events(&self.run, &query).unwrap()
+    }
+
+    /// The URLs a reorder held, in the order it let their answers go.
+    fn reordered(&self) -> Vec<String> {
+        let held = |e: &Event| {
+            let mut faults = e.body["faults"].as_array().into_iter().flatten();
+            faults.any(|fault| fault["kind"] == "reorder")
+        };
+        let answers = self.events(Stream::Network).into_iter();
+        let answers = answers.filter(|e| e.body["phase"] == "response" && held(e));
+        answers
+            .map(|e| e.body["url"].as_str().unwrap().into())
+            .collect()
     }
 }
 
@@ -907,6 +933,57 @@ async fn answers_a_world_reorders_come_in_the_order_its_seed_draws() {
         orders.insert(got.remove(0));
     }
     assert!(orders.len() > 1, "{orders:?}");
+}
+
+#[tokio::test]
+async fn an_answer_a_reorder_holds_waits_for_one_that_comes_late() {
+    // This seed draws /quick first, which is asked for last.
+    let world = "seed = 0\nfaults = [{ kind = \"reorder\", window = 2, \
+                 match = { url = \"http://pricing/*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/late").await;
+    assert_eq!(
+        api.reordered(),
+        ["http://pricing/quick", "http://pricing/healthz"]
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn late_answers_due_together_are_reordered_too() {
+    // This seed draws /quick, then /healthz, then /work.
+    let world = "seed = 0\nclock = { start = \"2026-01-01T00:00:00Z\" }\nfaults = [\
+                 { kind = \"latency\", ms = 50, match = { url = \"http://pricing/*\" } }, \
+                 { kind = \"reorder\", window = 3, match = { url = \"http://pricing/*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/both").await;
+    let params = json!({"to": "next_timer"});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    let paths = ["quick", "healthz", "work"];
+    assert_eq!(
+        api.reordered(),
+        paths.map(|p| format!("http://pricing/{p}"))
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_reorder_waits_for_what_the_page_s_next_request_leads_to() {
+    // This seed draws /quick first, which is asked for last.
+    let world = "seed = 0\nfaults = [{ kind = \"reorder\", window = 2, \
+                 match = { from = \"shop\", url = \"http://pricing/*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Ask twice").await;
+    assert_eq!(
+        api.reordered(),
+        ["http://pricing/quick", "http://pricing/healthz"]
+    );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
 
 #[tokio::test]
