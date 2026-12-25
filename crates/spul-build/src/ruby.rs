@@ -502,7 +502,11 @@ impl Ruby {
                 self.ruby.to_string_lossy()
             )));
         }
-        let out = self.run(self.bundle(p).args(["install", "--quiet"]), None)?;
+        let mut cmd = self.bundle(p);
+        // Bundler breaks its messages into lines of 80 characters, and
+        // `failure` tells one line: the rest often names the file or gem.
+        cmd.args(["install", "--quiet"]).env("THOR_COLUMNS", "1000");
+        let out = self.run(&mut cmd, None)?;
         Ok((!out.status.success()).then(|| format!("bundle install failed: {}", failure(&out))))
     }
 
