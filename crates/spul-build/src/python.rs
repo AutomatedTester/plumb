@@ -1144,6 +1144,126 @@ mod tests {
         );
     }
 
+    /// A Django project: settings, an app, and tests that end each way a
+    /// test can.
+    fn django() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let manage = r#"import os, sys
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+from django.core.management import execute_from_command_line
+execute_from_command_line(sys.argv)
+"#;
+        let settings = r#"SECRET_KEY = "x"
+INSTALLED_APPS = ["shop"]
+DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": "db.sqlite3"}}
+TEST_RUNNER = "runner.Own"
+"#;
+        let runner = r#"import os
+from django.test.runner import DiscoverRunner
+class Own(DiscoverRunner):
+    def setup_test_environment(self, **kwargs):
+        super().setup_test_environment(**kwargs)
+        os.environ["OWN_RUNNER"] = "1"
+"#;
+        let tests = r#"import os, unittest
+from django.test import TestCase, SimpleTestCase
+from shop.models import Item
+class Items(TestCase):
+    def test_adds(self):
+        Item.objects.create(name="mug")
+        self.assertEqual(Item.objects.count(), 1)
+        self.assertEqual(os.environ["OWN_RUNNER"], "1")
+    def test_counts(self):
+        self.assertEqual(Item.objects.count(), 2)
+    def test_each(self):
+        for n in (1, 2, 3):
+            with self.subTest(n=n):
+                self.assertEqual(n, 1)
+    @unittest.skip("not yet")
+    def test_later(self): pass
+    @unittest.expectedFailure
+    def test_known(self): self.fail()
+class Broken(SimpleTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        raise ValueError("no such till")
+    def test_never(self): pass
+"#;
+        write(
+            r,
+            "pyproject.toml",
+            "[project]\nname = \"shop\"\ndependencies = [\"django\"]\n",
+        );
+        write(r, "manage.py", manage);
+        write(r, "settings.py", settings);
+        write(r, "runner.py", runner);
+        write(r, "shop/__init__.py", "");
+        write(
+            r,
+            "shop/models.py",
+            "from django.db import models\nclass Item(models.Model):\n    name = models.TextField()\n",
+        );
+        write(r, "shop/tests.py", tests);
+        t
+    }
+
+    #[test]
+    fn a_django_project_is_tested_with_manage_py() {
+        let t = django();
+        let py = Python::new(t.path());
+        let items = py.test(&["py:shop".into()]).unwrap();
+        let found: Vec<_> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.outcome, i.reason.as_deref()))
+            .collect();
+        use ItemOutcome::{Fail, Pass, Skipped};
+        assert_eq!(
+            found,
+            [
+                (
+                    "shop::setUpClass (shop.tests.Broken)",
+                    Fail,
+                    Some("ValueError: no such till")
+                ),
+                ("shop::shop.tests.Items.test_adds", Pass, None),
+                (
+                    "shop::shop.tests.Items.test_counts",
+                    Fail,
+                    Some("AssertionError: 0 != 2")
+                ),
+                (
+                    "shop::shop.tests.Items.test_each",
+                    Fail,
+                    Some("AssertionError: 2 != 1")
+                ),
+                ("shop::shop.tests.Items.test_known", Pass, None),
+                (
+                    "shop::shop.tests.Items.test_later",
+                    Skipped,
+                    Some("not yet")
+                ),
+            ]
+        );
+        assert!(!has_pytest(t.path()), "it did not ask for pytest");
+
+        // One that cannot start says why, as the project's own failure.
+        write(t.path(), "settings.py", "import nowhere\n");
+        let items = py.test(&["py:shop".into()]).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "py:shop");
+        let why = items[0].reason.as_deref().unwrap();
+        assert!(why.contains("No module named 'nowhere'"), "{why}");
+    }
+
+    fn has_pytest(project: &Path) -> bool {
+        let python = Python::new(project).projects().unwrap()[0].venv_python();
+        let mut cmd = Command::new(python);
+        cmd.args(["-c", "import pytest"]).stderr(Stdio::null());
+        cmd.status().unwrap().success()
+    }
+
     #[test]
     fn a_test_sees_its_node_dependency_hash() {
         let t = tested();
