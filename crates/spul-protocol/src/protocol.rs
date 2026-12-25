@@ -1102,6 +1102,10 @@ pub struct TimelineQueryResult {
 pub struct BuildRunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    /// Builds only the targets it keeps, of `targets` or of all, and
+    /// everything they depend on. Read as `test.run`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
 }
