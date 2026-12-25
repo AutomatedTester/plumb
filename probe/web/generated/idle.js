@@ -28,6 +28,7 @@ var __spulIdle = (() => {
     MOVING_MS: () => MOVING_MS,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
+    TASK_HOPS: () => TASK_HOPS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
@@ -51,7 +52,8 @@ var __spulIdle = (() => {
     };
   }
   function taskQueue(win) {
-    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const { __spulProbe: probe } = win;
+    const Channel = probe?.MessageChannel ?? win.MessageChannel ?? globalThis.MessageChannel;
     const channel = new Channel();
     const queue = [];
     channel.port1.onmessage = () => queue.shift()?.();
@@ -246,6 +248,75 @@ var __spulIdle = (() => {
     doc.addEventListener?.("load", settled, { capture: true });
     doc.addEventListener?.("error", settled, { capture: true });
   }
+  var TASK_HOPS = 1e3;
+  var TASK_CHECK_MS = 500;
+  function trackTasks(win, tracker, setTimeout) {
+    const Native = win.MessageChannel;
+    if (!Native) return;
+    const probe = probeGlobal(win);
+    if (probe.MessageChannel) return;
+    probe.MessageChannel = Native;
+    const task = taskQueue(win);
+    const trackPosts = (from, to) => {
+      let tracked = true;
+      let onTheirWay = 0;
+      let inARow = 0;
+      let arrived = 0;
+      let end;
+      const finish = () => {
+        end?.();
+        end = void 0;
+        onTheirWay = 0;
+        inARow = 0;
+      };
+      let looking = false;
+      const look = (before, quiet) => {
+        looking = true;
+        setTimeout(() => {
+          looking = false;
+          if (!end) return;
+          const still = arrived === before;
+          if (still && quiet) {
+            tracked = false;
+            finish();
+          } else look(arrived, still);
+        }, TASK_CHECK_MS);
+      };
+      const post = from.postMessage;
+      from.postMessage = (...args) => {
+        post.apply(from, args);
+        if (!tracked) return;
+        onTheirWay++;
+        if (end) return;
+        end = tracker.begin("task");
+        if (!looking) look(arrived, false);
+      };
+      to.addEventListener("message", () => {
+        if (!end) return;
+        onTheirWay--;
+        arrived++;
+        if (++inARow >= TASK_HOPS) {
+          tracked = false;
+          finish();
+        } else if (onTheirWay === 0) {
+          task(() => {
+            if (onTheirWay === 0) finish();
+          });
+        }
+      });
+      win.addEventListener("pageshow", (e) => {
+        if (e?.persisted) finish();
+      });
+    };
+    win.MessageChannel = new Proxy(Native, {
+      construct(target, args, newTarget) {
+        const channel = Reflect.construct(target, args, newTarget);
+        trackPosts(channel.port1, channel.port2);
+        trackPosts(channel.port2, channel.port1);
+        return channel;
+      }
+    });
+  }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
   var MOVING_MS = 1e3;
@@ -404,6 +475,7 @@ var __spulIdle = (() => {
     const frame = nextFrame(win, raf, setTimeout);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
     if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
+    trackTasks(win, tracker, setTimeout);
     trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
     if (getAnimations) {

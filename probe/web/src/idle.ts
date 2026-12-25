@@ -3,8 +3,8 @@
 // The probe tells the daemon when the page is busy and when it is idle, so
 // the daemon settles on a signal instead of a sleep. The page is idle when
 // nothing is pending: no fetch or XHR, no timer due, no frame requested, no
-// finite animation running, no image loading (unless lazy), no registered
-// one-off work. Declared periodic work (setInterval, infinite animations,
+// finite animation running, no image loading (unless lazy), no message on
+// its way between two ports of the page's own, no registered one-off work. Declared periodic work (setInterval, infinite animations,
 // `register(work, true)`) never keeps it busy.
 //
 // Every committing input (pointerdown, keydown, wheel) is marked at once
@@ -31,7 +31,9 @@
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
-// loop) counts as periodic, so it cannot keep the page busy forever. Timers
+// loop) counts as periodic, so it cannot keep the page busy forever. So
+// does a MessageChannel that never falls quiet, after TASK_HOPS messages.
+// Timers
 // further out than TIMER_HORIZON_MS are background work too.
 //
 // Under a virtual clock (src/clock.ts) the clock probe owns timers,
@@ -313,6 +315,100 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
   doc.addEventListener?.("error", settled, { capture: true });
 }
 
+/** How many messages in a row a channel carries before it is background work. */
+export const TASK_HOPS = 1000;
+
+/** How often a channel with messages on their way is looked at. */
+const TASK_CHECK_MS = 500;
+
+/**
+ * A message on its way between the two ports of a MessageChannel is how a
+ * page gives itself a task that is not a timer: React renders, and runs the
+ * effects that fetch, in tasks it posts this way. The channel is busy from
+ * the first message until one has arrived and its handler has posted no
+ * other.
+ *
+ * A port can also be sent to a worker or a frame, closed, or never started,
+ * and its messages then arrive nowhere the probe can see. A channel that
+ * delivers nothing between two looks is no longer tracked. `setTimeout` must
+ * not be tracked work.
+ */
+function trackTasks(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  setTimeout: (cb: () => void, ms: number) => unknown,
+): void {
+  const Native = win.MessageChannel;
+  if (!Native) return;
+  const probe = probeGlobal(win);
+  if (probe.MessageChannel) return;
+  probe.MessageChannel = Native;
+  const task = taskQueue(win);
+
+  const trackPosts = (from: MessagePort, to: MessagePort) => {
+    let tracked = true;
+    let onTheirWay = 0;
+    let inARow = 0;
+    let arrived = 0;
+    let end: (() => void) | undefined;
+    const finish = () => {
+      end?.();
+      end = undefined;
+      onTheirWay = 0;
+      inARow = 0;
+    };
+    let looking = false;
+    const look = (before: number, quiet: boolean) => {
+      looking = true;
+      setTimeout(() => {
+        looking = false;
+        if (!end) return;
+        const still = arrived === before;
+        // Looked at twice: a page that was held up delivers in between.
+        if (still && quiet) {
+          tracked = false;
+          finish();
+        } else look(arrived, still);
+      }, TASK_CHECK_MS);
+    };
+    const post = from.postMessage;
+    from.postMessage = (...args: unknown[]) => {
+      (post as (...a: unknown[]) => void).apply(from, args);
+      if (!tracked) return;
+      onTheirWay++;
+      if (end) return;
+      end = tracker.begin("task");
+      if (!looking) look(arrived, false);
+    };
+    // Heard before the page's own handler, which runs in the same task.
+    to.addEventListener("message", () => {
+      if (!end) return;
+      onTheirWay--;
+      arrived++;
+      if (++inARow >= TASK_HOPS) {
+        tracked = false;
+        finish();
+      } else if (onTheirWay === 0) {
+        task(() => {
+          if (onTheirWay === 0) finish();
+        });
+      }
+    });
+    // Firefox drops what is on its way when it puts a page aside.
+    win.addEventListener("pageshow", (e) => {
+      if ((e as PageTransitionEvent | undefined)?.persisted) finish();
+    });
+  };
+  win.MessageChannel = new Proxy(Native, {
+    construct(target, args, newTarget) {
+      const channel = Reflect.construct(target, args, newTarget) as MessageChannel;
+      trackPosts(channel.port1, channel.port2);
+      trackPosts(channel.port2, channel.port1);
+      return channel;
+    },
+  });
+}
+
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
@@ -582,6 +678,7 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
   if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
 
+  trackTasks(win, tracker, setTimeout);
   trackImages(win, tracker, later);
 
   const getAnimations = win.document?.getAnimations;
