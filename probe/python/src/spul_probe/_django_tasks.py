@@ -6,9 +6,11 @@ row carries the trace on to the worker, in the JSON that holds its
 arguments, where the worker reads only those. A task for later is work once
 it is due, and is on the clock until then.
 
-The worker looks for tasks on real time. The queries it does that with are
-its own: they are neither work nor recorded.
+The worker looks for tasks on real time. The queries it does that with, and
+those that keep how a task went, are its own: they are neither work nor recorded.
 """
+
+import functools
 
 from . import _db, _http, _jobs
 from ._imports import after_import
@@ -32,19 +34,29 @@ def _instrument_backend(probe, Backend):
         due = task.run_after.timestamp() * 1000.0 if task.run_after is not None else None
         _jobs.Job(probe, task.queue_name, task.name, str(result.id)).queued(due)
 
-    def enqueue_(self, task, args, kwargs):
+    def once_committed(result):
         from django.db import router, transaction
 
         from django_tasks_db.models import DBTaskResult
 
+        report = functools.partial(queued, result)
+        try:
+            transaction.on_commit(report, using=router.db_for_write(DBTaskResult), robust=True)
+        except transaction.TransactionManagementError:
+            # The application commits by hand, which nothing tells of.
+            report()
+
+    def enqueue_(self, task, args, kwargs):
         result = enqueue(self, task, args, kwargs)
-        transaction.on_commit(lambda: queued(result), using=router.db_for_write(DBTaskResult))
+        once_committed(result)
         return result
 
     async def aenqueue_(self, task, args, kwargs):
-        # Django has no transactions in async code.
+        from asgiref.sync import sync_to_async
+
         result = await aenqueue(self, task, args, kwargs)
-        queued(result)
+        # In the thread that queued it, which may have a transaction open.
+        await sync_to_async(once_committed, thread_sensitive=True)(result)
         return result
 
     Backend.enqueue = enqueue_
@@ -54,6 +66,7 @@ def _instrument_backend(probe, Backend):
 def _instrument_model(Result):
     save = Result.save
     set_failed = Result.set_failed
+    set_successful = Result.set_successful
 
     def save_(self, *args, **kwargs):
         t = _http.trace.get()
@@ -63,10 +76,25 @@ def _instrument_model(Result):
 
     def set_failed_(self, error):
         self._spul_error = error
-        return set_failed(self, error)
+        with _db.its_own():
+            return set_failed(self, error)
+
+    def set_successful_(self, value):
+        with _db.its_own():
+            return set_successful(self, value)
 
     Result.save = save_
+    Result.set_successful = set_successful_
     Result.set_failed = set_failed_
+
+
+def _name(result):
+    """The task's name, or, of one that cannot be loaded, what its row calls
+    it: the worker is to find that out for itself, and mark it failed."""
+    try:
+        return result.task_name
+    except Exception:  # noqa: BLE001
+        return result.task_path.rsplit(".", 1)[-1]
 
 
 def _instrument_worker(probe, Worker):
@@ -82,7 +110,7 @@ def _instrument_worker(probe, Worker):
         token = _http.trace.set(t)
         try:
             with _db.its_own(False):
-                running = _jobs.Job(probe, result.queue_name, result.task_name, str(result.id)).run()
+                running = _jobs.Job(probe, result.queue_name, _name(result), str(result.id)).run()
                 running.__enter__()
                 error = None
                 try:

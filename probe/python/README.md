@@ -90,7 +90,8 @@ django-tasks-db, are reported without a call: queued once the transaction
 that enqueues them commits, and run by `manage.py db_worker` in the trace
 they were queued in, which the probe keeps in the task's row beside its
 arguments. A task with a `run_after` is work only from then; until it is due,
-it is one of the service's timers. The worker's own polling is not recorded.
+it is one of the service's timers (on real time, nothing waits for it). The
+worker's own queries are not recorded.
 
 Not yet: other ASGI and WSGI servers (hypercorn, daphne, uWSGI), asyncpg's
 `executemany`, cursors and `copy_*`, psycopg's server-side cursors,
