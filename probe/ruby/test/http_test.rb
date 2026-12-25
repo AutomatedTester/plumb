@@ -123,11 +123,35 @@ class HttpTest < Minitest::Test
     echo&.close
   end
 
+  # As rack-mini-profiler and others do.
+  def test_a_library_may_wrap_a_call_by_an_alias
+    script = <<~RUBY
+      require "net/http"
+      class Net::HTTP
+        alias_method :request_before, :request
+        def request(...) = request_before(...)
+      end
+      server = TCPServer.new("127.0.0.1", 0)
+      Thread.new do
+        client = server.accept
+        client.gets("\\r\\n\\r\\n")
+        client.write("HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok")
+      end
+      puts Net::HTTP.get(URI("http://127.0.0.1:\#{server.addr[1]}/x"))
+    RUBY
+    FakeDaemon.run(script) do |daemon, peer|
+      assert_equal "ok", daemon.line
+      call = peer.wait_for("call") { |m| m["items"]&.any? }
+      assert_equal 1, call["items"].size
+      peer.wait_for("idle", after: call) { |m| m["items"] == [] }
+    end
+  end
+
   def test_a_call_that_fails_is_over
     script = <<~RUBY
       require "net/http"
       server = TCPServer.new("127.0.0.1", 0)
-      Thread.new { server.accept.close }
+      Thread.new { server.accept.tap { |client| client.gets("\\r\\n\\r\\n") }.close }
       begin
         Net::HTTP.start("127.0.0.1", server.addr[1], max_retries: 0) { |http| http.get("/x") }
       rescue EOFError

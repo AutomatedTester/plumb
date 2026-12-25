@@ -6,6 +6,7 @@ require_relative "constants"
 require_relative "http"
 require_relative "jobs"
 require_relative "trace"
+require_relative "wrapping"
 
 module SpulProbe
   # The queries a service runs through pg, which Active Record uses too. Each
@@ -89,7 +90,7 @@ module SpulProbe
     module Picking
       def async_api=(...)
         super
-        prepend(Connection) unless include?(Connection)
+        Wrapping.wrap(self, Connection) unless include?(Connection)
       end
     end
 
@@ -124,7 +125,7 @@ module SpulProbe
 
     def self.install
       Constants.on("PG::Connection") { |connection| connection.singleton_class.prepend(Picking) }
-      Constants.on("ActiveRecord::ConnectionAdapters::AbstractAdapter") { |adapter| adapter.prepend(Schema) }
+      Constants.on("ActiveRecord::ConnectionAdapters::AbstractAdapter") { |adapter| Wrapping.wrap(adapter, Schema) }
     end
   end
 end
