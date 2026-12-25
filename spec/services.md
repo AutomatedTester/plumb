@@ -55,7 +55,7 @@ whether it carries a probe and the workers that run beside it.
 | `port` | required | The port it listens on; Spul also sets `PORT`. |
 | `ready` | none | A path Spul polls with `GET` until it answers 2xx; without it, the service is ready once its port accepts connections. |
 | `env` | none | Extra environment variables. |
-| `database` | none | A key of `[databases]`; Spul sets `DATABASE_URL`. |
+| `database` | none | A key of `[databases]`, or a list of them; Spul sets the variable of each, `DATABASE_URL` or `REDIS_URL` unless it says otherwise. |
 | `probe` | `true` for `node`, `python` and `ruby`, `false` for `other` | Whether Spul loads its service probe. |
 | `periodic` | none | Work on a schedule, which settling never waits for. |
 
@@ -110,7 +110,8 @@ follows a job from the process that queues it to the one that runs it is in
 
 ### Databases
 
-A database (`Database`) is a Postgres database, built in one of two ways.
+A database (`Database`) is a Postgres or a Redis one
+([below](#redis)). A Postgres database is built in one of two ways.
 `migrations` is a directory whose files Spul applies in name order. `migrate`
 (`Migrate`) is the project's own command, for a framework that keeps its
 migrations in a form only it can read:
@@ -127,7 +128,7 @@ inputs = ["examples/shop-rails/db"]
 ```
 
 The command runs without a shell in `dir`, with `env` and with
-`DATABASE_URL` naming an empty database. It runs before any service starts,
+`DATABASE_URL`, or the database's `variable`, naming an empty database. It runs before any service starts,
 with no probe and on real time. If it exits with anything but 0, the session
 fails to start with a tool error that shows the end of its output. `inputs`
 names the files and directories that decide what it writes; Spul cannot see
@@ -160,6 +161,50 @@ server, or writes the time. A row that a migration or a command inserts may
 still take its time or random id from the real clock, and then has the same
 value in every session given that copy.
 
+#### Redis
+
+A Redis database holds a queue, a cache or the like, and starts empty:
+
+```toml
+[services.shop]
+start = ["node", "dist/server.js"]
+runtime = "node"
+port = 3000
+database = ["shop", "jobs", "cache"]
+
+[databases.jobs]
+engine = "redis"
+
+[databases.cache]
+engine = "redis"
+variable = "CACHE_URL"
+```
+
+- It has no `migrations`, `migrate`, `also` or `seed`.
+- A service gets its URL as `REDIS_URL`, or in `variable`, which a Postgres
+  database can have too. If two databases of a service set the same variable,
+  or the service's own `env` sets it, that is a tool error that says to give
+  one of them another `variable`.
+- Each Redis database of a session is a server of its own, which writes
+  nothing to disk. A reset empties it. A snapshot saves its data and a
+  restore loads it, with the session's other databases. Its inputs are those
+  of a database built from nothing (`spec/world.md`).
+- The probe records each command the application sends as a `query`: the
+  statement is the command and its keys, never its values, and for a script
+  the command, the name the library gives the script, if any, and the keys.
+- A command is work until it is answered, as a query is. A read that blocks
+  until there is something to read (`BLPOP`, `BZPOPMIN`, `XREAD` with
+  `BLOCK`, `SUBSCRIBE` and their like) is not, and what a queue library asks
+  for itself is neither recorded nor waited for: its jobs are.
+- **Expiry keeps real time.** Redis ends a key's time to live by the
+  machine's clock, so `clock.advance` expires nothing. A library that passes
+  its own time to Redis, as BullMQ does for delayed jobs, is on the session's
+  clock.
+- Spul runs the `redis-server` on `PATH`, or the one that
+  `SPUL_REDIS_SERVER` names. If there is none, the session fails to start
+  with a tool error that says so. Redis has no build of its own for Windows;
+  a compatible server works there.
+
 ### What Spul sets in a service
 
 Spul starts each service in the slice with its `env` and these variables,
@@ -168,7 +213,7 @@ which `env` cannot set (the schema rejects them there):
 | Variable | Value |
 | --- | --- |
 | `PORT` | The service's `port`. |
-| `DATABASE_URL` | Its database's URL, when it names one, and beside it each variable of that database's `also`. |
+| `DATABASE_URL`, `REDIS_URL` | The URL of each database it names, in that database's `variable` where it has one, and beside it each variable of its `also`. |
 | `SPUL_SERVICE_<NAME>_URL` | For each other service, the URL that reaches it through the world. `<NAME>` is the service's name upper-cased, with `-` read as `_`. |
 | `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN`, `SPUL_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
 | `NODE_OPTIONS`, `PYTHONPATH`, `RUBYOPT` and `RUBYLIB` | For a service with a probe: the existing value with the probe added, so it loads before the application. |

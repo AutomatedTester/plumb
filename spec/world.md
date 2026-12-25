@@ -467,6 +467,9 @@ inputs=<the snapshot's inputs, as above>
 <name>=<that database's inputs>               (one line per database, by name)
 ```
 
+A Redis database is built from nothing: its inputs are the hash of
+`spul.database-inputs.v1` and `engine=redis`, joined by `\n`:
+`sha256:76425d09b2fce9a97e08c994d36b3b15c6d20db73a6476ebec80d20992683956`.
 Names are distinct. So with migrations `sha256:abab…ab` and seed
 `sha256:cdcd…cd`, a database's inputs are
 `sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713`
@@ -476,9 +479,9 @@ example above gives
 `sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e`;
 adding a seedless `audit` database as well gives
 `sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb`.
-`world::database_inputs` and `world::fold_databases` in Rust, and
-`databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
-snapshot with no `databases` is not folded.
+`world::database_inputs`, `world::redis_inputs` and `world::fold_databases`
+in Rust, and `databaseInputs`, `redisInputs` and `foldDatabases` in
+`client/ts`, compute them. A snapshot with no `databases` is not folded.
 
 `snapshot.save` with `databases` (`DatabaseKey`) checks that `inputs` is
 the folded hash (`invalid_params` otherwise), then copies each database

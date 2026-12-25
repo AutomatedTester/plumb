@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use spul_protocol::services::{Service, ServicesConfig};
+use spul_protocol::services::{DatabaseEngine, Service, ServicesConfig};
 use spul_protocol::tool::{ToolError, ToolResult};
 
 use crate::env::env_name;
@@ -47,12 +47,23 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
             let service = services
                 .get(&name)
                 .ok_or_else(|| bad(format!("no service called {name} in [services]")))?;
-            if let Some(db) = &service.database {
-                if !databases.is_some_and(|d| d.contains_key(db)) {
+            for db in service.databases() {
+                let Some(database) = databases.and_then(|d| d.get(db)) else {
                     return Err(bad(format!(
                         "service {name} names database {db}, which [databases] does not declare"
                     )));
+                };
+                if database.engine == DatabaseEngine::Redis {
+                    return Err(ToolError::NotImplemented("a Redis database"));
                 }
+                if database.variable.is_some() {
+                    return Err(ToolError::NotImplemented("a database's variable"));
+                }
+            }
+            if service.databases().len() > 1 {
+                return Err(ToolError::NotImplemented(
+                    "a service with several databases",
+                ));
             }
             if service.workers.is_some() {
                 return Err(ToolError::NotImplemented("a service's workers"));
