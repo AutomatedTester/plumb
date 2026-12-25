@@ -374,7 +374,7 @@ impl Shared {
     /// Whether nothing is to come between a service and other hosts.
     fn passes_on(&self) -> bool {
         let faults = self.options.world.faults.as_ref();
-        self.lock().gate.is_open() && faults.is_none_or(Vec::is_empty)
+        self.lock().gate.is_open() && faults.map_or(true, Vec::is_empty)
     }
 
     async fn passed_on(
