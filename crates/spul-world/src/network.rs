@@ -703,7 +703,6 @@ impl Interceptor {
             told: me.told.clone(),
             asked_by: HashMap::new(),
             redirected: HashMap::new(),
-            sending: HashMap::new(),
             caught: HashMap::new(),
             catches: caught,
         };
@@ -1636,9 +1635,6 @@ struct Task {
     asked_by: HashMap<Hop, Value>,
     /// The redirects given to the browser whose next request has not come.
     redirected: HashMap<Hop, Redirect>,
-    /// The `network.beforeRequestSent` of each request the browser was told
-    /// to send, for the catcher to get its body: see [`Task::fetches_body`].
-    sending: HashMap<Hop, Value>,
     /// The requests caught, until the browser is done with them.
     caught: HashMap<Hop, CaughtHop>,
     catches: mpsc::UnboundedSender<Caught>,
@@ -1657,13 +1653,11 @@ struct Redirect {
 
 /// A request the catcher holds.
 struct CaughtHop {
-    /// The `network.beforeRequestSent` of it.
+    /// The `network.beforeRequestSent` announced for it.
     asked: Value,
     body: Bytes,
     /// Gone once the gate has answered.
     reply: Option<oneshot::Sender<Reply>>,
-    /// Whether the browser itself tells of it, and how it ends.
-    told: bool,
     /// The answer's status and headers.
     answer: Option<(u16, Value)>,
     /// Whether the browser may refuse the page the answer. It then says that
@@ -1716,7 +1710,7 @@ impl Task {
                     continue;
                 }
                 Some(caught) = catches.recv() => {
-                    self.catch(caught).await;
+                    self.catch(caught);
                     continue;
                 }
                 Some(_) = self.asking.join_next() => continue,
@@ -1741,7 +1735,7 @@ impl Task {
                 }
                 _ = &mut stop => {
                     while let Ok(caught) = catches.try_recv() {
-                        self.catch(caught).await;
+                        self.catch(caught);
                     }
                     let answered: Vec<Hop> = self.caught.keys().cloned().collect();
                     for hop in &answered {
@@ -1780,7 +1774,6 @@ impl Task {
                 "network.fetchError" => {
                     self.failed(&event.params);
                     let hop = catcher::hop(&event.params);
-                    self.sending.remove(&hop);
                     self.redirected.retain(|(id, _), _| *id != hop.0);
                     self.caught.remove(&hop);
                     self.delivered(&event.params).await;
@@ -1882,10 +1875,6 @@ impl Task {
             // The browser's own favicon request is no part of the page.
             .filter(|_| !is_browser_favicon(params))
             .and_then(|s| s.names(&url).map(|named| (s, named)));
-        let needs_body = service.is_some() || self.gate.asks_tape(&method, &url);
-        if needs_body && self.fetches_body(params) {
-            return self.fetch_body(params).await;
-        }
         let (mut differs, mut unread) = (None, false);
         let decision = match &service {
             // Nothing else answers for it.
@@ -2079,38 +2068,6 @@ impl Task {
         self.send(command, args, &what, index, key).await;
         if continues {
             self.release().await;
-        }
-        Ok(())
-    }
-
-    /// Whether the body of a request can only be had from the catcher.
-    ///
-    /// Chrome does not give the body of a page's own request, a form's, while
-    /// it holds that request.
-    fn fetches_body(&self, params: &Value) -> bool {
-        let request = &params["request"];
-        params["navigation"].is_string()
-            && has_request_body(request["method"].as_str().unwrap_or_default())
-            && lock(&self.state).catching
-            && catcher::is_catchable(request["url"].as_str().unwrap_or_default())
-            && !self.caught.contains_key(&catcher::hop(params))
-    }
-
-    /// Has the browser send a request it holds, which then stops at the
-    /// catcher: see [`Task::catch`].
-    async fn fetch_body(&mut self, params: &Value) -> ToolResult<()> {
-        let hop = catcher::hop(params);
-        let args = json!({"request": hop.0});
-        self.sending.insert(hop.clone(), params.clone());
-        let bidi = self.owner.bidi();
-        let sent = bidi.command("network.continueRequest", args).await;
-        if let Err(e) = sent {
-            self.sending.remove(&hop);
-            // The page went away: nothing waits for it.
-            let gone = matches!(&e, BidiError::Command { error, .. } if error == "no such request");
-            if !gone {
-                return Err(e.into());
-            }
         }
         Ok(())
     }
@@ -2393,7 +2350,7 @@ impl Task {
     }
 
     /// A request has reached the catcher, or its answer the browser.
-    async fn catch(&mut self, caught: Caught) {
+    fn catch(&mut self, caught: Caught) {
         let missed = match caught {
             Caught::Request(missed) => missed,
             Caught::Delivered(hop) => {
@@ -2421,31 +2378,6 @@ impl Task {
             body,
             reply,
         } = missed;
-        let sent = self.sending.iter().find(|(_, asked)| {
-            let request = &asked["request"];
-            let asked = request["url"].as_str().unwrap_or_default();
-            request["method"] == method && asked.split('#').next() == Some(url.as_str())
-        });
-        if let Some(hop) = sent.map(|(hop, _)| hop.clone()) {
-            let Some(asked) = self.sending.remove(&hop) else {
-                return;
-            };
-            let caught = CaughtHop {
-                asked: asked.clone(),
-                body,
-                reply: Some(reply),
-                told: true,
-                answer: None,
-                refusable: false,
-            };
-            self.caught.insert(hop, caught);
-            // Now the gate can decide.
-            if let Err(e) = self.before_request(&asked).await {
-                lock(&self.state).tool_errors.push(e.to_string());
-            }
-            self.progress.notify_waiters();
-            return;
-        }
         let request = json!({"method": method, "url": url});
         if self.held_back(&method, &url).is_none() || self.to_record(&request) {
             let _ = reply.send(Reply::Forward);
@@ -2485,7 +2417,6 @@ impl Task {
             asked: asked.clone(),
             body,
             reply: Some(reply),
-            told: false,
             answer: None,
             refusable: false,
         };
@@ -2537,14 +2468,12 @@ impl Task {
         if let Reply::Answer(response, _) = &answer {
             let status = response.status().as_u16();
             if let Some(redirect) = redirect {
-                if !caught.told {
-                    // Told first: the browser may ask for the next at once.
-                    let bidi = self.owner.bidi();
-                    self.told
-                        .completed(bidi, &redirect.asked, status, &redirect.headers);
-                }
+                // Told first: the browser may ask for the next at once.
+                let bidi = self.owner.bidi();
+                self.told
+                    .completed(bidi, &redirect.asked, status, &redirect.headers);
                 self.redirected.insert(hop.clone(), redirect);
-            } else if !caught.told {
+            } else {
                 caught.refusable = !readable(&caught.asked, response.headers());
                 caught.answer = Some((status, args["headers"].clone()));
             }
@@ -2560,15 +2489,6 @@ impl Task {
     }
 
     async fn completed(&mut self, params: &Value) -> ToolResult<()> {
-        // It was to stop at the catcher, and something else answered.
-        if let Some(asked) = self.sending.remove(&catcher::hop(params)) {
-            let request = &asked["request"];
-            lock(&self.state).escaped(&format!(
-                "{} {}",
-                request["method"].as_str().unwrap_or_default(),
-                request["url"].as_str().unwrap_or_default(),
-            ));
-        }
         let id = params["request"]["request"].as_str().unwrap_or_default();
         let redirect_count = params["redirectCount"].as_u64().unwrap_or(0);
         let waiting = {

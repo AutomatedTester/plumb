@@ -115,6 +115,33 @@ impl Scripted {
         self.event("beforeRequestSent", 0, method, url, held);
     }
 
+    /// The page posts a form to `url`, and the gate holds the request.
+    fn posts(&self, id: &str, url: &str, size: usize) {
+        let form = json!({
+            "isBlocked": true, "intercepts": ["gate"], "navigation": "n",
+            "request": {
+                "request": id, "method": "POST", "url": url, "bodySize": size,
+                "headers": [{"name": "X-Told", "value": {"type": "string", "value": id}}],
+            },
+        });
+        self.event("beforeRequestSent", 0, "", "", form);
+    }
+
+    /// Returns once the gate has let a request go on.
+    async fn sent(&mut self, id: &str) {
+        let went = async {
+            loop {
+                let command = self.heard.recv().await.unwrap();
+                if command["method"] == "network.continueRequest"
+                    && command["params"]["request"] == id
+                {
+                    return;
+                }
+            }
+        };
+        within(went).await;
+    }
+
     /// The browser follows a redirect and holds the next request, `hop` by
     /// its count.
     fn follows(&self, hop: u64, method: &str, url: &str) {
@@ -633,23 +660,13 @@ async fn a_form_s_body_reaches_the_service() {
     let world = world("gated");
     let services = services(&world, port).await;
     let mut c = Catching::new(world, Some(services)).await;
-    let form = json!({
-        "isBlocked": true, "intercepts": ["gate"], "navigation": "n",
-        "request": {
-            "request": "r1", "method": "POST", "url": "http://shop/basket#top", "bodySize": 5,
-            "headers": [{"name": "X-Told", "value": {"type": "string", "value": "yes"}}],
-        },
-    });
-    c.browser.event("beforeRequestSent", 0, "", "", form);
-    let went = async {
-        while c.browser.heard.recv().await.unwrap()["method"] != "network.continueRequest" {}
-    };
-    within(went).await;
+    c.browser.posts("r1", "http://shop/basket#top", 5);
+    c.browser.sent("r1").await;
     let answer = c.asked("POST", "http://shop/basket", "", "q=a+b").await;
     assert!(answer.ends_with("\r\n\r\nserved"), "{answer}");
     let served = served.await.unwrap();
     assert!(served.starts_with("POST /basket HTTP/1.1\r\n"), "{served}");
-    assert!(served.contains("x-told: yes\r\n"), "{served}");
+    assert!(served.contains("x-told: r1\r\n"), "{served}");
     assert!(served.ends_with("\r\n\r\nq=a+b"), "{served}");
     // The browser itself tells how it ends.
     assert_eq!(
@@ -661,6 +678,58 @@ async fn a_form_s_body_reaches_the_service() {
     assert_eq!(report.tool_errors, [""; 0]);
     let page = report.handled.iter().filter(|h| h.request == "r1");
     assert_eq!(page.count(), 1);
+}
+
+/// Another form can have been posted to the same address: its body is not
+/// taken for this one's.
+#[tokio::test]
+async fn a_form_gets_no_other_form_s_body() {
+    let world = world("gated");
+    let (port, served) = server(SERVED).await;
+    let services = services(&world, port).await;
+    let mut c = Catching::new(world, Some(services)).await;
+    c.browser.posts("r1", "http://shop/basket", 5);
+    c.browser.sent("r1").await;
+    let mut other_page = TcpStream::connect(c.catcher.address()).await.unwrap();
+    let other = "POST http://shop/basket HTTP/1.1\r\nHost: shop\r\nContent-Length: 6\r\n\r\nq=late";
+    other_page.write_all(other.as_bytes()).await.unwrap();
+    let answer = c.asked("POST", "http://shop/basket", "", "q=one").await;
+    assert!(answer.ends_with("\r\n\r\nserved"), "{answer}");
+    let served = served.await.unwrap();
+    assert!(served.contains("x-told: r1\r\n"), "{served}");
+    assert!(served.ends_with("\r\n\r\nq=one"), "{served}");
+}
+
+/// The gate stops only once it has the form, or says that it does not.
+#[tokio::test]
+async fn a_form_that_never_reaches_the_proxy_is_a_tool_error() {
+    let world = world("gated");
+    let services = services(&world, 1).await;
+    let mut c = Catching::new(world, Some(services)).await;
+    c.browser.posts("r1", "http://shop/basket", 5);
+    c.browser.sent("r1").await;
+    let why = json!({"errorText": "net::ERR_PROXY_CONNECTION_FAILED"});
+    c.browser
+        .event("fetchError", 0, "POST", "http://shop/basket", why);
+    c.browser.caught_up().await;
+    let expected = "POST http://shop/basket: it did not reach Spul's proxy: \
+                    net::ERR_PROXY_CONNECTION_FAILED";
+    assert_eq!(within(c.gate.stop()).await.tool_errors, [expected]);
+}
+
+/// A page that posts twice gives up on the first.
+#[tokio::test]
+async fn a_form_the_page_gives_up_on_is_no_tool_error() {
+    let world = world("gated");
+    let services = services(&world, 1).await;
+    let mut c = Catching::new(world, Some(services)).await;
+    c.browser.posts("r1", "http://shop/basket", 5);
+    c.browser.sent("r1").await;
+    let why = json!({"errorText": "net::ERR_ABORTED"});
+    c.browser
+        .event("fetchError", 0, "POST", "http://shop/basket", why);
+    c.browser.caught_up().await;
+    assert_eq!(within(c.gate.stop()).await.tool_errors, [""; 0]);
 }
 
 /// Chrome can mix up the request after a caught one with it: it gives it the
