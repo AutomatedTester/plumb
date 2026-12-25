@@ -162,11 +162,19 @@ struct Steps {
     /// Whether a start, or a cancelling, was heard of before its queueing.
     /// One at most, as a job that also runs unqueued (a nightly one) would
     /// then hide each later queueing.
-    ahead: bool,
+    ahead: Option<Ahead>,
     /// Whether it has ever started or been cancelled.
     taken: bool,
     /// The processes that said it waits, and have yet to say it was queued.
     announced: BTreeSet<u64>,
+}
+
+/// A step of a job that came before the record that it was queued.
+struct Ahead {
+    /// The process that started the job, or cancelled it.
+    pid: u64,
+    /// Whether the job still runs there.
+    runs: bool,
 }
 
 /// A job queued.
@@ -189,16 +197,18 @@ impl Wait {
 
 impl Steps {
     fn queue(&mut self, wait: Wait) {
-        if self.ahead && wait.due_ms.is_none() {
-            self.ahead = false;
-        } else {
+        // What was done with it already was done to this queueing, unless the
+        // process that did it queues the job again since.
+        let ahead = self.ahead.take();
+        let its = ahead.is_some_and(|ahead| ahead.runs || ahead.pid != wait.pid);
+        if !its || wait.due_ms.is_some() {
             self.waits.push(wait);
         }
     }
 
     /// Ends the queueing that a start most likely follows: the oldest that is
     /// due, or the first to fall due, as the clock may be on its way there.
-    fn start(&mut self, now_ms: f64) {
+    fn start(&mut self, pid: u64, now_ms: f64) {
         let due = self.waits.iter().position(|wait| wait.is_due(now_ms));
         let next = || {
             let later = self.waits.iter().enumerate();
@@ -209,20 +219,20 @@ impl Steps {
             later.map(|(at, _)| at)
         };
         let at = due.or_else(next);
-        self.take(at);
+        self.take(at, Ahead { pid, runs: true });
     }
 
     /// Ends the oldest queueing, due or not: the job was taken off the queue.
-    fn cancel(&mut self) {
+    fn cancel(&mut self, pid: u64) {
         let at = (!self.waits.is_empty()).then_some(0);
-        self.take(at);
+        self.take(at, Ahead { pid, runs: false });
     }
 
-    fn take(&mut self, at: Option<usize>) {
+    fn take(&mut self, at: Option<usize>, ahead: Ahead) {
         self.taken = true;
         match at {
             Some(at) => drop(self.waits.remove(at)),
-            None => self.ahead = true,
+            None => self.ahead = Some(ahead),
         }
     }
 }
@@ -236,7 +246,8 @@ fn waiting_jobs(items: &[ServiceWork]) -> BTreeSet<String> {
 
 impl Session {
     /// Whether `work`, of the process `pid`, is a job said to wait that has
-    /// started or been cancelled since, as far as the records so far tell. The process that queued it may not know.
+    /// started or been cancelled since, as far as the records so far
+    /// tell. The process that queued it may not know.
     fn has_started(&self, service: &str, pid: u64, work: &ServiceWork) -> bool {
         if work.kind != WorkKind::Job || work.queued != Some(true) {
             return false;
@@ -292,7 +303,12 @@ impl Session {
     ) {
         for id in now.difference(before) {
             let its = (service.to_owned(), id.clone());
-            self.jobs.entry(its).or_default().announced.insert(pid);
+            let steps = self.jobs.entry(its).or_default();
+            // One queued for later is listed once it is due, long after it
+            // was said to be queued.
+            if !steps.waits.iter().any(|wait| wait.pid == pid) {
+                steps.announced.insert(pid);
+            }
         }
         for id in before.difference(now) {
             if let Some(steps) = self.jobs.get_mut(&(service.to_owned(), id.clone())) {
@@ -861,9 +877,14 @@ impl Hub {
                         job: job.clone(),
                     });
                 }
-                JobPhase::Started => steps.start(now),
-                JobPhase::Cancelled => steps.cancel(),
-                JobPhase::Finished | JobPhase::Failed => return,
+                JobPhase::Started => steps.start(pid, now),
+                JobPhase::Cancelled => steps.cancel(pid),
+                JobPhase::Finished | JobPhase::Failed => {
+                    if let Some(ahead) = steps.ahead.as_mut().filter(|ahead| ahead.pid == pid) {
+                        ahead.runs = false;
+                    }
+                    return;
+                }
             }
             let mut left = std::mem::take(&mut s.left);
             left.retain(|(service, pid, work)| !s.has_started(service, *pid, work));
@@ -903,6 +924,12 @@ impl Hub {
         let until = Instant::now() + QUEUED_FIRST;
         while announced() {
             if !matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) {
+                // It never will, and holds up no later start.
+                let mut state = self.lock();
+                let session = state.sessions.get_mut(session);
+                if let Some(steps) = session.and_then(|s| s.jobs.get_mut(&its)) {
+                    steps.announced.clear();
+                }
                 return;
             }
         }
