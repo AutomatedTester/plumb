@@ -12,7 +12,7 @@ from sqlmodel import Session, text
 from app import mail
 from app.config import settings
 from app.db import engine
-from app.jobs import jobs, send_receipt
+from app.jobs import jobs, retry_stalled_jobs, send_receipt
 from tests.conftest import HOME, cart_of
 
 
@@ -60,6 +60,12 @@ def number(committed: TestClient, cards: dict[str, int]) -> int:
     return int(order["number"])
 
 
+def sql(statement: str) -> None:
+    with Session(engine) as session:
+        session.exec(text(statement))  # type: ignore[call-overload]
+        session.commit()
+
+
 def status(client: TestClient, number: int) -> str:
     return str(client.get(f"/api/orders/{number}").json()["order"]["email"]["status"])
 
@@ -97,8 +103,35 @@ def test_it_is_tried_again_ten_minutes_after_the_provider_fails(
             text("SELECT scheduled_at FROM procrastinate_jobs WHERE status = 'todo' AND args ? 'number'")
         ).scalars()
         assert timedelta(minutes=10) <= again - before < timedelta(minutes=11)
-        session.exec(text("UPDATE procrastinate_jobs SET scheduled_at = now()"))  # type: ignore[call-overload]
-        session.commit()
+    sql("UPDATE procrastinate_jobs SET scheduled_at = now()")
     resend.status = 200
+    work()
+    assert status(committed, number) == "sent"
+
+
+def test_it_gives_up_after_five_times(committed: TestClient, resend: Resend, number: int) -> None:
+    resend.status = 503
+    for _ in range(7):
+        sql("UPDATE procrastinate_jobs SET scheduled_at = now() WHERE status = 'todo'")
+        work()
+    assert len(resend.requests) == 5
+    assert status(committed, number) == "failed"
+
+
+def test_a_job_whose_worker_was_killed_is_run_again(committed: TestClient, resend: Resend, number: int) -> None:
+    sql(
+        """
+        WITH killed AS (
+            INSERT INTO procrastinate_workers (last_heartbeat) VALUES (now() - interval '1 hour') RETURNING id
+        )
+        UPDATE procrastinate_jobs SET status = 'doing', worker_id = killed.id FROM killed
+        """
+    )
+
+    async def retry() -> None:
+        async with jobs.open_async():
+            await retry_stalled_jobs.configure().defer_async(timestamp=0)
+
+    asyncio.run(retry(), loop_factory=asyncio.SelectorEventLoop)
     work()
     assert status(committed, number) == "sent"

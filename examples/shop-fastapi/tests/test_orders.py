@@ -75,8 +75,8 @@ def test_a_cart_with_nothing_in_it_is_no_order(client: TestClient, cards: dict[s
     assert (response.status_code, response.json()) == (409, {"error": "cart_empty"})
 
 
-def test_only_a_saved_card_pays(client: TestClient) -> None:
-    for card in (999, "4242", None):
+def test_only_a_saved_card_pays(client: TestClient, cards: dict[str, int]) -> None:
+    for card in (999, str(cards["4242"]), True, None):
         response = client.post(f"{cart_of(client, MUG=1)}/checkout", json={"card": card, "delivery": HOME})
         assert (response.status_code, response.json()) == (422, {"error": "unknown_card"})
 
@@ -96,6 +96,18 @@ def test_a_delivery_names_the_fields_that_are_wrong(
     cart = cart_of(client, MUG=1)
     response = client.post(f"{cart}/checkout", json={"card": cards["4242"], "delivery": delivery})
     assert (response.status_code, response.json()) == (422, {"error": "bad_delivery", "fields": fields})
+
+
+def test_an_address_may_be_long(client: TestClient, cards: dict[str, int]) -> None:
+    order = pay(client, cart_of(client, MUG=1), cards["4242"], address="Flat 1, " * 100).json()["order"]
+    assert len(order["delivery"]["address"]) == 799
+
+
+def test_times_are_in_utc(client: TestClient, session: Session, cards: dict[str, int]) -> None:
+    session.exec(text("SET LOCAL timezone = 'Asia/Tokyo'"))  # type: ignore[call-overload]
+    order = pay(client, cart_of(client, MUG=1), cards["4242"]).json()["order"]
+    assert order["placed_at"].endswith("Z")
+    assert client.get("/api/orders").json()["orders"][0]["placed_at"] == order["placed_at"]
 
 
 def test_orders_are_listed_newest_first(client: TestClient, cards: dict[str, int]) -> None:

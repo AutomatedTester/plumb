@@ -5,6 +5,8 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import cart_of
 
+JSON = {"Content-Type": "application/json"}
+
 
 def quantities(client: TestClient, cart: str) -> list[tuple[str, int]]:
     lines = client.get(cart).json()["cart"]["quote"]["lines"]
@@ -73,6 +75,8 @@ def test_there_is_no_such_product_or_cart(client: TestClient) -> None:
     cart = cart_of(client)
     response = client.post(f"{cart}/items", json={"sku": "TEAPOT", "quantity": 1})
     assert (response.status_code, response.json()) == (422, {"error": "unknown_sku", "sku": "TEAPOT"})
+    response = client.post(f"{cart}/items", content=r'{"sku": "\ud800", "quantity": 1}', headers=JSON)
+    assert (response.status_code, response.json()) == (422, {"error": "unknown_sku"})
     for unknown in ("0", "999999", "99999999999999999999", "mug"):
         response = client.get(f"/api/carts/{unknown}")
         assert (response.status_code, response.json()) == (404, {"error": "unknown_cart"})
