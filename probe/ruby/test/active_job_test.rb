@@ -22,6 +22,8 @@ class ActiveJobTest < Minitest::Test
       @accepting.report_on_exception = false
     end
 
+    def wait_for_process = Timeout.timeout(20) { sleep 0.02 until @peers.any? }
+
     def bodies(kind) = @peers.dup.flat_map(&:messages).select { |m| m.dig("body", "kind") == kind }
 
     # Waits until `count` records of jobs in this phase have arrived.
@@ -35,10 +37,10 @@ class ActiveJobTest < Minitest::Test
 
   # Yields what does a line of Ruby in the web server, its connection, and
   # the job runner's processes.
-  def running(mode)
+  def running(mode, more = {})
     skip PostgresServer.missing if PostgresServer.missing
     skip "no fork here" if mode == "fork" && !Process.respond_to?(:fork)
-    env = { "DATABASE_URL" => PostgresServer.database("jobs_#{mode}"), "MODE" => mode }
+    env = { "DATABASE_URL" => PostgresServer.database("jobs_#{rand(1_000_000_000)}"), "MODE" => mode, **more }
     FakeDaemon.run(nil, file: APP, args: ["web"], env:) do |web, peer|
       assert_equal "ready", web.line(20)
       runner = FakeDaemon.new(clock: "virtual", seed: 0)
@@ -53,6 +55,11 @@ class ActiveJobTest < Minitest::Test
       runner&.end_politely
       runner&.stop
     end
+  end
+
+  # What the job runner recorded of the jobs of one class, or of one job.
+  def steps(jobs, name, id = nil)
+    jobs.bodies("job").map { |m| m["body"] }.select { |b| b["job"] == name && [nil, b["id"]].include?(id) }.map { |b| b["phase"] }
   end
 
   %w[fork async].each do |mode|
@@ -92,6 +99,60 @@ class ActiveJobTest < Minitest::Test
         assert_equal failed["id"], jobs.wait_for("finished").first["body"]["id"]
         assert_equal 2, jobs.wait_for("started").size
       end
+    end
+  end
+
+  def test_a_job_is_due_exactly_when_its_queue_can_find_it
+    running("async") do |act, web, jobs|
+      jobs.wait_for_process
+      # A float of seconds holds neither of these times exactly.
+      web.advance(7)
+      act.call("NoteJob.perform_later")
+      web.wait_for("the job waiting") { |m| m["next_due_ms"].nil? && m["items"]&.any? { |i| i["queued"] } }
+      web.advance(1001)
+      act.call("ActiveJob.perform_all_later(NoteJob.new.set(wait: 5.seconds))")
+      web.wait_for("the job's time") { |m| m["next_due_ms"] == START + 6001 }
+      jobs.peers.dup.each { |p| p.advance(6001) }
+      jobs.wait_for("finished", 2)
+    end
+  end
+
+  def test_the_jobs_solid_queue_queues_itself
+    running("async", "RECURRING" => "1") do |act, _web, jobs|
+      act.call("SolidQueue::Batch.enqueue(on_finish: ReceiptJob) { StepsJob.perform_later }")
+      Timeout.timeout(10) { sleep 0.02 until steps(jobs, "NoteJob").include?("queued") }
+      id = jobs.bodies("job").map { |m| m["body"] }.find { |b| b["job"] == "NoteJob" && b["phase"] == "queued" }["id"]
+      Timeout.timeout(10) { sleep 0.02 until steps(jobs, "NoteJob", id).last == "finished" }
+      assert_equal %w[queued started finished], steps(jobs, "NoteJob", id).sort_by { |s| %w[queued started finished].index(s) }
+
+      # The batch's own job is queued once the batch's last has gone on and ended.
+      Timeout.timeout(10) { sleep 0.02 until steps(jobs, "StepsJob") == %w[started queued failed] }
+      jobs.peers.dup.each { |p| p.advance(5000) }
+      Timeout.timeout(10) { sleep 0.02 until steps(jobs, "ReceiptJob").last == "finished" }
+      assert_equal %w[finished queued started], steps(jobs, "ReceiptJob").sort
+      assert_equal %w[started queued failed started finished], steps(jobs, "StepsJob")
+      assert_equal "the provider is down", jobs.wait_for("failed").first["body"]["error"]
+    end
+  end
+
+  def test_a_job_whose_record_is_gone_has_failed
+    running("async") do |act, _web, jobs|
+      act.call("NoteJob.perform_later(Gone.new)")
+      assert_includes jobs.wait_for("failed").first["body"]["error"], "no such record"
+      assert_equal %w[started failed], steps(jobs, "NoteJob")
+    end
+  end
+
+  def test_a_job_whose_transaction_is_rolled_back_was_never_queued
+    running("async") do |act, web, _jobs|
+      act.call("ReceiptJob.enqueue_after_transaction_commit = false")
+      act.call("ActiveRecord::Base.transaction { ReceiptJob.perform_later; raise ActiveRecord::Rollback }")
+      act.call("SpulProbe.declare('rolled back').call")
+      act.call("ActiveRecord::Base.transaction { ReceiptJob.perform_later; SpulProbe.declare('inside').call }")
+      seen = web.messages.filter_map { |m| m.dig("body", "phase") || (m["items"]&.map { |i| i["id"] } || []).find { |i| ["rolled back", "inside"].include?(i) } }
+      assert_equal ["rolled back", "inside", "queued"], seen
+      # Queued from no request and no job, the row is still the application's.
+      assert(web.messages.any? { |m| m.dig("body", "statement")&.start_with?('INSERT INTO "solid_queue_jobs"') })
     end
   end
 

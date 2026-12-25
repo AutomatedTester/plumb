@@ -33,6 +33,33 @@ class ReceiptJob < ActiveJob::Base
   end
 end
 
+class NoteJob < ActiveJob::Base
+  retry_on RuntimeError, wait: 5.seconds, jitter: 0
+  discard_on ActiveJob::DeserializationError
+
+  def perform(*, again: false)
+    raise "not yet" if again && executions == 1
+  end
+end
+
+# Its second step fails, and it goes on from there five seconds later.
+class StepsJob < ActiveJob::Base
+  include ActiveJob::Continuable
+
+  def perform
+    step(:one) { nil }
+    step(:two) { raise "the provider is down" if resumptions.zero? }
+  end
+end
+
+# A record that is deleted by the time its job runs.
+class Gone
+  include GlobalID::Identification
+
+  def id = 1
+  def self.find(_id) = raise("no such record")
+end
+
 case ARGV.first
 when "web"
   ActiveRecord::Schema.verbose = false
@@ -43,5 +70,10 @@ when "web"
     puts "did it"
   end
 when "jobs"
-  SolidQueue::Supervisor.start(mode: ENV.fetch("MODE", "fork"), skip_recurring: true)
+  options = { mode: ENV.fetch("MODE", "fork"), skip_recurring: true }
+  if ENV["RECURRING"]
+    File.write(tasks = App.root.join("recurring.yml"), { "development" => { "note" => { "class" => "NoteJob", "schedule" => "every second" } } }.to_yaml)
+    options.update(skip_recurring: false, recurring_schedule_file: tasks)
+  end
+  SolidQueue::Supervisor.start(**options)
 end
