@@ -47,10 +47,19 @@ export class Pricing {
     return { status: response.status, body };
   }
 
-  async products(): Promise<unknown> {
-    const { status, body } = await this.#call("/products");
+  /** The catalogue, or the products `q` finds in it. */
+  async products(q: string): Promise<unknown> {
+    const { status, body } = await this.#call(q === "" ? "/products" : `/products?${new URLSearchParams({ q })}`);
     if (status !== 200) throw new PricingUnavailable(`pricing answered ${status} for its products`);
     return body;
+  }
+
+  /** {product}, or pricing's refusal when it has none with that slug. */
+  async product(slug: string): Promise<{ found: unknown } | { refused: Refusal }> {
+    // Anything else is no slug, and could name another of pricing's paths.
+    if (!/^[a-z0-9-]+$/.test(slug)) return { refused: { status: 404, body: { error: "unknown_product", slug } } };
+    const { status, body } = await this.#call(`/products/${slug}`);
+    return status === 200 ? { found: body } : { refused: { status, body } };
   }
 
   /** The quote for `lines`, or pricing's refusal. */
