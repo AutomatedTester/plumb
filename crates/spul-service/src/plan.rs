@@ -103,6 +103,9 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
                     )));
                 }
             }
+            if service.workers.is_some() {
+                return Err(ToolError::NotImplemented("a service's workers"));
+            }
             let dir = match &service.dir {
                 Some(dir) => root.join(dir),
                 None => root.to_path_buf(),
