@@ -282,7 +282,7 @@ pub(crate) fn closure(
 /// The file a relative specifier names: as written, with a source
 /// extension added, with TypeScript's `.js` for `.ts` swap, or as a
 /// directory's `index`.
-fn resolve(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     let path = normalize(path);
     if path.is_file() {
         return Some(path);
