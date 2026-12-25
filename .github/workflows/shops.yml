@@ -71,6 +71,23 @@ jobs:
       - uses: ./.github/actions/setup-shop
         with:
           shop: examples/shop-${{ matrix.stack }}
+      # A shop that is not tested by the shared suite proves little, and a
+      # package under another name would be left out in silence.
+      - name: The shared suite runs on it
+        shell: bash
+        env:
+          STACK: ${{ matrix.stack }}
+        run: |
+          package="examples/shop/stacks/$STACK/package.json"
+          if [ ! -e "$package" ]; then
+            echo "::warning::the shared suite does not run on examples/shop-$STACK yet: there is no $package"
+          elif [ "$(jq -r .name "$package")" != "@spul/shop-$STACK" ]; then
+            echo "::error file=$package::its name has to be @spul/shop-$STACK, which CI goes by"
+            exit 1
+          elif [ -z "$(npm query ".workspace[name='@spul/shop-$STACK']" | jq -r '.[].name')" ]; then
+            echo "::error::$package is not one of the root package.json's workspaces"
+            exit 1
+          fi
       # The shop's own project and the package that runs the suite on it both
       # have the shop's name in theirs.
       - name: Spul builds and tests the shop
@@ -78,6 +95,14 @@ jobs:
         run: '"$SPUL_BIN" ci --filter "shop-$STACK"'
         env:
           STACK: ${{ matrix.stack }}
+      - name: Keep the run's timelines
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spul-timelines-shop-${{ matrix.stack }}-${{ matrix.place.os }}-${{ matrix.place.browser }}
+          path: target/spul/timelines
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4

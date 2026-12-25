@@ -56,6 +56,8 @@ jobs:
         with:
           browser: ${{ matrix.browser }}
           save-cache: ${{ matrix.part == 'spul ci' && matrix.browser == 'chrome' }}
+      - if: matrix.part == 'spul ci' && hashFiles('probe/ruby/Gemfile.lock') != ''
+        uses: ./.github/actions/setup-ruby-probe
       # The skills and the block in AGENTS.md that agents working here read
       # are what this spul writes. Its --check keeps, and passes, a file
       # someone edited, as it should in a project; here those edits belong

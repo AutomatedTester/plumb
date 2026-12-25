@@ -58,6 +58,8 @@ jobs:
         with:
           browser: ${{ env.BROWSER }}
           save-cache: ${{ matrix.part == 'spul ci' && inputs.browser == 'chrome' }}
+      - if: matrix.part == 'spul ci' && hashFiles('probe/ruby/Gemfile.lock') != ''
+        uses: ./.github/actions/setup-ruby-probe
       # As ci.yml does on Linux: it writes the same files here, too.
       - name: Spul's files for agents are up to date
         if: matrix.part == 'spul ci'
