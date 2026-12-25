@@ -44,6 +44,9 @@ const PREFIX: &str = "py:";
 /// expect it.
 pub const VENV: &str = ".venv";
 
+/// In the environment, a hash of what pip installed there.
+const INSTALLED: &str = "spul-installed";
+
 /// Extras and dependency groups installed for a project's tests.
 pub const TEST_EXTRAS: &[&str] = &["test", "tests", "testing", "dev"];
 
@@ -122,7 +125,11 @@ impl BuildAdapter for Python {
 
     fn targets(&self) -> ToolResult<Vec<Target>> {
         let projects = self.projects()?;
-        let version = self.version()?;
+        // uv brings a Python of its own: there may be no other.
+        let version = match projects.iter().all(Project::locked_by_uv) {
+            true => String::new(),
+            false => self.version()?,
+        };
         let names: BTreeSet<&str> = projects.iter().map(|p| p.name.as_str()).collect();
         projects
             .iter()
@@ -390,7 +397,14 @@ impl Project {
             std::fs::read_to_string(self.dir.join(name))
                 .is_ok_and(|t| t.lines().any(|l| l.trim() == section))
         };
-        self.requirements().filter_map(requirement_name).any(pytest)
+        // Where uv kept what is only for development before there were groups.
+        let uv = self.manifest.tool.get("uv");
+        let dev = uv.and_then(|uv| uv.get("dev-dependencies")?.as_array());
+        let dev = dev.into_iter().flatten().filter_map(|r| r.as_str());
+        self.requirements()
+            .chain(dev)
+            .filter_map(requirement_name)
+            .any(pytest)
             || self.manifest.tool.contains_key("pytest")
             || ["pytest.ini", ".pytest.ini", "conftest.py"]
                 .into_iter()
@@ -497,6 +511,8 @@ impl Python {
             .stdin(Stdio::null())
             // The project's own environment, whichever one Spul runs in.
             .env_remove("VIRTUAL_ENV")
+            // Often set in CI and images; it contradicts --locked.
+            .env_remove("UV_FROZEN")
             .env("UV_PROJECT_ENVIRONMENT", p.dir.join(VENV));
         cmd
     }
@@ -525,16 +541,19 @@ impl Python {
         if self.chosen {
             cmd.arg("--python").arg(&self.python);
         }
-        let own_pytest = p.declares_pytest() || p.tested_by_django();
-        if !own_pytest {
-            // Leave the pytest that is added below.
-            cmd.arg("--inexact");
+        // uv copies a local project that is not editable, and copies it again
+        // only when its manifest changes.
+        for name in copied(&p.dir.join("uv.lock")) {
+            cmd.arg("--reinstall-package").arg(name);
         }
+        // pip's record of what it installed is no longer so.
+        let _ = std::fs::remove_file(p.dir.join(VENV).join(INSTALLED));
         let out = self.run_uv(p, &mut cmd)?;
         if !out.status.success() {
             return Err(format!("uv sync failed: {}", failure(&out)).into());
         }
-        if !own_pytest {
+        if !p.declares_pytest() && !p.tested_by_django() {
+            // The sync has removed it, as it is not locked.
             let mut cmd = self.uv(p);
             cmd.args(["pip", "install", "--quiet", "--python"])
                 .arg(p.venv_python())
@@ -558,8 +577,13 @@ impl Python {
         let version = self.version()?;
         // An environment made by another interpreter, or another version,
         // is made again.
+        // So is one uv made, which has no pip.
         let made_by = std::fs::read_to_string(venv.join("pyvenv.cfg"))
             .ok()
+            .filter(|cfg| {
+                !cfg.lines()
+                    .any(|l| l.split('=').next().unwrap().trim() == "uv")
+            })
             .and_then(|cfg| {
                 cfg.lines().find_map(|l| {
                     let (k, v) = l.split_once('=')?;
@@ -596,7 +620,7 @@ impl Python {
             stamp.update(std::fs::read(m).unwrap_or_default());
         }
         let stamp = crate::graph::hex(&stamp.finalize());
-        let stamp_file = venv.join("spul-installed");
+        let stamp_file = venv.join(INSTALLED);
         if std::fs::read_to_string(&stamp_file).is_ok_and(|s| s.trim() == stamp) {
             return Ok(());
         }
@@ -767,6 +791,27 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The local projects a `uv.lock` has uv install a copy of.
+fn copied(lock: &Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        #[serde(default)]
+        source: toml::Table,
+    }
+    let text = std::fs::read_to_string(lock).unwrap_or_default();
+    // uv itself says what is wrong with one that cannot be read.
+    let lock: Lock = toml::from_str(&text).unwrap_or(Lock { package: vec![] });
+    let copied = |p: &Package| p.source.contains_key("directory");
+    let packages = lock.package.into_iter().filter(copied);
+    packages.map(|p| p.name).collect()
 }
 
 /// What pip installs for `p`'s tests, and the manifests that decide it.
@@ -1416,6 +1461,67 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_project_is_tested_with_a_local_one_as_it_is_now() {
+        let manifest = "[project]\nname = \"app\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n\
+             dependencies = [\"core\"]\n[dependency-groups]\ndev = [\"pytest\"]\n\
+             [tool.uv.sources]\ncore = { path = \"libs/core\" }\n";
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "pyproject.toml", manifest);
+        write(
+            t.path(),
+            "libs/core/pyproject.toml",
+            "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\
+             [project]\nname = \"core\"\nversion = \"1\"\n",
+        );
+        write(t.path(), "libs/core/core/__init__.py", "ONE = 1\n");
+        write(
+            t.path(),
+            "test_app.py",
+            "import core\ndef test_one():\n    assert core.ONE == 1\n",
+        );
+        lock(t.path());
+        let mut py = Python::new(t.path());
+        py.uv = uv().clone();
+        let outcome = || py.test(&["py:app".into()]).unwrap()[0].outcome;
+        assert_eq!(outcome(), ItemOutcome::Pass);
+        write(t.path(), "libs/core/core/__init__.py", "ONE = 2\n");
+        assert_eq!(outcome(), ItemOutcome::Fail);
+    }
+
+    #[test]
+    fn a_project_moves_between_uv_and_pip() {
+        let (t, mut py) = locked(LOCKED);
+        py.python = Python::new(t.path()).python;
+        let passes = || {
+            let items = py.test(&["py:app".into()]).unwrap();
+            assert!(
+                items.len() == 3 && items.iter().all(|i| i.outcome == ItemOutcome::Pass),
+                "{items:?}"
+            );
+        };
+        let locked = fs::read(t.path().join("uv.lock")).unwrap();
+        for _ in 0..2 {
+            fs::write(t.path().join("uv.lock"), &locked).unwrap();
+            passes();
+            fs::remove_file(t.path().join("uv.lock")).unwrap();
+            // idna 3.9 is the newest that is allowed, with or without uv.
+            passes();
+        }
+    }
+
+    /// On a machine that has uv, there may be no `python3` at all.
+    #[test]
+    fn a_locked_project_needs_no_python_but_uv_s() {
+        let (_t, mut py) = locked(LOCKED);
+        py.python = "no-python".into();
+        assert!(py.targets().is_ok());
+        assert_eq!(
+            py.build(&["py:app".into()]).unwrap()[0].outcome,
+            ItemOutcome::Pass
+        );
+    }
+
+    #[test]
     fn a_locked_project_without_uv_is_a_tool_error_that_says_what_to_install() {
         let t = tempfile::tempdir().unwrap();
         write(t.path(), "pyproject.toml", LOCKED);
@@ -1611,6 +1717,7 @@ class Broken(SimpleTestCase):
         for uses in [
             "[dependency-groups]\ndev = [\"pytest-django\"]\n",
             "[dependency-groups]\nqa = [\"pytest\"]\n",
+            "[tool.uv]\ndev-dependencies = [\"pytest-django\"]\n",
             "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
         ] {
             write(t.path(), "pyproject.toml", &format!("{manifest}{uses}"));
