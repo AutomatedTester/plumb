@@ -1,4 +1,5 @@
-# The basket belongs to the browser, which keeps its id in a signed cookie.
+# The basket belongs to the browser, which keeps its id in a signed cookie
+# until the basket is paid for.
 module CurrentBasket
   extend ActiveSupport::Concern
 
@@ -9,12 +10,10 @@ module CurrentBasket
   private
     # The browser's basket, or a new one that is saved once something is in it.
     def current_basket
-      @current_basket ||= Basket.find_by(id: cookies.signed[:basket_id]) || Basket.new
+      @current_basket ||= Basket.unpaid.find_by(id: cookies.signed[:basket_id]) || Basket.new
     end
 
-    # Whatever is added after paying goes in a basket of its own.
     def keep_basket
-      @current_basket = Basket.new if current_basket.order
       current_basket.save!
       cookies.signed.permanent[:basket_id] = { value: current_basket.id, httponly: true, same_site: :lax }
     end

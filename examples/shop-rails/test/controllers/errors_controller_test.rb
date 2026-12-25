@@ -18,4 +18,11 @@ class ErrorsControllerTest < ActionDispatch::IntegrationTest
     assert_select "[role=alert]", "Something went wrong. Try again in a moment."
     assert_select "button", "Try again"
   end
+
+  test "a request that makes no sense" do
+    with_exceptions_shown { get "/?q=%ff" }
+
+    assert_response :bad_request
+    assert_select "strong", /cannot process the request/
+  end
 end

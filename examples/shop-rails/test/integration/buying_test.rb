@@ -68,11 +68,36 @@ class BuyingTest < ActionDispatch::IntegrationTest
     pay
     paid.each { |name, value| cookies[name] = value }
 
+    get basket_url
+    assert_select "p", "Your basket is empty."
+
     assert_no_difference("Order.count") { pay }
     assert_redirected_to order_url("1001")
+    follow_redirect!
+    assert_select "[role=status]", "Thank you. Your order is confirmed."
+    assert_predicate cookies[:basket_id], :blank?
+  end
 
-    get checkout_url
-    assert_redirected_to order_url("1001")
+  test "what is added after paying goes in a new basket" do
+    paid = cookies.to_hash
+    pay
+    paid.each { |name, value| cookies[name] = value }
+    post basket_items_url, params: { basket_item: { product_id: products(:mug).id, quantity: 1 } }
+
+    assert_equal [ products(:beans) ], Order.last.basket.items.map(&:product)
+    get basket_url
+    assert_select "[role=group]", 1
+  end
+
+  test "orders are listed newest first" do
+    get orders_url
+    assert_select "p", "You have not ordered anything yet."
+
+    pay
+    post basket_items_url, params: { basket_item: { product_id: products(:beans).id, quantity: 1 } }
+    pay
+    get orders_url
+    assert_equal [ "Order 1002", "Order 1001" ], css_select(".orders a").map(&:text)
   end
 
   test "there is nothing to check out in an empty basket" do
@@ -87,6 +112,13 @@ class BuyingTest < ActionDispatch::IntegrationTest
     Order.last.update!(customer: Customer.create!(name: "Alex Reid", email: "alex@example.com"))
 
     get order_url("1001")
+    assert_response :not_found
+  end
+
+  test "an order's address is its number and nothing else" do
+    pay
+
+    with_exceptions_shown { get "/orders/1001abc" }
     assert_response :not_found
   end
 

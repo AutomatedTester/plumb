@@ -25,6 +25,22 @@ class BasketsControllerTest < ActionDispatch::IntegrationTest
     assert_select "input[type=number][value='100']"
   end
 
+  test "refuses a quantity that is not a number, also of what is in it" do
+    add products(:mug)
+
+    [ "0", "", "-1", "2.5", "many" ].each do |quantity|
+      add products(:mug), quantity
+      assert_select "#quantity_error", "Choose a quantity from 1 to 99."
+    end
+    assert_equal 1, BasketItem.last.quantity
+  end
+
+  test "lets the shop say what is wrong, and not the browser" do
+    get product_url(products(:mug))
+
+    assert_select "form.add-to-basket[novalidate]"
+  end
+
   test "is still there when the browser is opened again" do
     add products(:mug)
     assert_match(/basket_id=[^;]+;.*expires=/i, Array(response.headers["Set-Cookie"]).join("\n"))
@@ -61,6 +77,14 @@ class BasketsControllerTest < ActionDispatch::IntegrationTest
     assert_select "button[disabled]", "One more"
   end
 
+  test "removes a line" do
+    add products(:mug)
+    get basket_url
+    press "Remove"
+
+    assert_select "p", "Your basket is empty."
+  end
+
   test "removes a line, also when it is gone already" do
     add products(:mug)
     item = BasketItem.last
@@ -85,6 +109,7 @@ class BasketsControllerTest < ActionDispatch::IntegrationTest
     follow_redirect!
 
     assert_select "p", "WELCOME10 applied."
+    assert_select "tr", /VAT\s*£4\.32/
     assert_select "tr", /Discount WELCOME10 \(10%\)\s*−£2\.40/
 
     press "Remove WELCOME10"
@@ -99,6 +124,25 @@ class BasketsControllerTest < ActionDispatch::IntegrationTest
     assert_response :unprocessable_entity
     assert_select "input[aria-invalid=true][aria-describedby=basket_discount_code_error][value=nope]"
     assert_select "p", text: "NOPE is not a discount code.", count: 1
+  end
+
+  test "a code that is refused leaves the one there is" do
+    add products(:mug), 2
+    post basket_discount_url, params: { basket: { discount_code: "WELCOME10" } }
+    post basket_discount_url, params: { basket: { discount_code: "NOPE" } }
+
+    assert_select "p", "NOPE is not a discount code."
+    assert_select "tr", /Discount WELCOME10/
+  end
+
+  test "says what a code needs once it is no longer reached" do
+    add products(:grinder), 2
+    post basket_discount_url, params: { basket: { discount_code: "BULK" } }
+    get basket_url
+    press "One fewer"
+
+    assert_select "p", "BULK needs a subtotal of £50.00 or more."
+    assert_select "button", "Remove BULK"
   end
 
   private

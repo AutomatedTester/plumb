@@ -6,11 +6,11 @@
     <p class="price"><%= pounds @product.price_cents %></p>
     <p><%= @product.description %></p>
 
-    <%= form_with model: @item, url: basket_items_path, method: :post, class: "add-to-basket" do |form| %>
+    <%= form_with model: @item, url: basket_items_path, method: :post, class: "add-to-basket", html: { novalidate: true } do |form| %>
       <%= form.hidden_field :product_id %>
       <div class="field">
         <%= form.label :quantity, "Quantity" %>
-        <%= form.number_field :quantity, in: BasketItem::QUANTITIES, required: true,
+        <%= form.number_field :quantity, in: BasketItem::QUANTITIES,
               value: params.dig(:basket_item, :quantity) || @item.quantity,
               aria: ({ invalid: true, describedby: "quantity_error" } if @item.errors.any?) %>
       </div>

@@ -2,7 +2,7 @@
 
 <div class="columns">
   <div>
-    <p>Placed on <%= time_tag @order.placed_at.to_date, format: :long %>.</p>
+    <p>Placed on <%= l @order.placed_at.to_date, format: :long %>.</p>
 
     <ul class="order-items" aria-label="What you bought">
       <% @order.items.each do |item| %>

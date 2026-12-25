@@ -2,7 +2,7 @@ class Baskets::ItemsController < ApplicationController
   def create
     keep_basket
     @product = Product.find(item_params[:product_id])
-    @item = current_basket.add(@product, item_params[:quantity].to_i)
+    @item = current_basket.add(@product, item_params[:quantity])
 
     if @item.errors.none?
       redirect_to product_path(@product), notice: "Added #{item_params[:quantity].to_i} × #{@product.name} to your basket."
@@ -14,8 +14,7 @@ class Baskets::ItemsController < ApplicationController
   # A quantity of none takes the line away, as "One fewer" than one does.
   def update
     item = current_basket.items.find(params[:id])
-    quantity = item_params[:quantity].to_i
-    quantity.positive? ? item.update(quantity:) : item.destroy
+    item_params[:quantity] == "0" ? item.destroy : item.update(quantity: item_params[:quantity])
 
     redirect_to basket_path
   end

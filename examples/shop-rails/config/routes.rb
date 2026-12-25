@@ -11,13 +11,12 @@ Rails.application.routes.draw do
   end
 
   resource :checkout, only: %i[show create]
-  resources :orders, only: %i[index show], param: :number
+  resources :orders, only: %i[index show], param: :number, constraints: { number: /\d+/ }
 
   # Reveal health status on /up that returns 200 if the app boots with no exceptions, otherwise 500.
   # Can be used by load balancers and uptime monitors to verify that the app is live.
   get "up" => "rails/health#show", as: :rails_health_check
 
-  # What people see instead of an exception (config.exceptions_app).
+  # What people see when a page is not there (config.exceptions_app).
   match "404", to: "errors#not_found", via: :all
-  match "500", to: "errors#internal_server_error", via: :all
 end

@@ -23,7 +23,7 @@
 
     <main>
       <% if notice %>
-        <p role="status" class="notice"><%= notice %></p>
+        <p role="status" class="notice" data-turbo-temporary><%= notice %></p>
       <% end %>
 
       <%= yield %>
