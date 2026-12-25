@@ -68,6 +68,14 @@ class FakeDaemon
 
     def close = @socket.close
 
+    # Waits until the process has closed the connection and all that it sent
+    # is in `messages`.
+    def wait_for_end
+      Timeout.timeout(10, nil, "the connection is still open after #{messages}") { @reader.join }
+    rescue IOError, SystemCallError
+      nil # Closed by the test, or by a process that did not read all it was sent.
+    end
+
     private
 
     def read
@@ -105,6 +113,7 @@ class FakeDaemon
   def initialize(clock:, seed:)
     @welcome = { type: "welcome", session: "s1", clock:, now_ms: START, seed:, periodic: [{ name: "sweep", every_ms: 1000 }] }
     @server = TCPServer.new("127.0.0.1", 0)
+    @peers = []
   end
 
   def start(script, file: nil, flags: [], env: {}, args: [])
@@ -120,6 +129,7 @@ class FakeDaemon
     peer = Timeout.timeout(10, nil, "no probe connected") { Peer.new(@server.accept) }
     peer.wait_for("hello") { |m| m["type"] == "hello" }
     peer.send(@welcome.merge(now_ms: now))
+    @peers << peer
     peer
   end
 
@@ -136,12 +146,12 @@ class FakeDaemon
 
   def line = Timeout.timeout(10) { @stdout.gets&.chomp }
 
-  # The rest of what the program printed, once it has ended. A program that
-  # has to outlive its last sleep, so that its probe can answer, ends with
-  # `$stdin.read`.
+  # The rest of what the program printed, once it has ended and all that its
+  # probes sent has arrived. A program that has to outlive its last sleep, so
+  # that its probe can answer, ends with `$stdin.read`.
   def finish
     @stdin.close
-    Timeout.timeout(10) { @stdout.read }
+    Timeout.timeout(10) { @stdout.read }.tap { @peers.each(&:wait_for_end) }
   end
 
   def stop
