@@ -65,6 +65,12 @@ names, or else the one whose lockfile it has: `build`, then `test` (or
 `test:unit`), and `typecheck` (or `type-check` or `check-types`). Projects
 below the root that share a name with another are called by their place too, as
 `npm:app@examples/one`.
+`node:test`, Vitest, Jest and Angular's `ng test` report each test by name,
+Vitest and Jest as `<package>::<file> > <suite> > <test>`: Spul has them write
+a report beside what they print, whatever the script calls them through, with
+nothing to set up. Where that would take the place of a reporter with options of
+its own, or of a report the project writes, the package passes or fails as a
+whole, as with any other test script.
 
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
