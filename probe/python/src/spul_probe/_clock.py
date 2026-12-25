@@ -102,20 +102,6 @@ class _Timer(asyncio.TimerHandle):
             self.clock._cancelled(self)
 
 
-class _Call:
-    """Something that is not a loop's to run when the clock reaches ``due``."""
-
-    internal = False
-
-    def __init__(self, due, seq, call):
-        self.due = due
-        self.seq = seq
-        self.call = call
-
-    def cancelled(self):
-        return self.call is None
-
-
 class VirtualClock:
     def __init__(self, now_ms, seed, hooks):
         """``hooks`` has ``due(id) -> end``, ``changed()`` and ``escaped(api,
@@ -232,27 +218,6 @@ class VirtualClock:
         self._hooks.changed()
         return timer
 
-    def at(self, due, call):
-        """Calls ``call`` when the clock reaches ``due``, on the thread that
-        moves it. Returns what cancels that, or ``None`` when ``due`` is not
-        after the clock's position."""
-        with self._lock:
-            if due <= self.now:
-                return None
-            waiting = _Call(due, next(self._seq), call)
-            heapq.heappush(self._pending, (due, waiting.seq, waiting))
-        self._hooks.changed()
-
-        def cancel():
-            with self._lock:
-                if waiting.call is None:
-                    return
-                waiting.call = None
-                self._compact()
-            self._hooks.changed()
-
-        return cancel
-
     def _queue(self, timer):
         """A timer due now runs as an ordinary callback, and is work until it
         has."""
@@ -318,12 +283,7 @@ class VirtualClock:
                         waiting.append(timer)
                     continue
                 fired += 1
-                if isinstance(timer, _Call):
-                    call, timer.call = timer.call, None
-                    if call is not None:
-                        call()
-                else:
-                    self._run_on_loop(timer)
+                self._run_on_loop(timer)
                 self._hooks.changed()
             with self._lock:
                 self._now = to
@@ -383,7 +343,7 @@ class VirtualClock:
             self._released_at = _real_monotonic()
             waiting, self._pending, self._library = self._pending + self._library, [], []
         for _, _, timer in waiting:
-            if timer.cancelled() or isinstance(timer, _Call):
+            if timer.cancelled():
                 continue
             try:
                 timer._loop.call_soon_threadsafe(self._rearm, timer)

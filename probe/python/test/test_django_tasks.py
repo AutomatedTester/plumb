@@ -170,7 +170,7 @@ def test_a_task_is_a_job_in_the_trace_of_the_request_that_queued_it(tmp_path):
             assert ran == {"kind": "job", "id": "default " + id, "detail": "send_receipt", "trace_id": TRACE_ID}
             await until(lambda: worker.work() == [], "the worker to be idle")
             # Looking for tasks is the worker's own, on time of its own.
-            queries = shop.noted("queries")
+            queries = [q for q in shop.noted("queries") if "django_tasks_database" in q[1]]
             assert any("SELECT" in sql for _, sql in queries)
             assert [sql for own, sql in queries if not own] == []
             assert not [m for p in (web, worker) for m in p.messages if m["type"] == "escaped"]
@@ -178,16 +178,20 @@ def test_a_task_is_a_job_in_the_trace_of_the_request_that_queued_it(tmp_path):
     asyncio.run(main())
 
 
-def test_a_task_for_later_is_due_then_and_work_only_from_then(tmp_path):
+def test_a_task_for_later_says_when_it_is_due_and_is_not_work(tmp_path):
     async def main():
         async with Shop(tmp_path) as shop:
             await shop.order("retried")
             await until(lambda: len(shop.jobs()) == 4, "the first try's records")
             web, worker = shop.daemon.processes
-            await until(lambda: worker.work() == [] and worker.due() == START + 10 * MINUTES, "the second to be due later")
+            # Which process runs it is only for the daemon to know, so it is
+            # the record that says when it falls due.
+            records = [m["body"] for p in (web, worker) for m in p.messages if m["type"] == "record"]
+            due = [b.get("due_ms") for b in records if b["kind"] == "job" and b["phase"] == "queued"]
+            assert due == [None, START + 10 * MINUTES]
+            await until(lambda: worker.work() == [], "the worker to be idle")
+            assert worker.due() is None
             await shop.daemon.advance(START + 10 * MINUTES)
-            waiting = [m["items"] for m in worker.messages if m["type"] == "work"]
-            assert any(i.get("queued") for items in waiting for i in items), "it is work once it is due"
             await until(lambda: len(shop.jobs()) == 6, "the second try's records")
             assert [j[1:] for j in shop.jobs()[-2:]] == [
                 ("started", "send_receipt", None, TRACE_ID),

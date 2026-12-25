@@ -259,15 +259,6 @@ class _Delegate:
     def now(self):
         return current.now() if current is not None else time.perf_counter() * 1000.0
 
-    def at(self, due, call):
-        """Calls ``call`` once a virtual clock reaches ``due``. Returns what
-        cancels that, or ``None`` when it is due already."""
-        clock = current.clock if current is not None else None
-        if clock is None:
-            # On real time nothing says when it falls due: it is not waited for.
-            return None if due <= time.time() * 1000.0 else lambda: None
-        return clock.at(due, call)
-
 
 def _install(probe):
     if probe.welcome["clock"] == "virtual":

@@ -3,8 +3,8 @@
 
 A task is a job, queued once the transaction that queued it commits. Its
 row carries the trace on to the worker, in the JSON that holds its
-arguments, where the worker reads only those. A task for later is work once
-it is due, and is on the clock until then.
+arguments, where the worker reads only those. The record of a task for
+later says when it falls due.
 
 The worker looks for tasks on real time. The queries it does that with, and
 those that keep how a task went, are its own: they are neither work nor recorded.

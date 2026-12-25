@@ -5,13 +5,13 @@ daemon sees that it did), and while it runs; each step is recorded in the
 trace the job was queued in, which the job also runs in, so the calls it
 makes carry that trace on."""
 
-import functools
 import threading
+import time
 
 from . import _http
 
 _lock = threading.Lock()
-#: Jobs queued in this process and not started: (queue, id) -> _Waiting.
+#: Jobs queued in this process and not started: (queue, id) -> (end, trace).
 _queued = {}
 #: How many runs of each job are going here: ``queued()`` for one of them
 #: (the worker claimed it before the application said it was queued) adds
@@ -52,32 +52,6 @@ def _why(error):
         return type(error).__name__
 
 
-class _Waiting:
-    """A job queued here that has not started: work, or on the clock until
-    it is due. ``end`` may come from another thread at any point, also
-    while it is being added."""
-
-    def __init__(self, trace):
-        self.trace = trace
-        self._ends = []
-        self._over = False
-
-    def add(self, end):
-        """``end`` stops what now stands for the job."""
-        with _lock:
-            if not self._over:
-                self._ends.append(end)
-                return
-        end()
-
-    def end(self):
-        with _lock:
-            self._over = True
-            ends, self._ends = self._ends, []
-        for end in ends:
-            end()
-
-
 class Job:
     """One job: ``queued()`` once it is queued, and ``with job.run():`` (or
     ``async with``) around running it."""
@@ -99,24 +73,23 @@ class Job:
 
     def queued(self, due=None):
         """``due``, a ``Date.now`` value, is when the queue is to run it, if
-        not at once: until then it is not work, but is on the clock."""
+        not at once. The daemon counts it from the record then: until it is
+        due it is not work, and another process may be the one to run it."""
         t = _http.trace.get()
         key = (self.queue, self.id)
+        later = due is not None and due > time.time() * 1000.0
         with _lock:
             running = key in _running
         if not running:
-            waiting = _Waiting(t)
-            with _lock:
-                before = _queued.get(key)
-                _queued[key] = waiting
             # Added outside the lock: adding work sends it to the daemon.
             # Queued again, the latest trace is the one it runs in.
-            work = functools.partial(self._probe.work.add, self._item(t, queued=True))
-            later = self._probe.at(due, lambda: waiting.add(work())) if due is not None else None
-            waiting.add(later or work())
+            end = (lambda: None) if later else self._probe.work.add(self._item(t, queued=True))
+            with _lock:
+                before = _queued.get(key)
+                _queued[key] = (end, t)
             if before:
-                before.end()
-        self._probe.record(self._body("queued"), t)
+                before[0]()
+        self._probe.record(self._body("queued", **({"due_ms": due} if later else {})), t)
 
     def run(self):
         return _Running(self)
@@ -137,12 +110,12 @@ class _Running:
         with _lock:
             waiting = _queued.pop(key, None)
             _running[key] = _running.get(key, 0) + 1
-        self._trace = waiting.trace if waiting else _http.trace.get()
+        self._trace = waiting[1] if waiting else _http.trace.get()
         # The running job is work before the queued one ends, so the
         # service is never idle in between.
         self._end = job._probe.work.add(job._item(self._trace))
         if waiting:
-            waiting.end()
+            waiting[0]()
         job._probe.record(job._body("started"), self._trace)
         self._token = _http.trace.set(self._trace)
         return self
@@ -177,7 +150,7 @@ class _Running:
 class IdleJob:
     """The job API with no daemon: it only runs the job."""
 
-    def queued(self):
+    def queued(self, due=None):
         pass
 
     def run(self):
