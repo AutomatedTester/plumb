@@ -244,10 +244,10 @@ class TestInstall:
             "[('timer', 1000), ('slept', 2000), ('every', 3000), ('every', 6000), ('every', 9000)] 0 []",
         ]
 
-    def test_a_thread_timer_due_now_is_work_until_it_has_run(self):
+    def test_a_thread_timer_due_now_is_work_until_it_has_run_or_sleeps(self):
         out = run(
             """
-            import threading
+            import threading, time
             work = []
             def due(id):
                 work.append(id.split("#")[0])
@@ -255,26 +255,78 @@ class TestInstall:
             Hooks.due = staticmethod(due)
             install()
             gate = threading.Event()
-            for seconds in (0, 1):
-                timer = threading.Timer(seconds, gate.wait)
-                timer.start()
-                print(work, clock.state()["pending"])
-                clock.advance(clock.now + seconds * 1000)
-                print(work, clock.state()["pending"])
-                gate.set()
-                timer.join()
-                gate.clear()
-                print(work, clock.state()["pending"])
+            timer = threading.Timer(0, gate.wait)
+            timer.start()
+            print(work, clock.state()["pending"])
+            gate.set()
+            timer.join()
+            print(work, clock.state()["pending"])
+            # A loop that goes on in the background is not.
+            def background():
+                while True:
+                    time.sleep(5)
+            timer = threading.Timer(0, background)
+            timer.daemon = True
+            timer.start()
+            while clock.next_due() is None:
+                time.sleep(0)
+            print(work, clock.state()["pending"])
             """
         )
-        assert out.split("\n") == [
-            "['threading.Timer'] 1",
-            "['threading.Timer'] 1",
-            "[] 0",
-            "[] 1",
-            "['threading.Timer'] 1",
-            "[] 0",
-        ]
+        assert out.split("\n") == ["['threading.Timer'] 1", "[] 0", "[] 1"]
+
+    def test_a_thread_timer_s_own_waits_are_as_the_runtime_s(self):
+        out = run(
+            """
+            install()
+            import threading, time
+            ran = []
+            class RunsFirst(threading.Timer):
+                def run(self):
+                    while len(ran) < 3:
+                        ran.append(int(clock.now - START))
+                        time.sleep(2)
+                        self.finished.wait(self.interval)
+            timer = RunsFirst(5, None)
+            timer.start()
+            clock.advance(START + 14_000)
+            print(ran)
+            timer.finished.set()
+            clock.advance(START + 16_000)
+            timer.join()
+            print(clock.state()["pending"])
+
+            class Waits(threading.Timer):
+                def run(self):
+                    print(self.finished.wait())
+            timer = Waits(1, None)
+            timer.start()
+            clock.advance(START + 20_000)
+            timer.cancel()
+            timer.join()
+
+            threading.excepthook = lambda args: print(args.exc_type.__name__)
+            for never in (float("inf"), "1"):
+                timer = threading.Timer(never, None)
+                timer.start()
+                timer.join()
+                print(clock.state()["pending"], clock.next_due())
+            """
+        )
+        assert out.split("\n") == ["[0, 7000, 14000]", "0", "True", "OverflowError", "0 None", "TypeError", "0 None"]
+
+    def test_a_thread_can_do_nothing_but_sleep(self):
+        out = run(
+            """
+            install()
+            import _thread, time
+            _thread.start_new_thread(time.sleep, (1,))
+            while clock.state()["pending"] != 1:
+                time.sleep(0)
+            print(clock.advance(START + 1000)["fired"])
+            """
+        )
+        assert out == "1"
 
     def test_sleep_checks_what_it_is_given(self):
         out = run(
@@ -323,9 +375,37 @@ class TestInstall:
                 time.sleep(60)
             except SystemExit:
                 print(clock.state()["pending"])
+            # As it tells the daemon that it sleeps.
+            Hooks.changed = stop
+            try:
+                time.sleep(60)
+            except SystemExit:
+                Hooks.changed = lambda self: None
+                print(clock.state()["pending"])
             """
         )
-        assert out == "0"
+        assert out.split() == ["0", "0"]
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs signals that interrupt a wait")
+    def test_a_signal_s_handler_can_sleep_for_longer_than_what_it_interrupts(self):
+        out = run(
+            """
+            import signal, threading, time
+            signal.signal(signal.SIGALRM, lambda *_: time.sleep(5))
+            install()
+            def move():
+                while clock.state()["pending"] != 2:
+                    time.sleep(0)
+                clock.advance(START + 2000)
+                print(clock.state()["pending"])
+                clock.advance(START + 6000)
+            threading.Thread(target=move, daemon=True).start()
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            time.sleep(1)
+            print("woke")
+            """
+        )
+        assert out.split() == ["1", "woke"]
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
     def test_a_forked_child_sleeps_on_the_clock(self):

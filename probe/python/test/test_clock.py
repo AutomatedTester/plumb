@@ -5,6 +5,7 @@ loop; timers due now run as callbacks and are work until they have."""
 import asyncio
 import contextvars
 import os
+import queue
 import sys
 import threading
 import time
@@ -285,6 +286,51 @@ class TestSleep:
         self.thread(nap)
         self.clock.advance(START + 3000)
         assert self.ran == [("worked", 1000)]
+
+    @pytest.mark.parametrize("to", ["thread", "loop"])
+    def test_what_a_woken_thread_hands_on_is_done_before_the_clock_moves_on(self, to):
+        items = queue.Queue()
+        lt = LoopThread()
+
+        def produce():
+            for i in range(1, 31):
+                self.clock.sleep(1)
+                if to == "thread":
+                    items.put(i)
+                else:
+                    lt.loop.call_soon_threadsafe(self.note, i)
+
+        def consume():
+            while True:
+                self.note(items.get())
+
+        try:
+            threading.Thread(target=consume, daemon=True).start()
+            self.thread(produce)
+            self.clock.advance(START + 40_000)
+            assert self.ran == [(i, i * 1000) for i in range(1, 31)]
+        finally:
+            lt.close()
+
+    def test_a_loop_that_waits_for_a_sleeping_thread_does_not_hold_the_clock(self):
+        lt = LoopThread()
+        lock = threading.Lock()
+
+        def hold():
+            with lock:
+                self.clock.sleep(5)
+
+        def take():
+            with lock:
+                self.note("took")
+
+        try:
+            self.thread(hold)
+            lt.call(lambda: self.clock.call_at(lt.loop, UP + 1, take, (), contextvars.copy_context()))
+            self.clock.advance(START + 6000)
+            assert self.ran == [("took", 5000)]
+        finally:
+            lt.close()
 
     def test_a_loop_s_timers_wait_while_its_thread_sleeps(self):
         lt = LoopThread()
