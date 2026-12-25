@@ -92,9 +92,30 @@ deleted, resumed or retried:
   no session waits for them, and its own statements are not recorded.
 - Job ids are seeded, except those `upsert`, `flow` and schedules make.
 
-Not yet followed: `schedule` (cron), `flow`, and pg-boss
-bundled into the application's own files. A dead letter's job that another
-process works may be recorded started before it is recorded queued.
+pg-boss bundled into the application's own files, as the build of a Next.js
+or Nuxt server does, is followed too, with the trace in the statement that
+adds the job. Not yet followed: `schedule` (cron), and a `flow`'s jobs after
+its first. A dead letter's job that another process works may be recorded
+started before it is recorded queued.
+
+Jobs that go through [BullMQ](https://bullmq.io) (tested with 5.81 and 6.9,
+on `ioredis`) need none of it either:
+
+- A job is queued as `add`, `addBulk`, a `FlowProducer` or a job scheduler
+  adds it, and by a retry; one that was there already is not queued again.
+  Removed, drained, cleaned or replaced, it is cancelled. A job that others
+  have to be done before is queued once the last of them is.
+- BullMQ asks the application's clock for the time, so a delayed job, a
+  retry's backoff and a schedule wait for the session's clock. A worker that
+  knows of one looks every 50 ms of real time whether it is due.
+- A worker's handler runs in the trace of the request that added the job. The
+  trace is in the job's options, where BullMQ keeps OpenTelemetry's context.
+- A worker keeps its hold on a job that takes long, though the clock it asks
+  may stand still.
+
+Not yet followed: a queue that is paused (its jobs stay work), a processor in
+a worker thread (`useWorkerThreads`), and flows over a client other than
+`ioredis`.
 
 Not yet: `pg` cursors and streams,
 and `http2` servers.
