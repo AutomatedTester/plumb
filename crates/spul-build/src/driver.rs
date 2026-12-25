@@ -279,6 +279,9 @@ impl Driver {
     /// build from the same inputs left it is skipped, where its adapter can
     /// tell.
     pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
+        if params.filter.is_some() {
+            return Err(ToolError::NotImplemented("a build's filter"));
+        }
         let (graph, owner) = self.plan()?;
         let targets: Vec<String> = match &params.targets {
             Some(named) => {
