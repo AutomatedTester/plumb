@@ -1044,7 +1044,7 @@ function trackFrames(
           if (frames.get(source)?.reasons === state.reasons) drop(source);
         }, FRAME_LOAD_MS);
       }
-      // Said at once: the daemon may have told the frame of its work, and
+      // Work is said at once: the daemon may have told the frame of it, and
       // now asks this page what is left.
       if (state.reasons.length > 0) tracker.flush();
       else tracker.recheck();
