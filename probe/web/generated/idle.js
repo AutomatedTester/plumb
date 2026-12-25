@@ -381,16 +381,17 @@ var __spulIdle = (() => {
         const what = describeRequest(input, init);
         const end = tracker.begin(`fetch ${what}`);
         const joinChain = clock.carry();
+        const signal = init?.signal ?? input?.signal;
         try {
           return fetch.call(win, input, init).then(
             (r) => {
               joinChain();
-              trackBody(r, what, tracker, clock);
+              trackBody(r, what, signal, tracker, clock);
               end();
               return r;
             },
             (e) => {
-              joinChain();
+              if (!signal?.aborted) joinChain();
               end();
               throw e;
             }
@@ -405,21 +406,30 @@ var __spulIdle = (() => {
     if (xhr) {
       const open = xhr.open;
       const send = xhr.send;
+      const abort = xhr.abort;
       const what = /* @__PURE__ */ new WeakMap();
+      const joins = /* @__PURE__ */ new WeakMap();
+      const heard = /* @__PURE__ */ new WeakSet();
+      const answered = function() {
+        if (this.readyState !== 4) return;
+        joins.get(this)?.();
+        joins.delete(this);
+      };
       xhr.open = function(...args) {
         what.set(this, `${String(args[0]).toUpperCase()} ${String(args[1])}`);
+        joins.delete(this);
+        if (!heard.has(this)) this.addEventListener("readystatechange", answered);
+        heard.add(this);
         return open.apply(this, args);
+      };
+      xhr.abort = function() {
+        joins.delete(this);
+        return abort.call(this);
       };
       xhr.send = function(body) {
         const end = tracker.begin(`xhr ${what.get(this) ?? "request"}`);
         this.addEventListener("loadend", end, { once: true });
-        const joinChain = clock.carry();
-        const answered = () => {
-          if (this.readyState !== 4) return;
-          this.removeEventListener("readystatechange", answered, { capture: true });
-          joinChain();
-        };
-        this.addEventListener("readystatechange", answered, { capture: true });
+        joins.set(this, clock.carry());
         try {
           return send.call(this, body);
         } catch (e) {
@@ -752,7 +762,7 @@ var __spulIdle = (() => {
     return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
-  function trackBody(response, what, tracker, clock) {
+  function trackBody(response, what, signal, tracker, clock) {
     if (typeof response !== "object" || response === null) return;
     const r = response;
     for (const name of BODY_READERS) {
@@ -762,7 +772,7 @@ var __spulIdle = (() => {
         const end = tracker.begin(`read ${what}`);
         const joinChain = clock.carry();
         const isRead = () => {
-          joinChain();
+          if (!signal?.aborted) joinChain();
           end();
         };
         try {

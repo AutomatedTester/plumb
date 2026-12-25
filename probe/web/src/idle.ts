@@ -218,7 +218,7 @@ export class IdleTracker {
 
 /** The parts of a window the instrumentation touches. */
 interface IdleWindow {
-  fetch?: (input: unknown, init?: { method?: string }) => Promise<unknown>;
+  fetch?: (input: unknown, init?: RequestInit) => Promise<unknown>;
   XMLHttpRequest?: { prototype: XMLHttpRequest };
   setTimeout: (cb: unknown, ms?: number, ...args: unknown[]) => number;
   clearTimeout: (id: number | undefined) => void;
@@ -562,16 +562,17 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
       const what = describeRequest(input, init);
       const end = tracker.begin(`fetch ${what}`);
       const joinChain = clock.carry();
+      const signal = init?.signal ?? (input as { signal?: AbortSignal } | null)?.signal;
       try {
         return fetch.call(win, input, init).then(
           (r) => {
             joinChain();
-            trackBody(r, what, tracker, clock);
+            trackBody(r, what, signal, tracker, clock);
             end();
             return r;
           },
           (e: unknown) => {
-            joinChain();
+            if (!signal?.aborted) joinChain();
             end();
             throw e;
           },
@@ -587,22 +588,33 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
   if (xhr) {
     const open = xhr.open;
     const send = xhr.send;
+    const abort = xhr.abort;
     const what = new WeakMap<XMLHttpRequest, string>();
+    /** Those on their way, and those listened to. */
+    const joins = new WeakMap<XMLHttpRequest, () => void>();
+    const heard = new WeakSet<XMLHttpRequest>();
+    // The first event of the task that brings an answer.
+    const answered = function (this: XMLHttpRequest) {
+      if (this.readyState !== 4) return;
+      joins.get(this)?.();
+      joins.delete(this);
+    };
     xhr.open = function (this: XMLHttpRequest, ...args: unknown[]) {
       what.set(this, `${String(args[0]).toUpperCase()} ${String(args[1])}`);
+      joins.delete(this);
+      // Listeners run in the order they came, so this one comes early.
+      if (!heard.has(this)) this.addEventListener("readystatechange", answered);
+      heard.add(this);
       return (open as (...a: unknown[]) => void).apply(this, args);
     } as typeof xhr.open;
+    xhr.abort = function (this: XMLHttpRequest) {
+      joins.delete(this);
+      return abort.call(this);
+    };
     xhr.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
       const end = tracker.begin(`xhr ${what.get(this) ?? "request"}`);
       this.addEventListener("loadend", end, { once: true });
-      // The first event of the task that brings the answer.
-      const joinChain = clock.carry();
-      const answered = () => {
-        if (this.readyState !== 4) return;
-        this.removeEventListener("readystatechange", answered, { capture: true });
-        joinChain();
-      };
-      this.addEventListener("readystatechange", answered, { capture: true });
+      joins.set(this, clock.carry());
       try {
         return send.call(this, body);
       } catch (e) {
@@ -1096,6 +1108,7 @@ const BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"
 function trackBody(
   response: unknown,
   what: string,
+  signal: AbortSignal | null | undefined,
   tracker: IdleTracker,
   clock: ClockLink,
 ): void {
@@ -1108,7 +1121,7 @@ function trackBody(
       const end = tracker.begin(`read ${what}`);
       const joinChain = clock.carry();
       const isRead = () => {
-        joinChain();
+        if (!signal?.aborted) joinChain();
         end();
       };
       try {

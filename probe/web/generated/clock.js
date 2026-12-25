@@ -324,8 +324,7 @@ var __spulClock = (() => {
     /** The chain of what runs now, to join again when a request is answered. */
     carry() {
       const chain = this.#chain;
-      return chain ? () => this.#join(chain) : () => {
-      };
+      return () => this.#join(chain);
     }
     /** Runs what is due now, one timer per task, unless an advance is. */
     #kick() {

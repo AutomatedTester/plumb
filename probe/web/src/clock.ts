@@ -438,7 +438,8 @@ export class VirtualClock {
   /** The chain of what runs now, to join again when a request is answered. */
   carry(): () => void {
     const chain = this.#chain;
-    return chain ? () => this.#join(chain) : () => {};
+    // Without one too: the task before this may have left its own.
+    return () => this.#join(chain);
   }
 
   /** Runs what is due now, one timer per task, unless an advance is. */
