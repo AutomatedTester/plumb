@@ -2467,8 +2467,9 @@ impl Task {
             body,
             reply,
         } = missed;
-        let request = json!({"method": method, "url": url});
-        if self.held_back(&method, &url, true).is_none() || self.to_record(&request) {
+        // As an event of a page's request says it.
+        let event = json!({"request": {"method": method, "url": url}, "navigation": ""});
+        if self.held_back(&method, &url, true).is_none() || self.to_record(&event) {
             let _ = reply.send(Reply::Forward);
             return;
         }
