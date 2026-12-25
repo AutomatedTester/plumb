@@ -174,8 +174,10 @@ the animations the page drives, `Math.random` and
     (300 by default) later. Those set by a soon timer's callback, by the
     promise reactions that follow it, or by the answer to a request that it
     sent, make a chain with it, as when React shows one part of a page after
-    another. A timer in a chain is soon only if it also falls due within a
-    second of when the chain's first was set.
+    another. A request that the page cancels joins no chain, and the answer to
+    one that no soon timer sent begins a chain of its own. A timer in a chain
+    is soon only if it also falls due within a second of when the chain's
+    first was set.
     A chain that has ended stays ended: nothing its timers set later is
     soon, so a page that polls for ever is not followed for ever.
   - An animation frame is soon in the same way, but a chain of frames ends
@@ -198,7 +200,9 @@ the animations the page drives, `Math.random` and
     first report does not end that: Firefox shows a blank page in a new
     frame first, which has nothing to wait for. Once the frame has loaded,
     the page asks it for its reasons and waits for the answer, for at most
-    500 ms, as a frame that runs no scripts has none to give.
+    500 ms. The frame looks for three drawn frames before it answers, so that
+    what its observers and its framework begin just after `load` counts. A
+    sandboxed frame that may run no scripts is not asked.
   - The daemon notes the clock's position when it starts to wait. Once the
     page is idle, or waits only for its hydration or for services that
     themselves wait on the clock, and `soon_due_ms` is at most a second after
