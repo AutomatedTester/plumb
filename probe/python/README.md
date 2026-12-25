@@ -85,6 +85,13 @@ the service and run in another, such as one of its `workers`: give both the
 same queue, kind and id. It then runs in the worker's own trace, since nothing
 carries the first one's to it.
 
+Tasks of Django's own (`django.tasks`), kept in the database by
+django-tasks-db, are reported without a call: queued once the transaction
+that enqueues them commits, and run by `manage.py db_worker` in the trace
+they were queued in, which the probe keeps in the task's row beside its
+arguments. A task with a `run_after` is work only from then; until it is due,
+it is one of the service's timers. The worker's own polling is not recorded.
+
 Not yet: other ASGI and WSGI servers (hypercorn, daphne, uWSGI), asyncpg's
 `executemany`, cursors and `copy_*`, psycopg's server-side cursors, `stream`
 and `copy`, and psycopg 2.
@@ -92,7 +99,7 @@ and `copy`, and psycopg 2.
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp, asyncpg, httpx, psycopg, and the web servers), which its tests use:
+(aiohttp, asyncpg, django-tasks-db, httpx, psycopg, and the web servers), which its tests use:
 
 ```sh
 python3 -m venv .venv

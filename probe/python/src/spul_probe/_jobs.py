@@ -5,6 +5,7 @@ daemon sees that it did), and while it runs; each step is recorded in the
 trace the job was queued in, which the job also runs in, so the calls it
 makes carry that trace on."""
 
+import functools
 import threading
 
 from . import _http
@@ -67,7 +68,9 @@ class Job:
             item["trace_id"] = t.trace_id
         return item
 
-    def queued(self):
+    def queued(self, due=None):
+        """``due``, a ``Date.now`` value, is when the queue is to run it, if
+        not at once: until then it is not work, but is on the clock."""
         t = _http.trace.get()
         key = (self.queue, self.id)
         with _lock:
@@ -75,13 +78,29 @@ class Job:
         if not running:
             # Added outside the lock: adding work sends it to the daemon.
             # Queued again, the latest trace is the one it runs in.
-            end = self._probe.work.add(self._item(t, queued=True))
+            waits = functools.partial(self._probe.work.add, self._item(t, queued=True))
+            later = self._probe.at(due, lambda: self._due(key, waits)) if due is not None else None
+            end = later or waits()
             with _lock:
                 before = _queued.get(key)
                 _queued[key] = (end, t)
             if before:
                 before[0]()
         self._probe.record(self._body("queued"), t)
+
+    @staticmethod
+    def _due(key, waits):
+        """A job for later has fallen due: it is work until it starts."""
+        with _lock:
+            waiting = _queued.get(key)
+        if waiting is None:
+            return
+        end = waits()
+        with _lock:
+            if key in _queued:
+                _queued[key] = (end, waiting[1])
+                return
+        end()  # It started meanwhile.
 
     def run(self):
         return _Running(self)

@@ -19,6 +19,7 @@ back, reading a type's codec), and those Django makes to set a new connection
 up, are neither work nor recorded.
 """
 
+import contextlib
 import contextvars
 import functools
 import re
@@ -34,6 +35,17 @@ _INTERNAL = ("reset", "_reset", "_introspect_types", "_introspect_type")
 
 #: A quoted literal or name, which is kept as it is, or a run of whitespace.
 _TOKENS = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|[ \t\n\r\f\v]+""")
+
+
+@contextlib.contextmanager
+def its_own(own=True):
+    """Marks the queries run meanwhile as a library's own, or, inside such,
+    as the application's again."""
+    token = _internal.set(own)
+    try:
+        yield
+    finally:
+        _internal.reset(token)
 
 
 def statement_of(text):
@@ -150,11 +162,8 @@ def _its_own(method):
 
     @functools.wraps(method)
     async def run(*args, **kwargs):
-        token = _internal.set(True)
-        try:
+        with its_own():
             return await method(*args, **kwargs)
-        finally:
-            _internal.reset(token)
 
     return run
 
@@ -181,11 +190,8 @@ def _instrument_django(base):
     connect = Wrapper.connect
 
     def connect_(self):
-        token = _internal.set(True)
-        try:
+        with its_own():
             return connect(self)
-        finally:
-            _internal.reset(token)
 
     Wrapper.connect = connect_
 
