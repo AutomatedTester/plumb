@@ -72,7 +72,12 @@ class ConnectionTest < Minitest::Test
                else [0x81, 127, length].pack("CCQ>")
                end
         writing = Thread.new { peer.write(head, "x" * length) }
-        assert_equal length, connection.receive.length
+        received = begin
+          connection.receive
+        rescue Connection::Closed => e
+          flunk "#{length} characters: #{e.message}. The writer: #{writing.status.inspect} #{writing.backtrace}"
+        end
+        assert_equal length, received.length
         writing.join
       end
     end
