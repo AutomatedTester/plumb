@@ -1826,6 +1826,19 @@ var __spulTree = (() => {
   function boundsOf(r) {
     return { x: r.x, y: r.y, width: r.width, height: r.height };
   }
+  function textAfter(from, to) {
+    let said = "";
+    for (let n = from.nextSibling; n; n = n.nextSibling) {
+      if (isText(n)) {
+        if (n.assignedSlot !== from.assignedSlot) return;
+        said += n.data;
+      } else if (n.nodeType !== 8) return;
+      if (n === to) break;
+    }
+    const newline = /\n\s*$/.test(from.data) || /^\s*\n/.test(said);
+    const keepsLines = newline && /^(pre|break)/.test(getComputedStyle(flatParent(from)).whiteSpace);
+    return keepsLines ? void 0 : said;
+  }
   function deepElementFromPoint(doc, x, y) {
     let e = doc.elementFromPoint(x, y);
     while (e?.shadowRoot) {
@@ -1917,14 +1930,16 @@ var __spulTree = (() => {
     }
     /**
      * The tree nodes for a snapshot node's children. A plain unnamed wrapper
-     * gives way to its own children. `fallbacks` counts text leaves with no
-     * text node of their own per parent, to give them ids that do not shift
-     * when a sibling comes or goes.
+     * gives way to its own children, and texts side by side become one: a
+     * framework keeps a text node for each value in a sentence. `fallbacks`
+     * counts text leaves with no text node of their own per parent, to give
+     * them ids that do not shift when a sibling comes or goes.
      */
     children(n, el, parentId, fallbacks) {
       const candidates = this.texts(el);
       const out = [];
-      for (const c of n.children) {
+      const rest = [...n.children];
+      for (let c = rest.shift(); c; c = rest.shift()) {
         if (c.element) {
           const own = this.element(c, c.element);
           if (own) out.push(own);
@@ -1936,7 +1951,18 @@ var __spulTree = (() => {
         const key = `${parentId}.t.${c.name}`;
         const k = fallbacks.get(key) ?? 0;
         if (!text) fallbacks.set(key, k + 1);
-        out.push(this.text(c, text, el, `${key}.${k}`));
+        let said = text?.data ?? c.name;
+        let end = text;
+        while (end) {
+          const next = candidates[0];
+          const more = next && textAfter(end, next);
+          if (!more || rest[0]?.element || rest[0]?.name !== collapse(next.data)) break;
+          said += more;
+          end = next;
+          candidates.shift();
+          rest.shift();
+        }
+        out.push(this.text(collapse(said), text, end, el, `${key}.${k}`));
       }
       return out;
     }
@@ -1983,13 +2009,15 @@ var __spulTree = (() => {
       if (!leaf) node.children = this.children(n, el, node.id, /* @__PURE__ */ new Map());
       return node;
     }
-    text(n, t, holder, fallbackId) {
+    /** The tree node for the text from `t` to `end`, which are side by side. */
+    text(name, t, end, holder, fallbackId) {
       let boxes = [];
       let r;
       let hidden = false;
-      if (t) {
+      if (t && end) {
         const range = this.doc.createRange();
-        range.selectNodeContents(t);
+        range.setStart(t, 0);
+        range.setEnd(end, end.length);
         boxes = [...range.getClientRects()];
         r = range.getBoundingClientRect();
         const parent = flatParent(t);
@@ -2004,7 +2032,7 @@ var __spulTree = (() => {
       const node = {
         id: t ? this.id(t) : fallbackId,
         role: "text",
-        name: n.name,
+        name,
         states: hidden ? ["hidden"] : [],
         actions: [],
         bounds: boundsOf(r),
