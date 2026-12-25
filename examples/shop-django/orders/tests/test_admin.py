@@ -25,5 +25,5 @@ class OrderAdminTests(TestCase):
             {"action": "send_receipts", "_selected_action": [self.sent.number, self.unsent.number]},
             follow=True,
         )
-        self.assertContains(response, "1 receipt is on its way.")
+        self.assertContains(response, "Receipts on their way: 1.")
         self.assertEqual(DBTaskResult.objects.get().args_kwargs["args"], [self.unsent.number])

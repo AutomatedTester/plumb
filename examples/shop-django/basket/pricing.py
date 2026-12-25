@@ -11,6 +11,8 @@ class Quote:
     discount: int
     vat: int
     total: int
+    discount_code: str = ""
+    discount_percent: int = 0
 
 
 def percentage(amount, percent):
@@ -18,8 +20,8 @@ def percentage(amount, percent):
     return (amount * percent + 50) // 100
 
 
-def quote(subtotal, discount_percent=0):
+def quote(subtotal, code="", percent=0):
     """The discount comes off first, and VAT is added to what is left."""
-    discount = percentage(subtotal, discount_percent)
+    discount = percentage(subtotal, percent)
     vat = percentage(subtotal - discount, VAT_PERCENT)
-    return Quote(subtotal, discount, vat, total=subtotal - discount + vat)
+    return Quote(subtotal, discount, vat, subtotal - discount + vat, code, percent)
