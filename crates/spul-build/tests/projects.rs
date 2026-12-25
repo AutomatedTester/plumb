@@ -523,7 +523,7 @@ fn a_package_with_another_inside_it_runs_its_own_script_alone() {
         targets: Some(vec!["npm:shop".into(), "npm:bare".into()]),
         max_bytes: None,
     };
-    let mut driver = Driver::new(t.path()).with_adapter(Npm::new(t.path()));
+    let driver = Driver::new(t.path()).with_adapter(Npm::new(t.path()));
     let items = driver.build(&params).unwrap().items;
     assert_eq!(items.len(), 2);
     for item in items {
