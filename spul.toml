@@ -312,3 +312,7 @@ migrations = "examples/checkout/db/cart/migrations"
 [databases.pricing]
 engine = "postgres"
 migrations = "examples/checkout/db/pricing/migrations"
+
+# The shop in Rails. Its own tests use a Postgres that is already running.
+[build.targets."rb:shop-rails"]
+env = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]
