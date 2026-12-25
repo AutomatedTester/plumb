@@ -6,16 +6,16 @@
 //! say becomes a comment in the tables, never a guess written as a fact.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
+    collections::BTreeSet,
+    fs,
     path::{Path, PathBuf},
 };
 
 use serde_json::Value;
-use spul_build::files::walk_code;
 
-/// Directories whose projects are what tests read, not apps.
-const SAMPLES: &[&str] = &[
+/// Directories where no app is looked for: what tests read, what is
+/// installed and what a build writes. Hidden ones are left out too.
+const NO_APPS: &[&str] = &[
     "fixtures",
     "__fixtures__",
     "testdata",
@@ -23,6 +23,15 @@ const SAMPLES: &[&str] = &[
     "tests",
     "__tests__",
     "spec",
+    "node_modules",
+    "vendor",
+    "venv",
+    "__pycache__",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "tmp",
 ];
 
 const LOCKFILES: &[&str] = &[
@@ -55,8 +64,8 @@ enum Runs {
     Service(Service),
     /// A build that a static host serves.
     Files(Files),
-    /// It is an app, but nothing in it says how to start it.
-    Unknown,
+    /// It is an app that has no tables, and why.
+    Unknown(&'static str),
 }
 
 #[derive(Debug, Default)]
@@ -84,16 +93,19 @@ struct Files {
     /// From the root.
     dir: String,
     base: Option<String>,
-    /// Whether a path that names no file is the app's to route.
-    routed: bool,
+    /// The file that answers for a path the app routes itself.
+    fallback: Option<&'static str>,
     /// The paths its development server sends to a back end.
     back_end: Vec<String>,
 }
 
 impl App {
-    /// Whether there are tables for it.
-    pub fn runs(&self) -> bool {
-        !matches!(self.runs, Runs::Unknown)
+    /// Why there are no tables for it, if there are none.
+    pub fn unknown(&self) -> Option<&'static str> {
+        match self.runs {
+            Runs::Unknown(why) => Some(why),
+            _ => None,
+        }
     }
 
     /// Where it is, to say to a person.
@@ -106,41 +118,85 @@ impl App {
     }
 }
 
+const NO_START: &str = "Spul cannot tell from its files how to start it";
+const NO_PROJECT: &str =
+    "Spul builds Python from the [project] table of a pyproject.toml, which it does not have";
+
 /// The apps in the repository at `root` that `config`, its `spul.toml`,
 /// does not name, in the order of their directories.
-pub fn find(root: &Path, config: &toml::Table) -> io::Result<Vec<App>> {
-    let files = walk_code(root).map_err(|e| io::Error::other(e.to_string()))?;
-    let mut projects: BTreeMap<String, Project> = BTreeMap::new();
-    for path in &files {
-        let Some(path) = path.strip_prefix(root).ok().and_then(slashed) else {
-            continue;
-        };
-        if path.split('/').any(|part| SAMPLES.contains(&part)) {
-            continue;
-        }
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        if ["package.json", "pyproject.toml", "Gemfile"].contains(&name) {
-            projects.insert(dir.into(), Project::new(root, dir));
-        }
-    }
+pub fn find(root: &Path, config: &toml::Table) -> Vec<App> {
+    let mut dirs = BTreeSet::new();
+    projects(root, "", &mut dirs);
     let named = Named::of(config);
     let mut apps = Vec::new();
-    for project in projects.values() {
-        if named.service(&project.dir) {
+    for dir in &dirs {
+        // A fixture that serves a directory of an app in this one is not
+        // this one's.
+        let nested = |other: &String| other != dir && within(other, dir);
+        let served = |files: &String| {
+            within(files, dir) && !dirs.iter().any(|d| nested(d) && within(files, d))
+        };
+        if named.services.iter().any(|service| service == dir) || named.files.iter().any(served) {
             continue;
         }
-        let found = [javascript(project), python(project, &files), rails(project)];
-        for app in found.into_iter().flatten() {
-            let served = match &app.runs {
-                Runs::Files(files) => named.files(&files.dir),
-                _ => false,
-            };
-            if !served {
-                apps.push(app);
+        let project = Project {
+            root: root.into(),
+            dir: dir.clone(),
+        };
+        apps.extend(javascript(&project));
+        apps.extend(python(&project));
+        apps.extend(rails(&project));
+    }
+    apps
+}
+
+/// Adds the directories in `dir` that have a manifest. One that cannot be
+/// read, such as a database's, holds no app.
+fn projects(root: &Path, dir: &str, found: &mut BTreeSet<String>) {
+    for (name, is_dir) in names(&root.join(dir)) {
+        let manifest = ["package.json", "pyproject.toml", "Gemfile", "manage.py"];
+        if !is_dir && manifest.contains(&name.as_str()) {
+            // Django's own script is in the project's directory or just
+            // below it.
+            let above = dir.rsplit_once('/').map_or("", |(above, _)| above);
+            if name != "manage.py" || dir.is_empty() || !found.contains(above) {
+                found.insert(dir.into());
             }
         }
     }
-    Ok(apps)
+    for (name, is_dir) in names(&root.join(dir)) {
+        if is_dir && !name.starts_with('.') && !NO_APPS.contains(&name.as_str()) {
+            projects(root, &join(dir, &name), found);
+        }
+    }
+}
+
+/// What is in `dir`, in order, and whether each is a directory. A link to a
+/// directory is not one, as it may lead back up.
+fn names(dir: &Path) -> Vec<(String, bool)> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names: Vec<(String, bool)> = entries
+        .filter_map(|entry| {
+            let is_dir = entry.file_type().ok()?.is_dir();
+            Some((entry.file_name().into_string().ok()?, is_dir))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// `path` in `dir`, which may be empty.
+fn join(dir: &str, path: &str) -> String {
+    match dir {
+        "" => path.into(),
+        dir => format!("{dir}/{path}"),
+    }
+}
+
+/// Whether the directory `inner` is `outer` or in it, both from the root.
+fn within(inner: &str, outer: &str) -> bool {
+    let rest = inner.strip_prefix(outer);
+    outer.is_empty() || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The tables that run `apps`, to go at the end of `config`; empty when
@@ -158,9 +214,19 @@ pub fn tables(apps: &[App], config: &toml::Table) -> String {
             services.push(name);
         }
     }
-    let slice = match &services[..] {
-        [] => None,
-        [only] => Some(taken.slice(only)),
+    let world = config.get("world");
+    let running = world.and_then(|world| world.get("slice")?.as_str());
+    let slice = match (&services[..], running) {
+        ([], _) => None,
+        (_, Some(running)) => {
+            out.push_str(&format!(
+                "# [world] runs the slice {}. To have what is above in every test, add {} to it.\n\n",
+                quoted(running),
+                services.join(" and ")
+            ));
+            None
+        }
+        ([only], None) => Some(taken.slice(only)),
         _ => Some(taken.slice("app")),
     };
     if let Some(slice) = &slice {
@@ -168,30 +234,38 @@ pub fn tables(apps: &[App], config: &toml::Table) -> String {
             "[slices.{slice}]\nservices = {}\n\n",
             list(services.iter())
         ));
-        match config.get("world") {
+        match world {
             None => out.push_str(&format!(
                 "# Every test runs against these services. A request to anything else needs a\n\
                  # fixture or a tape.\n[world]\nslice = {}\n\n",
                 quoted(slice)
             )),
-            Some(world) if world.get("slice").is_none() => out.push_str(&format!(
+            Some(_) => out.push_str(&format!(
                 "# To run every test against them, add this to [world]: slice = {}\n\n",
                 quoted(slice)
             )),
-            Some(_) => {}
         }
     }
+    let calls = |app: &&App| matches!(&app.runs, Runs::Files(files) if !files.back_end.is_empty());
+    let callers = apps.iter().filter(calls).count();
+    let mut gated = world.is_some() || slice.is_some();
     for app in apps {
         let Runs::Files(files) = &app.runs else {
             continue;
         };
         let name = taken.fixture(&app.name);
         // A build and the back end it calls are one site, so where there is
-        // one service, the build is served on its address.
+        // one of each, the build is served on the service's address.
         let host = match &services[..] {
-            [only] if !files.back_end.is_empty() => only,
+            [only] if !files.back_end.is_empty() && callers == 1 => only,
             _ => &name,
         };
+        if !gated {
+            out.push_str(
+                "# With a [world], a test's requests are all held: each needs a fixture or a tape.\n",
+            );
+            gated = true;
+        }
         app.heading(&mut out, host);
         if host == &name && !files.back_end.is_empty() {
             out.push_str(&format!(
@@ -214,8 +288,12 @@ impl App {
             "" => String::new(),
             dir => format!(", in {dir}"),
         };
+        let base = match &self.runs {
+            Runs::Files(files) => files.base.as_deref().unwrap_or("/"),
+            _ => "/",
+        };
         out.push_str(&format!(
-            "# {}{place}. Tests open http://{host}/.\n",
+            "# {}{place}. Tests open http://{host}{base}.\n",
             self.framework
         ));
         for note in &self.notes {
@@ -277,8 +355,8 @@ fn write_files(out: &mut String, name: &str, host: &str, files: &Files) {
     if let Some(base) = &files.base {
         response.push_str(&format!(", base = {}", quoted(base)));
     }
-    if files.routed {
-        response.push_str(", fallback = \"index.html\"");
+    if let Some(fallback) = files.fallback {
+        response.push_str(&format!(", fallback = {}", quoted(fallback)));
         if !files.back_end.is_empty() {
             let except = files.back_end.iter().map(|path| format!("{path}/*"));
             response.push_str(&format!(", except = {}", list(except)));
@@ -340,14 +418,6 @@ impl Named {
         }
         named
     }
-
-    fn service(&self, dir: &str) -> bool {
-        self.services.contains(dir)
-    }
-
-    fn files(&self, dir: &str) -> bool {
-        self.files.contains(dir)
-    }
 }
 
 fn entries<'t>(
@@ -402,7 +472,11 @@ impl Taken {
     }
 
     fn fixture(&mut self, name: &str) -> String {
-        free(&mut self.fixtures, name)
+        // It is a host too, which must not be a service's.
+        let mut taken = &self.names | &self.fixtures;
+        let name = free(&mut taken, name);
+        self.fixtures.insert(name.clone());
+        name
     }
 
     fn port(&mut self) -> i64 {
@@ -446,12 +520,6 @@ fn name(text: &str) -> String {
     }
 }
 
-/// A path as it is written in `spul.toml`.
-fn slashed(path: &Path) -> Option<String> {
-    let parts: Option<Vec<&str>> = path.iter().map(|part| part.to_str()).collect();
-    Some(parts?.join("/"))
-}
-
 /// `path` as seen from `dir`, both from the root: without `.` and `..`.
 /// `None` when it leads out of the repository.
 fn normal(dir: &str, path: &str) -> Option<String> {
@@ -478,13 +546,6 @@ struct Project {
 }
 
 impl Project {
-    fn new(root: &Path, dir: &str) -> Project {
-        Project {
-            root: root.into(),
-            dir: dir.into(),
-        }
-    }
-
     fn at(&self, path: &str) -> PathBuf {
         self.root.join(&self.dir).join(path)
     }
@@ -507,6 +568,14 @@ impl Project {
     /// `path` in it, from the root.
     fn path(&self, path: &str) -> Option<String> {
         normal(&self.dir, path)
+    }
+
+    /// The directory of the nearest lockfile of a JavaScript package manager,
+    /// from the root, and whether it is pnpm's.
+    fn workspace(&self) -> Option<(String, bool)> {
+        let lock = self.nearest(LOCKFILES)?;
+        let (dir, file) = lock.rsplit_once('/').unwrap_or(("", &lock));
+        Some((dir.into(), file == "pnpm-lock.yaml"))
     }
 
     /// Its last name, or the repository's.
@@ -535,12 +604,13 @@ impl Project {
         None
     }
 
-    /// The variables its example of an environment asks for, less those Spul
-    /// or its tables set, as a note.
+    /// The variables an example of its environment asks for, less those Spul
+    /// sets, as a note.
     fn asks_for(&self) -> Option<String> {
         const SET: &[&str] = &["DATABASE_URL", "REDIS_URL", "PORT", "NODE_ENV", "RAILS_ENV"];
-        let example = self.first(&[".env.example", ".env.sample", ".env.template"])?;
-        let text = self.read(&example);
+        let examples = [".env.example", ".env.sample", ".env.template"];
+        let example = self.nearest(&examples)?;
+        let text = fs::read_to_string(self.root.join(&example)).unwrap_or_default();
         let names: BTreeSet<&str> = text
             .lines()
             .filter_map(|line| {
@@ -559,9 +629,20 @@ impl Project {
             return None;
         }
         let names: Vec<&str> = names.into_iter().collect();
+        Some(format!("{example} asks for {}.", names.join(", ")))
+    }
+
+    fn service_asks_for(&self) -> Option<String> {
         Some(format!(
-            "{example} asks for {}. Give those it cannot start or migrate without in env, there and in migrate, with values for tests alone.",
-            names.join(", ")
+            "{} Give those it cannot start or migrate without in env, there and in migrate, with values for tests alone.",
+            self.asks_for()?
+        ))
+    }
+
+    fn build_asks_for(&self) -> Option<String> {
+        Some(format!(
+            "{} What its build reads is written into its files, so set those for spul build.",
+            self.asks_for()?
         ))
     }
 }
@@ -596,7 +677,10 @@ impl Package {
             if script.contains(['&', '|', ';', '<', '>', '$', '"', '\'', '`', '*', '%', '\\']) {
                 return None;
             }
-            let mut words = script.split_whitespace();
+            // That one Spul sets.
+            let mut words = script
+                .split_whitespace()
+                .skip_while(|word| *word == "cross-env" || word.starts_with("NODE_ENV="));
             if words.next() != Some("node") {
                 return None;
             }
@@ -617,124 +701,235 @@ impl Package {
     }
 }
 
-fn javascript(project: &Project) -> Option<App> {
-    let json = serde_json::from_str(&project.read("package.json")).ok()?;
-    let package = Package { json };
-    let named = package.json["name"].as_str().map_or(project.named(), name);
-    let app = |framework, runs, notes| {
-        Some(App {
-            framework,
-            dir: project.dir.clone(),
-            name: named.clone(),
-            runs,
-            notes,
-        })
+fn javascript(project: &Project) -> Vec<App> {
+    let Ok(json) = serde_json::from_str(&project.read("package.json")) else {
+        return Vec::new();
     };
-    if package.needs("next") {
-        let config = project.config("next.config");
-        let runs = match set_to(&config, "output").as_deref() {
-            Some("export") => Runs::Files(Files {
-                dir: project.path(&set_to(&config, "distDir").unwrap_or("out".into()))?,
-                base: None,
-                routed: false,
-                back_end: Vec::new(),
-            }),
-            Some("standalone") => {
-                let mut notes = vec![
-                    "Its standalone server has no static files until the build copies public and .next/static beside it.".to_string(),
-                ];
-                let start = vec!["node".into(), ".next/standalone/server.js".into()];
-                let runs = node_service(project, &package, start, &mut notes);
-                return app("Next.js", runs, notes);
-            }
-            _ => {
-                let start = [
-                    "node".into(),
-                    project.installed("next/dist/bin/next"),
-                    "start".into(),
-                ];
-                let mut notes = Vec::new();
-                let runs = node_service(project, &package, start.into(), &mut notes);
-                return app("Next.js", runs, notes);
-            }
-        };
-        return app("Next.js", runs, Vec::new());
-    }
-    if package.has("nuxt") {
-        let mut notes = Vec::new();
-        let start = vec!["node".into(), ".output/server/index.mjs".into()];
-        let runs = node_service(project, &package, start, &mut notes);
-        return app("Nuxt", runs, notes);
-    }
+    let package = Package { json };
     if package.needs("@angular/core") {
         return angular(project);
     }
-    if package.needs("@nestjs/core") {
+    let named = package.json["name"].as_str().map_or(project.named(), name);
+    let mut notes = Vec::new();
+    let found = if package.needs("next") {
+        next(project, &package, &mut notes).map(|runs| ("Next.js", runs))
+    } else if package.has("nuxt") {
+        nuxt(project, &package, &mut notes).map(|runs| ("Nuxt", runs))
+    } else if package.needs("@nestjs/core") {
         let start = package.node(&["start:prod", "start"]);
         let start = start.unwrap_or_else(|| vec!["node".into(), "dist/main.js".into()]);
-        let mut notes = Vec::new();
-        let runs = node_service(project, &package, start, &mut notes);
-        return app("NestJS", runs, notes);
+        Some(("NestJS", node_service(project, &package, start, &mut notes)))
+    } else {
+        let start = package.node(&["start:prod", "start"]);
+        let page = vite(project, &package, &mut notes);
+        match (package.needs("express"), start, page) {
+            // Such a server serves the page's build itself.
+            (true, Some(start), _) => {
+                notes.clear();
+                Some((
+                    "Express",
+                    node_service(project, &package, start, &mut notes),
+                ))
+            }
+            (_, _, Some(page)) => Some(page),
+            (true, None, None) => Some(("Express", Runs::Unknown(NO_START))),
+            (false, _, None) => None,
+        }
+    };
+    let app = found.map(|(framework, runs)| App {
+        framework,
+        dir: project.dir.clone(),
+        name: named,
+        runs,
+        notes,
+    });
+    app.into_iter().collect()
+}
+
+fn next(project: &Project, package: &Package, notes: &mut Vec<String>) -> Option<Runs> {
+    let config = project.config("next.config");
+    let pages = ["app", "pages", "src/app", "src/pages"];
+    if config.is_none() && !pages.iter().any(|dir| project.has(dir)) {
+        // A library for Next.js.
+        return None;
     }
-    // A page of its own tells an app from a library that Vite builds, and
-    // these frameworks have servers of their own.
+    let config = Config::new(
+        &config.unwrap_or_default(),
+        &["output", "distDir", "basePath"],
+    );
+    let output = config.string("output", notes);
+    let base = config
+        .string("basePath", notes)
+        .filter(|base| !base.is_empty());
+    if output.as_deref() == Some("export") {
+        if !config.text.contains("trailingSlash: true") {
+            notes.push(
+                "Its pages are files such as about.html. For /about to find one, set trailingSlash: true in its configuration.".into(),
+            );
+        }
+        notes.extend(project.build_asks_for());
+        let dir = config.string("distDir", notes).unwrap_or("out".into());
+        return Some(match project.path(&dir) {
+            Some(dir) => Runs::Files(Files {
+                dir,
+                base: base.map(|base| format!("{base}/")),
+                fallback: None,
+                back_end: Vec::new(),
+            }),
+            None => Runs::Unknown(OUTSIDE),
+        });
+    }
+    if let Some(base) = base {
+        notes.push(format!("Its pages are under {base}."));
+    }
+    let own = package.json["scripts"]["start"].as_str();
+    let start = if let Some(own) = package.node(&["start:prod", "start"]) {
+        own
+    } else if output.as_deref() == Some("standalone") {
+        notes.push(
+            "Its standalone server has no static files until the build copies public and .next/static beside it.".into(),
+        );
+        // Where a workspace is, Next.js keeps the way there.
+        let above = project.workspace().map_or(String::new(), |(dir, _)| dir);
+        let below = project.dir[above.len()..].trim_start_matches('/');
+        let below = match below {
+            "" => String::new(),
+            below => format!("{below}/"),
+        };
+        vec!["node".into(), format!(".next/standalone/{below}server.js")]
+    } else {
+        if own.is_some_and(|own| !own.contains("next start")) {
+            notes.push(
+                "Its start script does something else. If it has a server of its own, start that."
+                    .into(),
+            );
+        }
+        let next = project.installed("next/dist/bin/next");
+        vec!["node".into(), next, "start".into()]
+    };
+    Some(node_service(project, package, start, notes))
+}
+
+fn nuxt(project: &Project, package: &Package, notes: &mut Vec<String>) -> Option<Runs> {
+    // A module for Nuxt has it to develop with, and no configuration.
+    project.config("nuxt.config")?;
+    let build = package.json["scripts"]["build"]
+        .as_str()
+        .unwrap_or_default();
+    if build.contains("nuxt generate") || build.contains("nuxi generate") {
+        notes.extend(project.build_asks_for());
+        return Some(Runs::Files(Files {
+            dir: project.path(".output/public")?,
+            base: None,
+            fallback: Some("200.html"),
+            back_end: Vec::new(),
+        }));
+    }
+    let start = vec!["node".into(), ".output/server/index.mjs".into()];
+    Some(node_service(project, package, start, notes))
+}
+
+const OUTSIDE: &str = "its build goes outside the repository";
+
+/// The page Vite builds. One of its own tells an app from a library.
+fn vite(
+    project: &Project,
+    package: &Package,
+    notes: &mut Vec<String>,
+) -> Option<(&'static str, Runs)> {
+    // These have servers of their own.
     let served = [
         "@sveltejs/kit",
         "@react-router/dev",
         "astro",
         "@remix-run/dev",
     ];
-    if package.has("vite") && project.has("index.html") && !served.iter().any(|s| package.has(s)) {
-        let framework = [
-            ("react", "React with Vite"),
-            ("vue", "Vue with Vite"),
-            ("svelte", "Svelte with Vite"),
-        ]
-        .into_iter()
-        .find(|(name, _)| package.has(name));
-        if let Some((_, framework)) = framework {
-            let config = project.config("vite.config");
-            let out = set_to(&config, "outDir").unwrap_or("dist".into());
-            let base = set_to(&config, "base")
-                .filter(|base| base.len() > 1 && base.starts_with('/') && base.ends_with('/'));
-            let files = Files {
-                dir: project.path(&out)?,
-                base,
-                routed: true,
-                back_end: after(&config, "proxy").map_or(Vec::new(), |at| paths(block(at))),
-            };
-            return app(framework, Runs::Files(files), Vec::new());
+    if !package.has("vite") || served.iter().any(|name| package.has(name)) {
+        return None;
+    }
+    let (_, framework) = [
+        ("react", "React with Vite"),
+        ("vue", "Vue with Vite"),
+        ("svelte", "Svelte with Vite"),
+    ]
+    .into_iter()
+    .find(|(name, _)| package.has(name))?;
+    let text = project.config("vite.config").unwrap_or_default();
+    let keys = [
+        "root", "base", "plugins", "build", "server", "resolve", "preview", "test", "css",
+    ];
+    let config = Config::new(&text, &keys);
+    let root = config.string("root", notes).unwrap_or_default();
+    let build = config.block("build");
+    if !project.has(format!("{root}/index.html").trim_start_matches('/')) || build.has("lib") {
+        return None;
+    }
+    let base = config.string("base", notes).filter(|base| {
+        let served = base.starts_with('/') && base.len() > 1;
+        if !served && !["", ".", "./", "/"].contains(&base.as_str()) {
+            notes.push(format!(
+                "Its build asks for its files at {base}, which needs a fixture of its own."
+            ));
         }
+        served
+    });
+    let out = build.string("outDir", notes).unwrap_or("dist".into());
+    let back_end = ["server", "preview"]
+        .iter()
+        .map(|side| config.block(side))
+        .find(|side| side.has("proxy"))
+        .map_or(Vec::new(), |side| {
+            back_end(&side.block("proxy").text, notes)
+        });
+    notes.extend(project.build_asks_for());
+    let Some(dir) = project.path(&join(&root, &out)) else {
+        return Some((framework, Runs::Unknown(OUTSIDE)));
+    };
+    let files = Files {
+        dir,
+        base: base.map(|base| format!("{}/", base.trim_end_matches('/'))),
+        fallback: Some("index.html"),
+        back_end,
+    };
+    Some((framework, Runs::Files(files)))
+}
+
+/// The paths that `proxy`, a development server's setting, sends to a back
+/// end.
+fn back_end(proxy: &str, notes: &mut Vec<String>) -> Vec<String> {
+    let found = paths(proxy);
+    if found.is_empty() {
+        notes.push(
+            "Its development server sends requests to a back end, by a setting Spul cannot read. Name their paths in except.".into(),
+        );
+    } else if proxy.to_lowercase().contains("rewrite") {
+        notes.push(
+            "Its development server changes the paths it sends to the back end. Here the back end gets them as they are.".into(),
+        );
     }
-    if package.needs("express") {
-        let mut notes = Vec::new();
-        let runs = match package.node(&["start:prod", "start"]) {
-            Some(start) => node_service(project, &package, start, &mut notes),
-            None => Runs::Unknown,
-        };
-        return app("Express", runs, notes);
-    }
-    None
+    found
 }
 
 impl Project {
-    /// What the configuration file `stem.*` holds, without the lines that
-    /// are comments.
-    fn config(&self, stem: &str) -> String {
+    /// What the configuration file `stem.*` holds, without its comments.
+    fn config(&self, stem: &str) -> Option<String> {
         let names = ["ts", "js", "mjs", "mts", "cjs", "cts"].map(|e| format!("{stem}.{e}"));
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.first(&names)
-            .map_or(String::new(), |file| uncommented(&self.read(&file), "//"))
+        Some(uncommented(&self.read(&self.first(&names)?), "//"))
     }
 
-    /// `path` in the `node_modules` it is installed in, from its directory:
-    /// a workspace often installs into its root's.
+    /// `path` in the `node_modules` it is installed in, from its directory.
+    /// Before it is installed, that is where the package manager would: npm
+    /// and Yarn at the root of a workspace, pnpm in each package.
     fn installed(&self, path: &str) -> String {
-        let depth = self.dir.split('/').filter(|part| !part.is_empty()).count();
-        (0..=depth)
-            .map(|up| format!("{}node_modules/{path}", "../".repeat(up)))
-            .find(|path| self.has(path))
-            .unwrap_or_else(|| format!("node_modules/{path}"))
+        let depth = |dir: &str| dir.split('/').filter(|part| !part.is_empty()).count();
+        let own = depth(&self.dir);
+        let at = |up: usize| format!("{}node_modules/{path}", "../".repeat(up));
+        let there = (0..=own).map(at).find(|path| self.has(path));
+        there.unwrap_or_else(|| match self.workspace() {
+            Some((dir, false)) => at(own - depth(&dir)),
+            _ => at(0),
+        })
     }
 }
 
@@ -744,25 +939,33 @@ fn node_service(
     start: Vec<String>,
     notes: &mut Vec<String>,
 ) -> Runs {
-    let postgres = [
-        "pg",
-        "postgres",
-        "@prisma/client",
-        "@neondatabase/serverless",
-    ];
+    let drivers = ["pg", "postgres", "@neondatabase/serverless"];
+    let mut postgres = drivers.iter().any(|name| package.needs(name));
+    if package.needs("@prisma/client") {
+        // Prisma speaks to other databases too, and its schema says to which.
+        let schema: String = ["prisma", "prisma/schema"]
+            .iter()
+            .flat_map(|dir| {
+                names(&project.at(dir))
+                    .into_iter()
+                    .map(move |(n, _)| format!("{dir}/{n}"))
+            })
+            .filter(|path| path.ends_with(".prisma"))
+            .map(|path| project.read(&path))
+            .collect();
+        postgres |= schema.contains("\"postgresql\"");
+        if schema.is_empty() && !postgres {
+            notes.push("It uses Prisma, whose schema is not in its directory. If its database is Postgres, declare it in [databases] with the command that migrates it.".into());
+        }
+    }
     let mut database = None;
-    // Prisma speaks to other databases too, and its schema says to which.
-    let prisma = project.read("prisma/schema.prisma");
-    let uses = postgres.iter().any(|name| {
-        package.needs(name) && (*name != "@prisma/client" || prisma.contains("\"postgresql\""))
-    });
-    if uses {
-        database = node_migrate(project, package);
+    if postgres {
+        database = node_migrate(project, package, notes);
         if database.is_none() {
             notes.push(NO_MIGRATE.into());
         }
     }
-    notes.extend(project.asks_for());
+    notes.extend(project.service_asks_for());
     Runs::Service(Service {
         runtime: "node",
         start,
@@ -778,35 +981,51 @@ fn node_service(
 
 /// The command that builds its database: the project's own script, or its
 /// ORM's.
-fn node_migrate(project: &Project, package: &Package) -> Option<Database> {
+fn node_migrate(project: &Project, package: &Package, notes: &mut Vec<String>) -> Option<Database> {
     let mut inputs = BTreeSet::new();
     let own = package.node(&["db:migrate", "migrate", "migrate:deploy"]);
+    // A script of the project's own, and not a tool's.
+    let own = own.and_then(|own| {
+        let script = own
+            .iter()
+            .skip(1)
+            .find(|word| project.at(word).is_file())?
+            .clone();
+        Some((own, script))
+    });
     let drizzle = ["ts", "js", "mjs"]
         .iter()
         .map(|ext| format!("drizzle.config.{ext}"))
         .find(|file| project.has(file));
     // Where drizzle-kit writes its migrations.
-    let written = drizzle.as_ref().and_then(|file| {
-        let config = uncommented(&project.read(file), "//");
-        let out = set_to(&config, "out").unwrap_or("drizzle".into());
-        project
-            .path(&out)
-            .filter(|out| project.root.join(out).is_dir())
+    let written = project.config("drizzle.config").and_then(|config| {
+        let out = Config::new(&config, &["out"]).string("out", &mut Vec::new());
+        let out = project.path(&out.unwrap_or("drizzle".into()))?;
+        project.root.join(&out).is_dir().then_some(out)
     });
-    let migrate = if let Some(own) = own {
-        let script = own.iter().skip(1).find(|word| project.at(word).is_file())?;
+    let migrate = if let Some((own, script)) = own {
         let dir = script.rsplit_once('/').map(|(dir, _)| dir);
         inputs.extend(
             project
-                .path(dir.unwrap_or(script))
-                .filter(|d| !d.is_empty()),
+                .path(dir.unwrap_or(&script))
+                .filter(|dir| !dir.is_empty()),
         );
+        let usual = [
+            "migrations",
+            "db/migrations",
+            "prisma/migrations",
+            "src/migrations",
+        ];
+        for dir in usual.iter().filter(|dir| project.has(dir)) {
+            inputs.extend(project.path(dir));
+        }
+        notes.push("The inputs of its migrate must name every file that decides what the database holds, or an old one stays in use.".into());
         own
-    } else if package.has("prisma") {
+    } else if package.has("prisma") && project.has("prisma/migrations") {
         inputs.insert(project.path("prisma")?);
         let prisma = project.installed("prisma/build/index.js");
         vec!["node".into(), prisma, "migrate".into(), "deploy".into()]
-    } else if let (true, Some(config)) = (package.has("drizzle-kit"), &drizzle) {
+    } else if let (true, Some(config), Some(_)) = (package.has("drizzle-kit"), &drizzle, &written) {
         inputs.insert(project.path(config)?);
         let kit = project.installed("drizzle-kit/bin.cjs");
         vec!["node".into(), kit, "migrate".into()]
@@ -815,6 +1034,9 @@ fn node_migrate(project: &Project, package: &Package) -> Option<Database> {
     };
     inputs.extend(written);
     inputs.extend(project.nearest(LOCKFILES));
+    // What is in another is there already.
+    let all = inputs.clone();
+    inputs.retain(|one| !all.iter().any(|other| other != one && within(one, other)));
     Some(Database {
         migrate,
         inputs,
@@ -822,69 +1044,177 @@ fn node_migrate(project: &Project, package: &Package) -> Option<Database> {
     })
 }
 
-/// The application of an Angular workspace. A workspace with several has the
-/// first.
-fn angular(project: &Project) -> Option<App> {
-    let workspace: Value = serde_json::from_str(&project.read("angular.json")).ok()?;
-    let projects = workspace["projects"].as_object()?;
-    let (app, about) = projects
-        .iter()
-        .find(|(_, about)| about["projectType"] == "application")?;
-    let targets = match &about["architect"] {
-        Value::Null => &about["targets"],
-        targets => targets,
-    };
-    let options = &targets["build"]["options"];
-    let mut notes = Vec::new();
-    if !options["ssr"].is_null() && options["ssr"] != false {
-        notes.push("Its server renders pages too. Here its build is served as files alone.".into());
-    }
-    // A path is of the whole output, whose files for the browser go in a
-    // directory of their own unless it says otherwise.
-    let output = &options["outputPath"];
-    let base = output.as_str().or(output["base"].as_str());
-    let base = base.map_or_else(|| format!("dist/{app}"), String::from);
-    let browser = output["browser"].as_str().unwrap_or("browser");
-    let proxy = targets["serve"]["options"]["proxyConfig"].as_str();
-    let proxy = proxy.map(|file| uncommented(&project.read(file), "//"));
-    Some(App {
+/// The applications of an Angular workspace.
+fn angular(project: &Project) -> Vec<App> {
+    let app = |name: String, runs, notes| App {
         framework: "Angular",
         dir: project.dir.clone(),
-        name: name(app),
-        runs: Runs::Files(Files {
-            dir: project.path(&format!("{base}/{browser}"))?,
-            base: None,
-            routed: true,
-            back_end: proxy.map_or(Vec::new(), |text| paths(&text)),
-        }),
+        name,
+        runs,
         notes,
+    };
+    let workspace: Value = serde_json::from_str(&project.read("angular.json")).unwrap_or_default();
+    let Some(projects) = workspace["projects"].as_object() else {
+        // One of Nx, whose projects say elsewhere how they are built.
+        let nx = project.has("nx.json").then(|| {
+            let why = "Spul reads angular.json, which this workspace does not have";
+            app(project.named(), Runs::Unknown(why), Vec::new())
+        });
+        return nx.into_iter().collect();
+    };
+    let apps = projects
+        .iter()
+        .filter(|(_, about)| about["projectType"] == "application");
+    apps.map(|(title, about)| {
+        let targets = match &about["architect"] {
+            Value::Null => &about["targets"],
+            targets => targets,
+        };
+        let options = &targets["build"]["options"];
+        let mut notes = Vec::new();
+        if !options["ssr"].is_null() && options["ssr"] != false {
+            notes.push(
+                "Its server renders pages too. Here its build is served as files alone.".into(),
+            );
+        }
+        let output = &options["outputPath"];
+        let base = output.as_str().or(output["base"].as_str());
+        let base = base.map_or_else(|| format!("dist/{title}"), String::from);
+        // The application builder puts the browser's files in a directory of
+        // their own, unless it is told otherwise. Those before it do not.
+        let builder = targets["build"]["builder"].as_str().unwrap_or_default();
+        let browser = match builder.rsplit(':').next() {
+            Some("browser" | "browser-esbuild") => "",
+            _ => output["browser"].as_str().unwrap_or("browser"),
+        };
+        let serve = &targets["serve"];
+        let configured = serve["configurations"].as_object();
+        let proxy = std::iter::once(&serve["options"])
+            .chain(configured.into_iter().flat_map(|c| c.values()))
+            .find_map(|options| options["proxyConfig"].as_str());
+        let back_end = proxy.map_or(Vec::new(), |file| {
+            back_end(&uncommented(&project.read(file), "//"), &mut notes)
+        });
+        notes.extend(project.build_asks_for());
+        let runs = match project.path(&format!("{base}/{browser}")) {
+            Some(dir) => Runs::Files(Files {
+                dir,
+                base: None,
+                fallback: Some("index.html"),
+                back_end,
+            }),
+            None => Runs::Unknown(OUTSIDE),
+        };
+        app(name(title), runs, notes)
     })
+    .collect()
 }
 
-/// `text` without the lines that only comment.
+/// `text` without its comments that have lines of their own, and those
+/// between `/*` and `*/` that start one.
 fn uncommented(text: &str, mark: &str) -> String {
-    let lines = text.lines().filter(|l| !l.trim_start().starts_with(mark));
+    let mut inside = false;
+    let lines = text.lines().filter(|line| {
+        let line = line.trim();
+        let starts = mark == "//" && line.starts_with("/*");
+        let comment = inside || starts || line.starts_with(mark);
+        inside = (inside || starts) && !line.ends_with("*/");
+        !comment
+    });
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// What follows `key:` in a configuration written as JavaScript.
-fn after<'t>(text: &'t str, key: &str) -> Option<&'t str> {
-    text.match_indices(key).find_map(|(at, _)| {
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
-        if text[..at].ends_with(word) {
-            return None;
-        }
-        let rest = text[at + key.len()..].trim_start_matches(['"', '\'']);
-        Some(rest.trim_start().strip_prefix(':')?.trim_start())
-    })
+/// An object in a configuration written as JavaScript, read without running
+/// it: only what is written out as a string is known.
+struct Config {
+    text: String,
+    /// How many braces its own keys are in.
+    depth: usize,
 }
 
-/// The string that `key` is set to there.
-fn set_to(text: &str, key: &str) -> Option<String> {
-    let rest = after(text, key)?;
-    let quote = rest.chars().next().filter(|c| ['"', '\''].contains(c))?;
-    let (value, _) = rest[1..].split_once(quote)?;
-    Some(value.into())
+impl Config {
+    /// One that has some of `keys` at its top: whatever wraps it, they are
+    /// in the fewest braces.
+    fn new(text: &str, keys: &[&str]) -> Config {
+        let depths = keys.iter().filter_map(|key| {
+            let found = places(text, key).into_iter().map(|(depth, _)| depth);
+            found.min()
+        });
+        Config {
+            depth: depths.min().unwrap_or(0),
+            text: text.into(),
+        }
+    }
+
+    /// What follows `key` in it: what it is set to, with its `:`, or the
+    /// `,` or `}` after a key that is a variable's name too.
+    fn after(&self, key: &str) -> Option<&str> {
+        let mut found = places(&self.text, key).into_iter();
+        let (_, at) = found.find(|(depth, _)| *depth == self.depth)?;
+        Some(&self.text[at..])
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.after(key).is_some()
+    }
+
+    /// The string `key` is set to. One that is set to anything else is a
+    /// note.
+    fn string(&self, key: &str, notes: &mut Vec<String>) -> Option<String> {
+        let rest = self.after(key)?;
+        let value = rest
+            .strip_prefix(':')
+            .map(str::trim_start)
+            .and_then(|rest| {
+                let quote = rest
+                    .chars()
+                    .next()
+                    .filter(|c| ['"', '\'', '`'].contains(c))?;
+                let (value, then) = rest[1..].split_once(quote)?;
+                let whole = then.trim_start().starts_with([',', '}']);
+                (whole && !value.contains("${")).then(|| value.to_string())
+            });
+        if value.is_none() {
+            notes.push(format!("Its configuration works out {key}, which Spul does not. Check what is below against it."));
+        }
+        value
+    }
+
+    /// The object `key` is set to; empty where it is not written out.
+    fn block(&self, key: &str) -> Config {
+        let rest = self.after(key).and_then(|rest| rest.strip_prefix(':'));
+        let text = rest.map_or("", |rest| block(rest.trim_start()));
+        Config {
+            text: text.into(),
+            depth: 1,
+        }
+    }
+}
+
+/// Where `key` is a key in `text`: how many braces it is in, and where what
+/// follows it starts.
+fn places(text: &str, key: &str) -> Vec<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || ['_', '$', '.', '-', '/'].contains(&c);
+    let mut found = Vec::new();
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = usize::max(depth, 1) - 1,
+            _ => {}
+        }
+        if !text[at..].starts_with(key) || text[..at].ends_with(word) {
+            continue;
+        }
+        let rest = &text[at + key.len()..];
+        let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest).trim_start();
+        let before = text[..at].trim_end_matches(['"', '\'']).trim_end();
+        let shorthand = rest.starts_with([',', '}']) && before.ends_with(['{', ',']);
+        if depth > 0 && (rest.starts_with(':') || shorthand) {
+            found.push((depth, text.len() - rest.len()));
+        }
+    }
+    found
 }
 
 /// The braces `text` starts with and what is in them; nothing if it starts
@@ -898,23 +1228,30 @@ fn block(text: &str) -> &str {
             _ => {}
         }
         if depth == 0 {
-            return &text[..at];
+            return if at == 0 { "" } else { &text[..=at] };
         }
     }
     text
 }
 
-/// The paths that are keys in `text`, such as a proxy's: `'/api': ...`.
+/// The paths a proxy's setting is for: its keys (`'/api': ...`) and what is
+/// listed as a `context`.
 fn paths(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for quote in ['"', '\''] {
         let parts: Vec<&str> = text.split(quote).collect();
+        let mut listed = false;
         for pair in parts.windows(2) {
             let [path, then] = pair else { continue };
+            // `context` is quoted in JSON, and before the quote elsewhere.
+            listed = (listed && !path.contains(']'))
+                || *path == "context"
+                || path.trim_end().ends_with("context: [");
             let path = path.trim_end_matches(['*', '/']);
             let good = |c: char| c.is_ascii_alphanumeric() || "/-_.".contains(c);
             let is_path = path.starts_with('/') && path.len() > 1 && path.chars().all(good);
-            if is_path && then.trim_start().starts_with(':') && !found.iter().any(|f| f == path) {
+            let is_key = then.trim_start().starts_with(':');
+            if is_path && (is_key || listed) && !found.iter().any(|f| f == path) {
                 found.push(path.into());
             }
         }
@@ -924,128 +1261,242 @@ fn paths(text: &str) -> Vec<String> {
 
 // Python.
 
-fn python(project: &Project, files: &[PathBuf]) -> Option<App> {
-    let table: toml::Table = toml::from_str(&project.read("pyproject.toml")).ok()?;
-    let needs = requirements(&table);
-    let needs = |name: &str| needs.iter().any(|(n, _)| n == name);
-    let postgres = ["psycopg", "psycopg2", "psycopg2-binary", "asyncpg"];
-    let postgres = postgres.iter().any(|name| needs(name));
-    let named = table.get("project").and_then(|p| p.get("name")?.as_str());
-    let named = named.map_or(project.named(), name);
-    let run = |words: &[&str]| -> Vec<String> {
-        let words = std::iter::once(&PYTHON).chain(words);
-        words.map(|word| word.to_string()).collect()
-    };
+fn python(project: &Project) -> Vec<App> {
+    let table: toml::Table = toml::from_str(&project.read("pyproject.toml")).unwrap_or_default();
+    let listed = requirements(&table, &project.read("requirements.txt"));
+    let needs = |name: &str| listed.iter().any(|(n, _)| n == name);
+    let of = |table: Option<&toml::Value>| Some(name(table?.get("name")?.as_str()?));
+    let own = table.get("project");
+    let poetry = table.get("tool").and_then(|tool| tool.get("poetry"));
+    let named = of(own).or(of(poetry)).unwrap_or_else(|| project.named());
     let mut notes = Vec::new();
-    let mut service = Service {
-        runtime: "python",
-        ..Service::default()
-    };
-    let mut inputs: BTreeSet<String> = project
-        .nearest(&["uv.lock", "poetry.lock"])
-        .into_iter()
-        .collect();
-    inputs.extend(project.path("pyproject.toml").filter(|_| inputs.is_empty()));
-    let mut migrate = Vec::new();
-    let framework = if needs("django") && project.has("manage.py") {
-        // `config.settings` in manage.py: the package that also has wsgi.py.
-        let manage = project.read("manage.py");
-        let settings = manage
-            .split(['"', '\''])
-            .skip_while(|part| *part != "DJANGO_SETTINGS_MODULE")
-            .nth(2)
-            .unwrap_or("config.settings");
-        let package = settings.split('.').next().unwrap_or("config");
-        service.start = if needs("gunicorn") {
-            notes.push("gunicorn does not run on Windows.".into());
-            run(&["-m", "gunicorn", &format!("{package}.wsgi")])
-        } else if needs("uvicorn") {
-            run(&[
-                "-m",
-                "uvicorn",
-                &format!("{package}.asgi:application"),
-                "--port",
-                PORT,
-            ])
-        } else {
-            run(&["manage.py", "runserver", "--noreload", PORT])
-        };
-        notes.push(
-            "With DEBUG off, its ALLOWED_HOSTS must hold {name} and localhost, and it must not send http to https.".into(),
-        );
-        if needs("django-tasks-db") {
-            service.workers.push(run(&["manage.py", "db_worker"]));
-        }
-        migrate = run(&["manage.py", "migrate"]);
-        // The settings are a module or a package of them.
-        let path = settings.replace('.', "/");
-        let module = [format!("{path}.py"), path];
-        inputs.extend(
-            module
-                .iter()
-                .find(|p| project.has(p))
-                .and_then(|p| project.path(p)),
-        );
-        let own = project.at("");
-        for file in files {
-            let file = file.strip_prefix(&own).ok().and_then(slashed);
-            let app = file.and_then(|f| {
-                f.rsplit_once("/migrations/")
-                    .map(|(app, _)| app.to_string())
-            });
-            if let Some(app) = app.filter(|app| !app.contains("/migrations")) {
-                inputs.extend(project.path(&format!("{app}/migrations")));
-            }
-        }
-        "Django"
+    let found = if let (true, Some(manage)) = (needs("django"), project.manage()) {
+        Some(("Django", django(project, &manage, &needs, &mut notes)))
     } else if needs("fastapi") {
-        let main = project.first(&["main.py", "app/main.py", "src/main.py"]);
-        let cli = needs("fastapi-cli") || standard(&table);
-        let entry = table.get("tool").and_then(|t| t.get("fastapi")).is_some();
-        if cli && (entry || main.is_some()) {
-            service.start = run(&["-m", "fastapi", "run"]);
-        } else if let (true, Some(main)) = (needs("uvicorn"), main) {
-            let module = main.trim_end_matches(".py").replace('/', ".");
-            service.start = run(&["-m", "uvicorn", &format!("{module}:app"), "--port", PORT]);
-        }
-        let alembic = ["alembic.ini", "migrations", "alembic"];
-        let there: Vec<&&str> = alembic.iter().filter(|path| project.has(path)).collect();
-        if needs("alembic") && !there.is_empty() {
-            migrate = run(&["-m", "alembic", "upgrade", "heads"]);
-            inputs.extend(there.iter().filter_map(|path| project.path(path)));
-        }
-        "FastAPI"
+        Some(("FastAPI", fastapi(project, &table, &listed, &mut notes)))
     } else if needs("flask") {
-        "Flask"
+        Some(("Flask", None))
     } else {
-        return None;
+        None
     };
-    if postgres && migrate.is_empty() {
-        notes.push(NO_MIGRATE.into());
-    } else if postgres {
-        service.database = Some(Database {
-            migrate,
-            inputs,
-            ..Database::default()
-        });
-    }
+    let Some((framework, service)) = found else {
+        return Vec::new();
+    };
     let jobs = ["celery", "procrastinate", "dramatiq", "rq", "huey", "arq"];
     if let Some(jobs) = jobs.iter().find(|name| needs(name)) {
         notes.push(format!(
             "Its {jobs} jobs run in a process of their own. Give the command that starts it in workers."
         ));
     }
-    notes.extend(project.asks_for());
-    Some(App {
+    notes.extend(project.service_asks_for());
+    vec![App {
         framework,
         dir: project.dir.clone(),
         name: named,
-        runs: match service.start.is_empty() {
-            true => Runs::Unknown,
-            false => Runs::Service(service),
+        runs: match service {
+            // Nothing would make its .venv.
+            _ if own.is_none() => Runs::Unknown(NO_PROJECT),
+            None => Runs::Unknown(NO_START),
+            Some(service) => Runs::Service(service),
         },
         notes,
-    })
+    }]
+}
+
+impl Project {
+    /// The directory of Django's `manage.py`: the project's own, or one just
+    /// below that is no project itself.
+    fn manage(&self) -> Option<String> {
+        if self.has("manage.py") {
+            return Some(String::new());
+        }
+        let below = names(&self.at(""))
+            .into_iter()
+            .filter(|(_, is_dir)| *is_dir);
+        let mut below = below.map(|(name, _)| name).filter(|dir| {
+            !dir.starts_with('.')
+                && self.has(&format!("{dir}/manage.py"))
+                && !self.has(&format!("{dir}/pyproject.toml"))
+        });
+        below.next()
+    }
+
+    /// The files its Python is installed by.
+    fn python_inputs(&self) -> BTreeSet<String> {
+        let lock = self.nearest(&["uv.lock", "poetry.lock"]);
+        lock.or(self.path("pyproject.toml")).into_iter().collect()
+    }
+}
+
+fn run(words: &[&str]) -> Vec<String> {
+    let words = std::iter::once(&PYTHON).chain(words);
+    words.map(|word| word.to_string()).collect()
+}
+
+fn postgres(needs: &dyn Fn(&str) -> bool) -> bool {
+    ["psycopg", "psycopg2", "psycopg2-binary", "asyncpg"]
+        .iter()
+        .any(|name| needs(name))
+}
+
+fn django(
+    project: &Project,
+    dir: &str,
+    needs: &dyn Fn(&str) -> bool,
+    notes: &mut Vec<String>,
+) -> Option<Service> {
+    let inside = |path: &str| join(dir, path);
+    let script = inside("manage.py");
+    // `config.settings` in manage.py: the package that also has wsgi.py.
+    let text = project.read(&script);
+    let settings = text
+        .split(['"', '\''])
+        .skip_while(|part| *part != "DJANGO_SETTINGS_MODULE")
+        .nth(2)?;
+    let package = settings.split('.').next()?;
+    let at = |option: &str| match dir {
+        "" => Vec::new(),
+        dir => vec![option.to_string(), dir.to_string()],
+    };
+    let start = if needs("gunicorn") {
+        notes.push("gunicorn does not run on Windows.".into());
+        [
+            run(&["-m", "gunicorn"]),
+            at("--chdir"),
+            vec![format!("{package}.wsgi")],
+        ]
+        .concat()
+    } else if needs("uvicorn") {
+        let app = format!("{package}.asgi:application");
+        [
+            run(&["-m", "uvicorn", &app, "--port", PORT]),
+            at("--app-dir"),
+        ]
+        .concat()
+    } else {
+        run(&[&script, "runserver", "--noreload", PORT])
+    };
+    notes.push(
+        "With DEBUG off, its ALLOWED_HOSTS must hold {name} and localhost, and it must not send http to https.".into(),
+    );
+    let mut service = Service {
+        runtime: "python",
+        start,
+        ..Service::default()
+    };
+    if needs("django-tasks-db") {
+        service.workers.push(run(&[&script, "db_worker"]));
+    }
+    if postgres(needs) {
+        let mut inputs = project.python_inputs();
+        // The settings are a module or a package of them.
+        let path = inside(&settings.replace('.', "/"));
+        let module = [format!("{path}.py"), path];
+        inputs.extend(
+            module
+                .iter()
+                .find(|path| project.has(path))
+                .and_then(|path| project.path(path)),
+        );
+        let mut found = Vec::new();
+        migrations(&project.at(dir), dir, &mut found);
+        inputs.extend(found.iter().filter_map(|path| project.path(path)));
+        service.database = Some(Database {
+            migrate: run(&[&script, "migrate"]),
+            inputs,
+            ..Database::default()
+        });
+    }
+    Some(service)
+}
+
+/// Adds the directories named `migrations` in `at`, which is `dir`.
+fn migrations(at: &Path, dir: &str, found: &mut Vec<String>) {
+    for (name, is_dir) in names(at) {
+        if !is_dir || name.starts_with('.') || NO_APPS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = join(dir, &name);
+        if name == "migrations" {
+            found.push(path);
+        } else {
+            migrations(&at.join(&name), &path, found);
+        }
+    }
+}
+
+fn fastapi(
+    project: &Project,
+    table: &toml::Table,
+    listed: &[(String, String)],
+    notes: &mut Vec<String>,
+) -> Option<Service> {
+    let needs = |name: &str| listed.iter().any(|(n, _)| n == name);
+    // `fastapi[standard]` brings the command, which looks for the first
+    // ones itself.
+    let standard =
+        |(name, asked): &(String, String)| name == "fastapi" && asked.contains("standard");
+    let cli = needs("fastapi-cli") || listed.iter().any(standard);
+    let looked_for = [
+        "main.py",
+        "app.py",
+        "api.py",
+        "app/main.py",
+        "app/app.py",
+        "app/api.py",
+    ];
+    let tool = |name: &str| table.get("tool").and_then(|tool| tool.get(name));
+    let main = project
+        .first(&looked_for)
+        .or(project.first(&["src/main.py"]));
+    let start = if cli && (tool("fastapi").is_some() || project.first(&looked_for).is_some()) {
+        run(&["-m", "fastapi", "run"])
+    } else if cli {
+        run(&["-m", "fastapi", "run", &main?])
+    } else if needs("uvicorn") {
+        let module = main?.trim_end_matches(".py").replace('/', ".");
+        run(&["-m", "uvicorn", &format!("{module}:app"), "--port", PORT])
+    } else {
+        return None;
+    };
+    let mut service = Service {
+        runtime: "python",
+        start,
+        ..Service::default()
+    };
+    if !postgres(&needs) {
+        return Some(service);
+    }
+    let text = project.read("alembic.ini");
+    let ini = text.lines().find_map(|line| {
+        let value = line
+            .strip_prefix("script_location")?
+            .trim_start()
+            .strip_prefix('=')?;
+        Some(value.trim())
+    });
+    let own = tool("alembic").and_then(|alembic| alembic.get("script_location")?.as_str());
+    let scripts = ini.or(own);
+    if let (true, Some(scripts)) = (needs("alembic"), scripts) {
+        let mut inputs = project.python_inputs();
+        inputs.extend(project.path("alembic.ini").filter(|_| ini.is_some()));
+        let scripts = scripts
+            .trim_start_matches("%(here)s")
+            .trim_start_matches('/');
+        if project.has(scripts) {
+            inputs.extend(project.path(scripts));
+        } else {
+            notes.push(format!("Its migrations are said to be in {scripts}, which is not here. Add where they are to inputs."));
+        }
+        service.database = Some(Database {
+            migrate: run(&["-m", "alembic", "upgrade", "heads"]),
+            inputs,
+            ..Database::default()
+        });
+    } else {
+        notes.push(NO_MIGRATE.into());
+    }
+    Some(service)
 }
 
 /// Stands for the service's port in a command that has to name it.
@@ -1053,13 +1504,14 @@ const PORT: &str = "{port}";
 
 /// The packages a project needs to run, by their normal names, and what is
 /// asked of each.
-fn requirements(table: &toml::Table) -> Vec<(String, String)> {
+fn requirements(table: &toml::Table, file: &str) -> Vec<(String, String)> {
     let normal = |name: &str| name.trim().to_ascii_lowercase().replace(['_', '.'], "-");
     let mut found = Vec::new();
     let listed = table
         .get("project")
         .and_then(|p| p.get("dependencies")?.as_array());
-    for line in listed.into_iter().flatten().filter_map(toml::Value::as_str) {
+    let listed = listed.into_iter().flatten().filter_map(toml::Value::as_str);
+    for line in listed.chain(file.lines()) {
         let good = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
         let end = line.find(|c| !good(c)).unwrap_or(line.len());
         found.push((normal(&line[..end]), line[end..].to_string()));
@@ -1070,15 +1522,6 @@ fn requirements(table: &toml::Table) -> Vec<(String, String)> {
         found.push((normal(name), asked.to_string()));
     }
     found
-}
-
-/// Whether it installs `fastapi[standard]`, which brings the `fastapi`
-/// command.
-fn standard(table: &toml::Table) -> bool {
-    let needs = requirements(table);
-    needs
-        .iter()
-        .any(|(name, asked)| name == "fastapi" && asked.contains("standard"))
 }
 
 // Ruby.
@@ -1142,7 +1585,7 @@ fn rails(project: &Project) -> Option<App> {
             inputs,
         });
     }
-    notes.extend(project.asks_for());
+    notes.extend(project.service_asks_for());
     Some(App {
         framework: "Rails",
         dir: project.dir.clone(),
@@ -1160,22 +1603,34 @@ fn databases(text: &str) -> Vec<(String, String)> {
         .skip_while(|line| !line.starts_with("production:"))
         .skip(1)
         .take_while(|line| line.is_empty() || line.starts_with([' ', '#']));
-    let mut found = Vec::new();
+    // Each key of production, what it is set to, and the lines in it.
+    let mut keys: Vec<(&str, &str, String)> = Vec::new();
     let mut depth = None;
     for line in production {
-        let key = line.trim_start();
-        let indent = line.len() - key.len();
-        if key.is_empty() || key.starts_with('#') || *depth.get_or_insert(indent) != indent {
+        let text = line.trim_start();
+        let indent = line.len() - text.len();
+        if text.is_empty() || text.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = key.split_once(':') else {
-            continue;
-        };
-        // `database: shop` sets something; `cache:` and `cache: &x` open one.
-        let value = value.trim();
-        if (value.is_empty() || value.starts_with('&')) && key != "primary" && key != "<<" {
-            found.push((format!("{}_DATABASE_URL", key.to_uppercase()), name(key)));
+        if *depth.get_or_insert(indent) != indent {
+            if let Some((_, _, inside)) = keys.last_mut() {
+                inside.push_str(text);
+                inside.push('\n');
+            }
+        } else if let Some((key, value)) = text.split_once(':') {
+            keys.push((key, value.trim(), String::new()));
         }
     }
-    found
+    // With settings of its own, production is one database.
+    let one = ["database", "url", "adapter", "<<"];
+    if keys
+        .iter()
+        .any(|(key, value, _)| one.contains(key) && !value.is_empty())
+    {
+        return Vec::new();
+    }
+    keys.iter()
+        .filter(|(key, _, inside)| *key != "primary" && !inside.contains("replica: true"))
+        .map(|(key, _, _)| (format!("{}_DATABASE_URL", key.to_uppercase()), name(key)))
+        .collect()
 }

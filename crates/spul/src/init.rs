@@ -213,21 +213,22 @@ impl Plan {
         let (old_text, table) = match parsed {
             Ok(parsed) => parsed,
             Err(why) => {
+                let why = format!("{PATH} cannot be read: {why}");
                 if write {
-                    self.errors.push(format!("{PATH} cannot be read: {why}"));
+                    self.errors.push(why);
+                    return Ok(String::new());
                 }
-                return Ok(String::new());
+                return Ok(format!("did not look for web apps: {why}\n"));
             }
         };
-        let apps = frameworks::find(root, &table).map_err(|e| (".".to_string(), e))?;
+        let apps = frameworks::find(root, &table);
         let mut said = String::new();
         for app in &apps {
             said.push_str(&format!("found {} in {}", app.framework, app.place()));
-            if !app.runs() {
-                said.push_str(
-                    ", and nothing there says how to start it. The skill spul-probe-service says \
-                     how to declare it",
-                );
+            if let Some(why) = app.unknown() {
+                said.push_str(&format!(
+                    ", but {why}. The skill spul-probe-service says how to declare it"
+                ));
             }
             said.push('\n');
         }
