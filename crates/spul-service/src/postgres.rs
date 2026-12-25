@@ -67,11 +67,16 @@ impl Postgres {
         ]);
         run(initdb, "initdb").await?;
         let postgres = Postgres::on(bin, dir).await?;
-        // Every database is made from this one.
-        let what = "giving it Spul's functions for the time";
-        postgres
-            .statement("template1", clock::INSTALL, what)
-            .await?;
+        // Every database is made from one of these two. The second takes no
+        // connections unless told to.
+        let connects = |yes: bool| format!("ALTER DATABASE template0 ALLOW_CONNECTIONS {yes}");
+        postgres.query("postgres", &connects(true)).await?;
+        for database in ["template1", "template0"] {
+            let what = format!("database {database}: giving it Spul's functions for the time");
+            let psql = postgres.psql(database);
+            postgres.statement(psql, clock::INSTALL, &what).await?;
+        }
+        postgres.query("postgres", &connects(false)).await?;
         Ok(postgres)
     }
 
@@ -155,14 +160,14 @@ impl Postgres {
     /// Runs one statement in `database` and returns what it answered,
     /// unaligned and without headers, one row to a line.
     pub async fn query(&self, database: &str, sql: &str) -> ToolResult<String> {
-        self.statement(database, sql, sql).await
+        let what = format!("database {database}: {sql}");
+        self.statement(self.psql(database), sql, &what).await
     }
 
-    /// The same, calling the statement `what` in an error.
-    async fn statement(&self, database: &str, sql: &str, what: &str) -> ToolResult<String> {
-        let mut psql = self.psql(database);
+    /// The same through `psql`, saying `what` failed in an error.
+    async fn statement(&self, mut psql: Command, sql: &str, what: &str) -> ToolResult<String> {
         psql.args(["--tuples-only", "--no-align", "--command", sql]);
-        let out = run(psql, &format!("database {database}: {what}")).await?;
+        let out = run(psql, what).await?;
         let out = out.trim_end();
         // psql ends its lines so there.
         Ok(if cfg!(windows) {
