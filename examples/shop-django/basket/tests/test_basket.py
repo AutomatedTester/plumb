@@ -42,11 +42,10 @@ class BasketTests(TestCase):
     def test_a_code_gives_the_discount_its_subtotal_has_earned(self):
         self.basket.code = "bulk"
         self.basket.add(self.mug, 4)
-        self.assertIsNone(self.basket.discount())
         self.assertEqual(self.basket.quote().discount, 0)
         self.basket.add(self.beans)
-        self.assertEqual(self.basket.discount().percent, 5)
+        self.assertEqual(self.basket.quote().discount_percent, 5)
         self.basket.add(self.grinder, 2)
-        self.assertEqual(self.basket.discount().percent, 10)
+        self.assertEqual(self.basket.quote().discount_percent, 10)
         self.assertEqual(self.basket.quote().subtotal, 13640)
         self.assertEqual(self.basket.quote().discount, 1364)

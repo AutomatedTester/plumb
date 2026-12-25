@@ -5,7 +5,7 @@ from basket.pricing import Quote, percentage, quote
 
 class PricingTests(SimpleTestCase):
     def test_the_discount_comes_off_before_vat(self):
-        self.assertEqual(quote(3250, 10), Quote(subtotal=3250, discount=325, vat=585, total=3510))
+        self.assertEqual(quote(3250, "WELCOME10", 10), Quote(3250, 325, 585, 3510, "WELCOME10", 10))
 
     def test_nothing_costs_nothing(self):
         self.assertEqual(quote(0), Quote(0, 0, 0, 0))

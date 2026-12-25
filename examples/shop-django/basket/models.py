@@ -70,15 +70,12 @@ class Basket(models.Model):
     def subtotal(self):
         return sum(line.total for line in self.lines())
 
-    def discount(self):
-        """The discount the basket's code gives it now, if any: taking things
-        out can leave too little for it."""
-        if self.code:
-            return Discount.objects.for_code(self.code).filter(minimum__lte=self.subtotal()).last()
-
     def quote(self):
-        discount = self.discount()
-        return quote(self.subtotal(), discount.percent if discount else 0)
+        """What it comes to. Taking things out can leave too little for the
+        discount its code gave."""
+        subtotal = self.subtotal()
+        discount = self.code and Discount.objects.for_code(self.code).filter(minimum__lte=subtotal).last()
+        return quote(subtotal, discount.code, discount.percent) if discount else quote(subtotal)
 
 
 class BasketItem(models.Model):

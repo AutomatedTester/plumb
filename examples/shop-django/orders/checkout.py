@@ -28,13 +28,12 @@ def place_order(basket, customer, card, delivery):
         raise CardExpired
 
     quote = basket.quote()
-    discount = basket.discount()
     order = Order.objects.create(
         customer=customer,
         basket=basket,
         subtotal=quote.subtotal,
-        discount_code=discount.code if discount else "",
-        discount_percent=discount.percent if discount else 0,
+        discount_code=quote.discount_code,
+        discount_percent=quote.discount_percent,
         discount=quote.discount,
         vat=quote.vat,
         total=quote.total,
