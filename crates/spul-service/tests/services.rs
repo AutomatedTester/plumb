@@ -498,6 +498,62 @@ async fn spul_s_own_variables_do_not_reach_a_service() {
 }
 
 #[tokio::test]
+async fn measure_who_answers_after_a_stop() {
+    let level: usize = std::env::var("AT_ONCE").unwrap().parse().unwrap();
+    let hogs: usize = std::env::var("HOGS").unwrap().parse().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for _ in 0..hogs {
+        let stop = stop.clone();
+        std::thread::spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) {});
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(std::env::var("FOR").map_or(200, |s| s.parse().unwrap()));
+    let one = || async {
+        let (mut runs, mut bad) = (0, 0);
+        while std::time::Instant::now() < until {
+            let port = free_port();
+            let wrapper = "import subprocess, sys\nsubprocess.call([sys.executable, 'child.py'])\n";
+            let (dir, planned) = python_service(port, None, wrapper);
+            std::fs::write(dir.path().join("child.py"), SERVER).unwrap();
+            let vars = Environment::default().for_service(&planned).unwrap();
+            let running = match start(&planned, &vars, Duration::from_secs(60)).await { Ok(r) => r, Err(e) => { eprintln!("NOT STARTED {e}"); continue } };
+            let t = std::time::Instant::now();
+            let stopped = running.stop().await;
+            let took = t.elapsed();
+            runs += 1;
+            let t = std::time::Instant::now();
+            let open = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+            if stopped.is_err() || open() {
+                bad += 1;
+                let mut still = t.elapsed();
+                while t.elapsed() < Duration::from_secs(4) { if open() { still = t.elapsed(); } std::thread::sleep(Duration::from_millis(2)); }
+                let who = if still > Duration::from_secs(3) {
+                    let ask = format!("Get-NetTCPConnection -LocalPort {port} -State Listen | ForEach-Object {{ Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\" }} | ForEach-Object {{ \"$($_.ProcessId) parent $($_.ParentProcessId) $($_.CommandLine)\" }}");
+                    String::from_utf8_lossy(&std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ask]).output().unwrap().stdout).into_owned()
+                } else { String::new() };
+                eprintln!("ANSWERED {port}: stop {stopped:?} in {took:?}, last answered {still:?} later {who} dir {:?}", dir.path());
+            }
+        }
+        (runs, bad)
+    };
+    let mut all = Vec::new();
+    for _ in 0..level { all.push(one()); }
+    let (mut runs, mut bad) = (0, 0);
+    let handles = futures_join(all).await;
+    for (r, b) in handles { runs += r; bad += b; }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("MEASURED at once {level} hogs {hogs}: {runs} stops, {bad} answered after");
+}
+
+async fn futures_join<F: std::future::Future>(all: Vec<F>) -> Vec<F::Output> {
+    let mut all: Vec<_> = all.into_iter().map(Box::pin).collect();
+    let mut out = Vec::new();
+    std::future::poll_fn(move |cx| {
+        all.retain_mut(|f| match f.as_mut().poll(cx) { std::task::Poll::Ready(v) => { out.push(v); false } _ => true });
+        if all.is_empty() { std::task::Poll::Ready(std::mem::take(&mut out)) } else { std::task::Poll::Pending }
+    }).await
+}
+
+#[tokio::test]
 async fn stopping_a_service_stops_the_processes_it_started() {
     let port = free_port();
     // A wrapper, as npm start is: the server is its child.
