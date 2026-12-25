@@ -441,6 +441,19 @@ const DATABASE_DRIVER = /[\\/]node_modules[\\/](?:pg|pg-pool)[\\/]/;
 // A library that does things in the background: maintenance, heartbeats.
 const IN_THE_BACKGROUND = /[\\/]node_modules[\\/]pg-boss[\\/]/;
 
+let background = false;
+
+/** Calls `fn`, whose timers a library sets on its own account, wherever its files are. */
+export function inBackground<T>(fn: () => T): T {
+  const was = background;
+  background = true;
+  try {
+    return fn();
+  } finally {
+    background = was;
+  }
+}
+
 /**
  * Who sets the timer that the function calling this was called to set.
  *
@@ -454,6 +467,7 @@ const IN_THE_BACKGROUND = /[\\/]node_modules[\\/]pg-boss[\\/]/;
  * - `service`: the service, or a library on its behalf.
  */
 export function whose(): "runtime" | "background" | "service" {
+  if (background) return "background";
   const limit = Error.stackTraceLimit;
   Error.stackTraceLimit = 4;
   const stack = new Error().stack ?? "";

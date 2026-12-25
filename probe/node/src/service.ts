@@ -17,7 +17,7 @@ import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, ty
 import { onModule } from "./modules.ts";
 import { idleJob, jobs, jobSteps, type Job, type JobBody, type JobProbe } from "./jobs.ts";
 import { instrumentPg, type QueryBody, type QueryProbe } from "./pg.ts";
-import { instrumentPgBoss, type Asking, type PgBossModules } from "./pgboss.ts";
+import { onPgBoss, type Asking } from "./pgboss.ts";
 import { connect as wsConnect, type Socket } from "./ws.ts";
 import { Work, type WorkItem } from "./work.ts";
 
@@ -255,13 +255,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
   // application draws next.
   const ids = clock && seededRandom((welcome.seed ^ PG_BOSS_SEED) >>> 0);
   const uuid = () => (ids ? uuidFrom(ids) : nodeCrypto.randomUUID());
-  onModule("pg-boss", (pgBoss: { systemClock?: PgBossModules["systemClock"] }, load) => {
-    if (!pgBoss.systemClock) throw new Error("this version is too old");
-    const { default: Manager } = load<{ default: PgBossModules["Manager"] }>("./manager.js");
-    const { default: Telemetry } = load<{ default: PgBossModules["Telemetry"] }>("./telemetry.js");
-    const modules = { systemClock: pgBoss.systemClock, Manager, Telemetry };
-    instrumentPgBoss(modules, { ...jobProbe, steps, asking, clock, own, uuid, connected: () => open });
-  });
+  onPgBoss({ ...jobProbe, steps, asking, clock, own, uuid, connected: () => open });
 
   // Commands, one at a time, in the order they came.
   let queue = Promise.resolve();
