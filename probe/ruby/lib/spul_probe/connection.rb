@@ -91,10 +91,15 @@ module SpulProbe
       end
     end
 
-    # Closes this process's end, without a close frame: a forked child's copy
-    # of the socket belongs to its parent.
+    # Closes the connection, without a close frame.
     def drop(why)
       finish(why)
+    end
+
+    # Closes a forked child's copy of the socket, which its parent still uses.
+    def leave
+      @reason = "forked"
+      @socket.close
     end
 
     private
@@ -111,9 +116,14 @@ module SpulProbe
       return if closed?
 
       @reason = why
-      @socket.close
-    rescue IOError, SystemCallError
-      nil
+      # Ends a write that another thread is in. Closing the socket under it
+      # would raise an error in that thread, which is the application's.
+      begin
+        @socket.shutdown
+      rescue IOError, SystemCallError
+        nil # The daemon has gone already.
+      end
+      @sending.owned? ? @socket.close : @sending.synchronize { @socket.close }
     end
 
     def read_frame
