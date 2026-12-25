@@ -43,6 +43,153 @@ var __spulIdle = (() => {
     startIdle: () => startIdle
   });
 
+  // src/hydration.ts
+  var HYDRATION = "hydration";
+  var STALLED_FRAMES = 60;
+  var field = (of, ...names) => names.reduce((at, name) => at?.[name], of);
+  function places(win) {
+    const doc = win.document;
+    const body = doc.body ? [doc.body, ...Array.from(doc.body.children)] : [];
+    return [doc, ...body, ...Array.from(doc.querySelectorAll("astro-island"))];
+  }
+  var BOUNDARIES = [13, 31];
+  function dehydrated(root) {
+    let count = 0;
+    let at = root;
+    while (at) {
+      if (BOUNDARIES.includes(at.tag) && at.memoizedState?.dehydrated) count++;
+      if (at.child) {
+        at = at.child;
+        continue;
+      }
+      while (at && at !== root && !at.sibling) at = at.return;
+      at = at === root ? null : at?.sibling ?? null;
+    }
+    return count;
+  }
+  var REACT = {
+    name: "React",
+    state(win) {
+      let parts;
+      for (const place of places(win)) {
+        if ("_reactRootContainer" in place) parts ??= 0;
+        const key = Object.keys(place).find((key2) => key2.startsWith("__reactContainer$"));
+        const root = field(place, key ?? "", "stateNode", "current");
+        if (!root || "_reactRootContainer" in place) continue;
+        const whole = root.memoizedState?.isDehydrated;
+        if (typeof whole !== "boolean") return { unknown: "a version of React it does not know" };
+        parts = (parts ?? 0) + (whole ? 1 : dehydrated(root));
+      }
+      if (parts !== void 0) return parts;
+      const marks = ["__next_f", "__reactRouterContext", "__remixContext"];
+      const marked = marks.some((mark) => win[mark]) || win.document.getElementById("__NEXT_DATA__");
+      return marked ? "marked" : void 0;
+    }
+  };
+  var NUXT = {
+    name: "Nuxt",
+    state(win) {
+      const data = win.document.getElementById("__NUXT_DATA__");
+      if (data?.dataset["ssr"] !== "true") return void 0;
+      const app = places(win).map((place) => field(place, "__vue_app__")).find(Boolean);
+      if (!app) return "marked";
+      const hydrating = field(app, "$nuxt", "isHydrating");
+      if (typeof hydrating !== "boolean") return { unknown: "a version of Nuxt it does not know" };
+      return hydrating ? 1 : 0;
+    }
+  };
+  var SVELTEKIT = {
+    name: "SvelteKit",
+    state(win) {
+      const started = Object.keys(win).some((key) => key.startsWith("__sveltekit_"));
+      if (!started) return void 0;
+      return win.history.scrollRestoration === "manual" ? 0 : "marked";
+    }
+  };
+  var islands = (win) => Array.from(win.document.querySelectorAll("astro-island[ssr]")).map((island) => {
+    const when = island.getAttribute("client");
+    let value;
+    try {
+      value = field(JSON.parse(island.getAttribute("opts") ?? ""), "value");
+    } catch {
+    }
+    const seen = Array.from(island.children).some((part) => {
+      const { top, left, bottom, right } = part.getBoundingClientRect();
+      return bottom > 0 && right > 0 && top < win.innerHeight && left < win.innerWidth;
+    });
+    const now = when === "load" || when === "idle" || when === "only" || when === "visible" && seen || when === "media" && win.matchMedia(String(value)).matches;
+    const why = typeof value === "string" ? `client:${when}="${value}"` : `client:${when}`;
+    return { now, late: !now && when !== "visible", why };
+  });
+  var ASTRO = {
+    name: "Astro",
+    state(win) {
+      if (!win.document.querySelector("astro-island")) return void 0;
+      return islands(win).filter((island) => island.now).length;
+    },
+    late: (win) => islands(win).flatMap((island) => island.late ? [island.why] : [])
+  };
+  var ANGULAR = {
+    name: "Angular",
+    state(win) {
+      const roots = Array.from(win.document.querySelectorAll("[ng-server-context]"));
+      if (roots.length === 0) return void 0;
+      const dead = roots.filter((root) => root.hasAttribute("ngh") || !("__ngContext__" in root));
+      return dead.length > 0 ? "marked" : 0;
+    }
+  };
+  var SOLID = {
+    name: "Solid",
+    state: (win) => win["_$HY"] ? { unknown: "Solid leaves nothing that says so" } : void 0
+  };
+  var FRAMEWORKS = [REACT, NUXT, SVELTEKIT, ASTRO, ANGULAR, SOLID];
+  function trackHydration(target, watch) {
+    const win = target;
+    let waiting;
+    let left = FRAMEWORKS;
+    let last = "";
+    let still = 0;
+    const look = () => {
+      waiting = true;
+      const states = left.map((framework) => ({ framework, state: framework.state(win) }));
+      const unknown = states.filter(({ state }) => typeof state === "object");
+      for (const { framework, state } of unknown) {
+        watch.unknown(framework.name.toLowerCase(), state.unknown);
+      }
+      const open = states.filter(
+        ({ state }) => state === "marked" || typeof state === "number" && state > 0
+      );
+      for (const { framework } of states.filter((one) => !open.includes(one))) {
+        for (const why of framework.late?.(win) ?? []) {
+          watch.warn(
+            `${framework.name} hydrates a part of the page later (${why}): a tap there does nothing until then`
+          );
+        }
+      }
+      left = open.map(({ framework }) => framework);
+      const now = JSON.stringify(open.map(({ state }) => state));
+      still = now === last && !watch.pending((reason) => reason !== HYDRATION) ? still + 1 : 0;
+      last = now;
+      if (still >= STALLED_FRAMES) {
+        for (const { framework, state } of open) {
+          watch.warn(
+            state === "marked" ? `${framework.name} has not started in a page its server rendered: its controls may be dead` : `${framework.name} has yet to hydrate ${String(state)} part${state === 1 ? "" : "s"} of the page and nothing is left to wait for: controls there may be dead`
+          );
+        }
+        left = [];
+      }
+      waiting = left.length > 0;
+      if (waiting) watch.later(look);
+      else watch.recheck();
+    };
+    watch.addCheck(() => {
+      if (waiting === void 0 && win.document?.readyState === "complete") {
+        look();
+      }
+      return waiting ? [HYDRATION] : [];
+    });
+  }
+
   // src/probe.ts
   function probeGlobal(win) {
     const g = win;
@@ -174,6 +321,10 @@ var __spulIdle = (() => {
         leaving.end();
         this.#leaving.delete(leaving);
       }
+    }
+    /** Says something that is no state of the page's. */
+    say(message) {
+      this.#send(message);
     }
     /** App-declared work. Periodic work is ignored. */
     register(work, periodic) {
@@ -404,12 +555,13 @@ var __spulIdle = (() => {
       if (frames === 0) then();
       else later(() => after(frames - 1, then));
     };
+    const other = (reason) => !reason.startsWith(IMPORT) && reason !== HYDRATION;
     const letGo = (code, frames) => {
       let quiet = 0;
       const look = () => {
         if (!asked.has(code)) return;
-        const coming = [...asked].some((other) => !other.there);
-        quiet = coming || tracker.pending((reason) => !reason.startsWith(IMPORT)) ? 0 : quiet + 1;
+        const coming = [...asked].some((one) => !one.there);
+        quiet = coming || tracker.pending(other) ? 0 : quiet + 1;
         if (quiet >= frames) isOver(code);
         else later(look);
       };
@@ -478,7 +630,7 @@ var __spulIdle = (() => {
       ended(url, loaded) {
         const code = [...asked].find((one) => !one.there && one.url === url);
         if (!code) return;
-        if (!loaded) for (const other of asked) other.broken = true;
+        if (!loaded) for (const other2 of asked) other2.broken = true;
         code.there = true;
         const element = elements("script", bare(url));
         if (element.length > 0 && element.every((script) => ran.has(script))) isOver(code);
@@ -507,6 +659,7 @@ var __spulIdle = (() => {
   }
   function frameSender(top) {
     return (m) => {
+      if (m.type !== "busy" && m.type !== "idle") return;
       const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
       top.postMessage(
         mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
@@ -659,6 +812,16 @@ var __spulIdle = (() => {
         );
         if (running) later(() => tracker.recheck());
         return running ? ["animation"] : [];
+      });
+    }
+    if (typeof target.document?.getElementById === "function") {
+      trackHydration(target, {
+        pending: (which) => tracker.pending(which),
+        addCheck: (check) => tracker.addCheck(check),
+        recheck: () => tracker.recheck(),
+        later,
+        warn: (text) => tracker.say({ type: "log", level: "warn", text }),
+        unknown: (framework, detail) => tracker.say({ type: "hydration.unknown", framework, detail })
       });
     }
     const code = trackCode(win, tracker, later, load);
@@ -872,7 +1035,9 @@ var __spulIdle = (() => {
     const watchWheel = () => {
       if (!wheel) return;
       const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
-      const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+      const moved = wheel.boxes.some(
+        ([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left
+      );
       if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
         wheel.end();
         wheel = void 0;
@@ -883,7 +1048,11 @@ var __spulIdle = (() => {
     win.addEventListener(
       "wheel",
       (event) => {
-        const boxes = scrollableBy(win, event).map((b) => [b, b.scrollTop, b.scrollLeft]);
+        const boxes = scrollableBy(win, event).map((b) => [
+          b,
+          b.scrollTop,
+          b.scrollLeft
+        ]);
         if (wheel) {
           Object.assign(wheel, { frames: 0, event, boxes });
           return;

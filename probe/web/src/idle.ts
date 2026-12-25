@@ -35,6 +35,9 @@
 // (`trackCode`). The daemon says when it is asked for and when it has come
 // (`import.started`, `import.ended`), as a page cannot see its own `import()`.
 //
+// A page that a server rendered is pending until its framework has made it
+// live (src/hydration.ts).
+//
 // Work re-armed from its own callback (a polling setTimeout, an animation
 // loop) counts as periodic, so it cannot keep the page busy forever. So do
 // tasks that a page goes on posting itself on a MessageChannel, after
@@ -45,11 +48,14 @@
 // animation frames and animations: the page is busy with "timer" only while
 // a timer due now waits or runs, or clock.advance runs what fell due.
 
+import { HYDRATION, trackHydration } from "./hydration.ts";
 import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[] }
-  | { type: "idle"; version: number };
+  | { type: "idle"; version: number }
+  | { type: "log"; level: "warn"; text: string }
+  | { type: "hydration.unknown"; framework: string; detail: string };
 
 /** The busy reason the daemon waits on after an input. */
 export const INPUT = "input";
@@ -161,6 +167,11 @@ export class IdleTracker {
     }
   }
 
+  /** Says something that is no state of the page's. */
+  say(message: Exclude<IdleMessage, { type: "busy" | "idle" }>): void {
+    this.#send(message);
+  }
+
   /** App-declared work. Periodic work is ignored. */
   register(work: string, periodic: boolean): () => void {
     return periodic ? () => {} : this.begin(`work ${work}`);
@@ -206,9 +217,7 @@ export class IdleTracker {
     if (key === this.#last) return;
     this.#last = key;
     this.#send(
-      reasons.length > 0
-        ? { type: "busy", reasons }
-        : { type: "idle", version: this.#version() },
+      reasons.length > 0 ? { type: "busy", reasons } : { type: "idle", version: this.#version() },
     );
   }
 }
@@ -280,7 +289,9 @@ function hasPage(navigation: NavigationLike, move: string, to: unknown): boolean
       // `go`. By no steps, it loads the page again.
       const steps = Math.trunc(Number(to ?? 0)) || 0;
       const index = navigation.currentEntry?.index;
-      return steps === 0 || (index !== undefined && navigation.entries?.()[index + steps] !== undefined);
+      return (
+        steps === 0 || (index !== undefined && navigation.entries?.()[index + steps] !== undefined)
+      );
     }
   }
 }
@@ -597,13 +608,15 @@ function trackCode(
     else later(() => after(frames - 1, then));
   };
 
+  // Hydration may be waiting for the code, and gives up only without any.
+  const other = (reason: string) => !reason.startsWith(IMPORT) && reason !== HYDRATION;
   /** Lets go of code that is there, once it has had `frames` with nothing else going on. */
   const letGo = (code: Asked, frames: number) => {
     let quiet = 0;
     const look = () => {
       if (!asked.has(code)) return;
-      const coming = [...asked].some((other) => !other.there);
-      quiet = coming || tracker.pending((reason) => !reason.startsWith(IMPORT)) ? 0 : quiet + 1;
+      const coming = [...asked].some((one) => !one.there);
+      quiet = coming || tracker.pending(other) ? 0 : quiet + 1;
       if (quiet >= frames) isOver(code);
       else later(look);
     };
@@ -765,6 +778,8 @@ export interface TopWindow {
  */
 export function frameSender(top: TopWindow): (m: IdleMessage) => void {
   return (m) => {
+    // The top has no way to pass on what is not work.
+    if (m.type !== "busy" && m.type !== "idle") return;
     const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
     top.postMessage(
       mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
@@ -800,8 +815,7 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
     "message",
     (e?: unknown) => {
       const event = e as
-        | { data?: unknown; source?: unknown; stopImmediatePropagation?: () => void }
-        | undefined;
+        { data?: unknown; source?: unknown; stopImmediatePropagation?: () => void } | undefined;
       const source = event?.source as IdleWindow | null | undefined;
       const fromFrame = typeof source === "object" && source !== null && source !== win;
       if (isForwardedInput(event?.data)) {
@@ -987,6 +1001,17 @@ export function installIdle(
       // Animations say nothing when they end: look again next frame.
       if (running) later(() => tracker.recheck());
       return running ? ["animation"] : [];
+    });
+  }
+  // A frame may show what is no HTML page.
+  if (typeof target.document?.getElementById === "function") {
+    trackHydration(target, {
+      pending: (which) => tracker.pending(which),
+      addCheck: (check) => tracker.addCheck(check),
+      recheck: () => tracker.recheck(),
+      later,
+      warn: (text) => tracker.say({ type: "log", level: "warn", text }),
+      unknown: (framework, detail) => tracker.say({ type: "hydration.unknown", framework, detail }),
     });
   }
   const code = trackCode(win, tracker, later, load);
@@ -1175,7 +1200,11 @@ function trackLeaving(
 
 /** Whether a node of a click's path is a link that opens in this window. */
 function isLinkHere(n: unknown): boolean {
-  const link = n as { localName?: string; target?: unknown; hasAttribute?: (name: string) => boolean };
+  const link = n as {
+    localName?: string;
+    target?: unknown;
+    hasAttribute?: (name: string) => boolean;
+  };
   if (link.localName !== "a" && link.localName !== "area") return false;
   if (!link.hasAttribute?.("href") || link.hasAttribute("download")) return false;
   return typeof link.target !== "string" || /^(_self|_top|_parent)?$/i.test(link.target);
@@ -1281,7 +1310,9 @@ function installInputs(
   const watchWheel = () => {
     if (!wheel) return;
     const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
-    const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+    const moved = wheel.boxes.some(
+      ([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left,
+    );
     if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
       wheel.end();
       wheel = undefined;
@@ -1292,7 +1323,11 @@ function installInputs(
   win.addEventListener(
     "wheel",
     (event) => {
-      const boxes = scrollableBy(win, event).map((b): [ScrollBox, number, number] => [b, b.scrollTop, b.scrollLeft]);
+      const boxes = scrollableBy(win, event).map((b): [ScrollBox, number, number] => [
+        b,
+        b.scrollTop,
+        b.scrollLeft,
+      ]);
       if (wheel) {
         Object.assign(wheel, { frames: 0, event, boxes });
         return;
@@ -1389,9 +1424,16 @@ function room(position: number, shown: number, content: number, delta: number): 
 }
 
 /** Whether a box can move on either axis by the wheel's deltas. */
-function hasRoom(box: ScrollBox, s: BoxStyle, dx: number, dy: number, scrolls: (o: string) => boolean): boolean {
+function hasRoom(
+  box: ScrollBox,
+  s: BoxStyle,
+  dx: number,
+  dy: number,
+  scrolls: (o: string) => boolean,
+): boolean {
   // Right to left, scrollLeft runs from 0 at the start down to negative.
-  const left = s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
+  const left =
+    s.direction === "rtl" ? box.scrollLeft + box.scrollWidth - box.clientWidth : box.scrollLeft;
   return (
     (scrolls(s.overflowX) && room(left, box.clientWidth, box.scrollWidth, dx)) ||
     (scrolls(s.overflowY) && room(box.scrollTop, box.clientHeight, box.scrollHeight, dy))
@@ -1465,7 +1507,10 @@ function trackBody(response: unknown, what: string, tracker: IdleTracker): void 
 }
 
 function describeRequest(input: unknown, init?: { method?: string }): string {
-  const req = typeof input === "object" && input !== null ? (input as { method?: unknown; url?: unknown }) : {};
+  const req =
+    typeof input === "object" && input !== null
+      ? (input as { method?: unknown; url?: unknown })
+      : {};
   const method = String(init?.method ?? req.method ?? "GET").toUpperCase();
   const url = typeof input === "string" ? input : String(req.url ?? input);
   return `${method} ${url}`;
