@@ -571,6 +571,14 @@ pub enum ProbeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The server's markup is one this framework will hydrate, and the
+    /// probe cannot tell when it has. Settling does not wait for it.
+    #[serde(rename = "hydration.unknown")]
+    HydrationUnknown {
+        framework: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 /// The BiDi channel the in-page probe sends [`ProbeMessage`]s on: the
@@ -600,10 +608,14 @@ pub const BUSY_CLOCK: &str = "clock";
 /// produces exactly one busy with only this reason.
 pub const BUSY_LIFECYCLE: &str = "lifecycle";
 
+/// The busy reason while markup the server sent is not live yet, because
+/// the framework that will take it over has not.
+pub const BUSY_HYDRATION: &str = "hydration";
+
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
-/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`
-/// and `navigation.ended`.
+/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`,
+/// `navigation.ended`, `import.started` and `import.ended`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeCommand {
@@ -630,6 +642,17 @@ pub enum ProbeCommand {
     /// waiting for one. Replies null.
     #[serde(rename = "navigation.ended")]
     NavigationEnded { url: String },
+    /// The document asked for `url`, a script, a style sheet or a preload
+    /// that its HTML did not name: the probe reports the page busy until
+    /// [`ImportEnded`](Self::ImportEnded), and then until the code has run.
+    /// `called` says that it is a call to `import()`, as far as the browser
+    /// can tell. Replies null.
+    #[serde(rename = "import.started")]
+    ImportStarted { url: String, called: bool },
+    /// The request that [`ImportStarted`](Self::ImportStarted) named is
+    /// over. `loaded` says that it brought the code. Replies null.
+    #[serde(rename = "import.ended")]
+    ImportEnded { url: String, loaded: bool },
 }
 
 /// The probe's reply to [`ProbeCommand::Snapshot`].
@@ -706,6 +729,12 @@ pub enum ServiceProbeMessage {
         api: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    /// The probe refused a connection to another machine that did not go
+    /// through Spul's proxy.
+    Blocked {
+        host: String,
+        port: u16,
     },
     Log {
         level: LogLevel,
@@ -1082,6 +1111,10 @@ pub struct TimelineQueryResult {
 pub struct BuildRunParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Vec<String>>,
+    /// Builds only the targets it keeps, of `targets` or of all, and
+    /// everything they depend on. Read as `test.run`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
 }
