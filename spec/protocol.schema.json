@@ -272,8 +272,8 @@
           "properties": {
             "type": { "const": "idle" },
             "version": { "type": "integer", "minimum": 0 },
-            "next_due_ms": {
-              "description": "When the earliest timer or animation frame that is not due yet, and that was set since the document loaded or last saw an input, falls due, as a Date.now value. Absent when there is none, and under a real clock.",
+            "soon_due_ms": {
+              "description": "When the page's next soon timer falls due, as a Date.now value; see Due soon in spec/probe.md. Absent when there is none.",
               "type": "number"
             }
           },
@@ -284,7 +284,8 @@
           "required": ["type", "reasons"],
           "properties": {
             "type": { "const": "busy" },
-            "reasons": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+            "reasons": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "soon_due_ms": { "description": "As on idle. The message is sent again when this changes.", "type": "number" }
           },
           "additionalProperties": false
         },
@@ -415,7 +416,7 @@
       "description": "What the clock probe starts from in a new document: the virtual clock's position (a Date.now value) and the random seed. The daemon writes it into the clock probe's preload function and replaces that preload script whenever the clock moves. See spec/probe.md.",
       "type": "object",
       "required": ["now_ms", "seed"],
-      "properties": { "now_ms": { "type": "number" }, "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 } },
+      "properties": { "now_ms": { "type": "number" }, "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 }, "soon_ms": { "description": "The world's clock.soon_ms. Without it the probe reports no soon timers.", "type": "integer", "minimum": 0, "maximum": 1000 } },
       "additionalProperties": false
     },
     "ServiceProbeEnv": {
@@ -652,7 +653,7 @@
       "additionalProperties": false
     },
     "HttpSendResult": {
-      "description": "How the request ended, once the slice has settled. answered: the service responded; status and headers are its response's, and the body is in body when its content type is JSON (application/json or any +json) and parses, in text when it is other UTF-8 text, and left out with a handle when it is binary. A body cut to fit max_bytes keeps its first part in text (JSON is then given as text) and lists a handle for the rest. A header that came more than once is joined with \", \", except set-cookie, joined with a newline. pending: the slice settled with no response yet, because the service waits on the virtual clock; the response is recorded on the network stream when it comes, after clock.advance. failed: the connection was refused or reset (failure says which); that is the service's failure, not Spul's. seq is the request's record on the action stream (timeline HttpSentBody).",
+      "description": "How the request ended, once the slice has settled. answered: the service responded; status and headers are its response's, and the body is in body when its content type is JSON (application/json or any +json) and parses, in text when it is other UTF-8 text, and left out with a handle when it is binary. A body cut to fit max_bytes keeps its first part in text (JSON is then given as text) and lists a handle for the rest. A header that came more than once is joined with \", \", except set-cookie, joined with a newline. pending: the slice settled with no response yet, because the service waits on the virtual clock; the response is recorded on the network stream when it comes, once the clock has moved. failed: the connection was refused or reset (failure says which); that is the service's failure, not Spul's. seq is the request's record on the action stream (timeline HttpSentBody).",
       "type": "object",
       "required": ["outcome", "seq", "bytes", "handles"],
       "properties": {

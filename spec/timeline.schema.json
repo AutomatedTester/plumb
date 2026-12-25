@@ -381,7 +381,7 @@
       "additionalProperties": false
     },
     "AdvanceReason": {
-      "description": "duration: clock.advance by a duration. next_timer: clock.advance to the next due timer. settle: an action settled, which runs what falls due within the world's clock.soon_ms.",
+      "description": "duration: clock.advance by a duration. next_timer: clock.advance to the next due timer. settle: an action ran the page's timers that fell due soon, as it settled.",
       "enum": ["duration", "next_timer", "settle"]
     }
   }

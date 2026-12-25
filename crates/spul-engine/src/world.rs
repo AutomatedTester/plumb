@@ -23,7 +23,7 @@ use spul_protocol::{
     services::{Service, ServicesConfig},
     timeline::ClockMode,
     tool::{ToolError, ToolResult},
-    world::{Fault, NetworkMode, World, DEFAULT_CLOCK_START, SOON_MS},
+    world::{Fault, NetworkMode, World, DEFAULT_CLOCK_START},
 };
 use spul_world::gate::Mode;
 
@@ -189,8 +189,9 @@ pub(crate) fn clock(world: Option<&World>) -> ToolResult<SessionClock> {
     if decl.mode == Some(ClockMode::Real) {
         return Ok(SessionClock::Real);
     }
-    // Better no run than one whose actions settle by another rule.
-    if decl.soon_ms.is_some_and(|ms| ms != SOON_MS) {
+    // Actions run only what is due at once so far, as with 0. Better no run
+    // than one whose actions settle by another rule than it asks for.
+    if decl.soon_ms.is_some_and(|ms| ms != 0) {
         return Err(ToolError::NotImplemented("[world] clock.soon_ms"));
     }
     let wall = decl
@@ -429,14 +430,14 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_with_its_own_soon_is_refused_until_actions_use_it() {
+    fn a_clock_that_asks_for_soon_timers_is_refused_until_actions_run_them() {
         let with = |soon: &str| clock(Some(&world(&format!("[world]\nclock = {{ {soon} }}\n"))));
         assert!(matches!(
-            with("soon_ms = 0"),
+            with("soon_ms = 50"),
             Err(ToolError::NotImplemented(_))
         ));
-        assert!(with("soon_ms = 50").is_ok());
-        assert!(with("mode = \"real\", soon_ms = 0").is_ok());
+        assert!(with("soon_ms = 0").is_ok());
+        assert!(with("mode = \"real\", soon_ms = 50").is_ok());
     }
 
     #[test]

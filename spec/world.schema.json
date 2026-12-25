@@ -162,7 +162,7 @@
           "format": "date-time"
         },
         "soon_ms": {
-          "description": "An action settles once every timer it set that falls due within this many milliseconds of its start has run, with the clock moved to each. 0 runs only what is due at once. It does nothing under a real clock.",
+          "description": "How soon a timer the page sets must fall due for an action to run it, moving the clock to it, before the action settles. 0 runs only what is due at once. It does nothing under a real clock.",
           "type": "integer",
           "minimum": 0,
           "maximum": 1000,

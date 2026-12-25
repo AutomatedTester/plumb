@@ -108,7 +108,7 @@ async fn settle_with(
                 Err(_) => return Err(not_idle(ceiling, &pending)),
             };
         match message {
-            ProbeMessage::Busy { reasons } => {
+            ProbeMessage::Busy { reasons, .. } => {
                 let marks = match from {
                     SettleFrom::Input { .. } => reasons.len() == 1 && reasons[0] == INPUT,
                     SettleFrom::Load => reasons.iter().any(|r| r == LOAD),
@@ -181,6 +181,7 @@ mod tests {
     fn busy(reasons: &[&str]) -> ProbeMessage {
         ProbeMessage::Busy {
             reasons: reasons.iter().map(|r| r.to_string()).collect(),
+            soon_due_ms: None,
         }
     }
 
@@ -193,7 +194,7 @@ mod tests {
             busy(&["fetch GET /api/orders"]),
             ProbeMessage::Idle {
                 version: 7,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
@@ -208,12 +209,12 @@ mod tests {
             busy(&["load"]), // the last navigation's, before this input
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
             busy(&["input"]),
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
@@ -227,7 +228,7 @@ mod tests {
             busy(&["load"]),
             ProbeMessage::Idle {
                 version: 1,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
@@ -241,12 +242,12 @@ mod tests {
         let p = page_saying(vec![
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
             busy(&["input"]),
             ProbeMessage::Idle {
                 version: 4,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
@@ -262,12 +263,12 @@ mod tests {
             busy(&["input"]),
             ProbeMessage::Idle {
                 version: 2,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
             busy(&["input"]),
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 2 }, SHORT)
@@ -283,12 +284,12 @@ mod tests {
             busy(&["key pressed", "input"]),
             ProbeMessage::Idle {
                 version: 2,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
             busy(&["input"]),
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
@@ -303,7 +304,7 @@ mod tests {
             busy(&["load"]),
             ProbeMessage::Idle {
                 version: 1,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
@@ -318,12 +319,12 @@ mod tests {
             busy(&["timer"]),
             ProbeMessage::Idle {
                 version: 9,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
             busy(&["load", "fetch GET /app.js"]),
             ProbeMessage::Idle {
                 version: 1,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
@@ -334,7 +335,7 @@ mod tests {
     async fn after_a_load_an_idle_without_the_new_page_is_not_idle() {
         let p = page_saying(vec![ProbeMessage::Idle {
             version: 9,
-            next_due_ms: None,
+            soon_due_ms: None,
         }]);
         let err = settle(&p, SettleFrom::Load, SHORT).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
@@ -345,13 +346,13 @@ mod tests {
         let p = page_saying(vec![
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
             busy(&["clock"]),
             busy(&["fetch GET /api/runs"]),
             ProbeMessage::Idle {
                 version: 4,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Clock, SHORT).await.unwrap();
@@ -364,7 +365,7 @@ mod tests {
             busy(&["fetch GET /a", "clock"]),
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
@@ -379,7 +380,7 @@ mod tests {
             busy(&["timer"]),
             ProbeMessage::Idle {
                 version: 3,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
@@ -396,7 +397,7 @@ mod tests {
             },
             ProbeMessage::Idle {
                 version: 2,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
@@ -418,7 +419,7 @@ mod tests {
             },
             ProbeMessage::Idle {
                 version: 2,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)

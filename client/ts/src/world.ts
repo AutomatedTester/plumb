@@ -39,7 +39,7 @@ export interface ClockDecl {
   mode?: "virtual" | "real";
   /** RFC 3339; defaults to 2000-01-01T00:00:00Z. */
   start?: string;
-  /** How soon after an action started a timer it set may fall due and still run before it settles; 50 by default. */
+  /** How soon a timer the page sets must fall due for an action to run it before it settles; 50 by default. */
   soon_ms?: number;
 }
 
@@ -167,15 +167,13 @@ export async function snapshotInputs(
   const device = world.device ?? {};
   const v = device.viewport;
   const viewport = v ? `${v.width}x${v.height}${v.device_pixel_ratio === undefined ? "" : `@${v.device_pixel_ratio}`}` : "";
-  const soonMs = world.clock?.soon_ms ?? SOON_MS;
-  const soon = soonMs === SOON_MS ? "" : ` soon=${soonMs}`;
   const text = [
     "spul.snapshot-inputs.v1",
     `setup=${setupHash}`,
     `locale=${device.locale ?? ""}`,
     `timezone=${device.timezone ?? ""}`,
     `viewport=${viewport}`,
-    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}${soon}`,
+    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}+${world.clock?.soon_ms ?? SOON_MS}`,
     `seed=${world.seed ?? 0}`,
   ].join("\n");
   return sha256(text);

@@ -1456,10 +1456,11 @@ mod tests {
         p.state.lock().unwrap().messages.extend([
             ProbeMessage::Busy {
                 reasons: vec!["timer 10ms".into()],
+                soon_due_ms: None,
             },
             ProbeMessage::Idle {
                 version: 1,
-                next_due_ms: None,
+                soon_due_ms: None,
             },
         ]);
         p.skip_input();

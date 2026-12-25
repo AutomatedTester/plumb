@@ -180,8 +180,8 @@ export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 /** Sent by the in-page probe to the daemon on PROBE_CHANNEL. */
 export type ProbeMessage =
   | { type: "tree.diff"; diff: TreeDiff }
-  | { type: "idle"; version: number; next_due_ms?: number }
-  | { type: "busy"; reasons: string[] }
+  | { type: "idle"; version: number; soon_due_ms?: number }
+  | { type: "busy"; reasons: string[]; soon_due_ms?: number }
   | { type: "version"; version: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   /** A timer or time source the clock probe could not take over. */
@@ -223,6 +223,8 @@ export interface ProbeClockState {
 export interface ProbeClockConfig {
   now_ms: number;
   seed: number;
+  /** The world's clock.soon_ms. */
+  soon_ms?: number;
 }
 
 /** The reply each command type gets. */
@@ -397,7 +399,7 @@ export interface NetworkBody {
 /** The body of an event on the clock stream. from and to are nanoseconds on the run clock. */
 export type ClockBody =
   | { kind: "start"; mode: "virtual" | "real"; wall: string; seed?: number }
-  | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
+  | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer" | "settle"; fired: number }
   | { kind: "escaped"; api: string; detail?: string };
 
 /** Spul's record, on the action stream, that a run's browser state was

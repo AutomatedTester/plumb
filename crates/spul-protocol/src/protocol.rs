@@ -558,14 +558,18 @@ pub enum ProbeMessage {
     #[serde(rename = "idle")]
     Idle {
         version: u64,
-        /// When the earliest timer or animation frame that is not due yet,
-        /// and that was set since the document loaded or last saw an
-        /// input, falls due, as a `Date.now` value.
+        /// When the page's next soon timer falls due, as a `Date.now`
+        /// value; see "Due soon" in `spec/probe.md`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_due_ms: Option<f64>,
+        soon_due_ms: Option<f64>,
     },
     #[serde(rename = "busy")]
-    Busy { reasons: Vec<String> },
+    Busy {
+        reasons: Vec<String>,
+        /// As on `Idle`. The message is sent again when this changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soon_due_ms: Option<f64>,
+    },
     #[serde(rename = "version")]
     Version { version: u64 },
     #[serde(rename = "log")]
@@ -674,6 +678,10 @@ pub struct ProbeClockConfig {
     /// The virtual clock's position, a `Date.now` value.
     pub now_ms: f64,
     pub seed: u32,
+    /// The world's `clock.soon_ms`. Without it the probe reports no soon
+    /// timers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soon_ms: Option<u32>,
 }
 
 /// The variables Spul sets in a service that carries a probe: the
