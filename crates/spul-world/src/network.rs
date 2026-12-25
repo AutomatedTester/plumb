@@ -721,8 +721,6 @@ impl Interceptor {
             redirected: HashMap::new(),
             caught: HashMap::new(),
             catches: caught,
-            from_catcher: catches,
-            later: VecDeque::new(),
         };
         lock(&me.state).failed = Some(HashSet::new());
         let (stop, stopped) = oneshot::channel();
@@ -733,7 +731,7 @@ impl Interceptor {
         };
         me.task = Some(tokio::spawn(async move {
             let _ended = ended;
-            task.run(events, answered, stopped).await;
+            task.run(events, answered, catches, stopped).await;
         }));
         Ok(me)
     }
@@ -1450,23 +1448,6 @@ struct Answered {
     index: usize,
 }
 
-/// Whether the request that reached the catcher is the one in `asked`.
-fn is_request(asked: &Value, missed: &Missed) -> bool {
-    let request = &asked["request"];
-    let url = request["url"].as_str().unwrap_or_default();
-    let size = request["bodySize"].as_u64().unwrap_or(0) as usize;
-    // Names the boundary between a form's parts, which is another each time.
-    let kind = missed.headers.get("content-type");
-    let same_kind = match header(&request["headers"], "content-type") {
-        Some(told) => kind.is_some_and(|kind| kind.as_bytes() == told.as_bytes()),
-        None => true,
-    };
-    request["method"] == missed.method
-        && leads_to(url, "").as_deref() == Some(missed.url.as_str())
-        && (size == 0 || size == missed.body.len())
-        && same_kind
-}
-
 /// The redirect that `args`, for `network.provideResponse`, gives the request
 /// in `asked`, if a caught request can come of it.
 fn redirect(asked: Value, args: &Value) -> Option<Redirect> {
@@ -1687,12 +1668,9 @@ struct Task {
     asked_by: HashMap<Hop, Value>,
     /// The redirects given to the browser whose next request has not come.
     redirected: HashMap<Hop, Redirect>,
-    /// What catchers told while one request was waited for.
-    later: VecDeque<Caught>,
     /// The requests caught, until the browser is done with them.
     caught: HashMap<Hop, CaughtHop>,
     catches: mpsc::UnboundedSender<Caught>,
-    from_catcher: mpsc::UnboundedReceiver<Caught>,
 }
 
 /// A redirect the gate gave.
@@ -1708,13 +1686,11 @@ struct Redirect {
 
 /// A request the catcher holds.
 struct CaughtHop {
-    /// The `network.beforeRequestSent` of it.
+    /// The `network.beforeRequestSent` announced for it.
     asked: Value,
     body: Bytes,
     /// Gone once the gate has answered.
     reply: Option<oneshot::Sender<Reply>>,
-    /// Whether the browser itself tells of it, and how it ends.
-    told: bool,
     /// The answer's status and headers.
     answer: Option<(u16, Value)>,
     /// Whether the browser may refuse the page the answer. It then says that
@@ -1751,13 +1727,10 @@ impl Task {
         mut self,
         mut events: mpsc::UnboundedReceiver<BidiEvent>,
         mut answered: mpsc::UnboundedReceiver<Answered>,
+        mut catches: mpsc::UnboundedReceiver<Caught>,
         mut stop: oneshot::Receiver<()>,
     ) {
         loop {
-            if let Some(caught) = self.later.pop_front() {
-                self.catch(caught);
-                continue;
-            }
             let event = tokio::select! {
                 biased;
                 event = events.recv() => match event {
@@ -1769,7 +1742,7 @@ impl Task {
                     self.progress.notify_waiters();
                     continue;
                 }
-                Some(caught) = self.from_catcher.recv() => {
+                Some(caught) = catches.recv() => {
                     self.catch(caught);
                     continue;
                 }
@@ -1794,7 +1767,7 @@ impl Task {
                     continue;
                 }
                 _ = &mut stop => {
-                    while let Ok(caught) = self.from_catcher.try_recv() {
+                    while let Ok(caught) = catches.try_recv() {
                         self.catch(caught);
                     }
                     let answered: Vec<Hop> = self.caught.keys().cloned().collect();
@@ -1939,21 +1912,6 @@ impl Task {
             .filter(|_| !is_browser_favicon(params))
             .filter(|_| !self.gate.serves_file(&method, &url, navigation))
             .and_then(|s| s.names(&url).map(|named| (s, named)));
-        let needs_body = service.is_some() || self.gate.asks_tape(&method, &url, navigation);
-        if needs_body && self.fetches_body(params) {
-            let key = (id.clone(), redirect_count);
-            lock(&self.state).reading.insert(key.clone());
-            let fetched = self.fetch_body(params).await;
-            if !matches!(fetched, Ok(true)) {
-                // Before the error is told, which may wake who waits for it.
-                lock(&self.state).reading.remove(&key);
-            }
-            match fetched {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(why) => return Err(ToolError::Internal(format!("{method} {url}: {why}"))),
-            }
-        }
         let (mut differs, mut unread) = (None, false);
         let decision = match &service {
             // Nothing else answers for it.
@@ -2149,69 +2107,6 @@ impl Task {
             self.release().await;
         }
         Ok(())
-    }
-
-    /// Whether the body of a request can only be had from the catcher.
-    ///
-    /// Chrome does not give the body of a page's own request, a form's, while
-    /// it holds that request.
-    fn fetches_body(&self, params: &Value) -> bool {
-        let request = &params["request"];
-        params["navigation"].is_string()
-            && has_request_body(request["method"].as_str().unwrap_or_default())
-            && lock(&self.state).catching
-            && catcher::is_catchable(request["url"].as_str().unwrap_or_default())
-            && !self.caught.contains_key(&catcher::hop(params))
-    }
-
-    /// Has the browser send a request it holds, which then stops at the
-    /// catcher with its body, and is answered there. Gives whether it did:
-    /// `false` when the page has given up on it.
-    async fn fetch_body(&mut self, params: &Value) -> Result<bool, String> {
-        let hop = catcher::hop(params);
-        let owner = self.owner.clone();
-        let sent = owner
-            .bidi()
-            .command("network.continueRequest", json!({"request": hop.0}));
-        match sent.await {
-            Ok(_) => {}
-            Err(BidiError::Command { error, .. }) if error == "no such request" => {
-                return Ok(false)
-            }
-            Err(e) => return Err(format!("its body could not be fetched: {e}")),
-        }
-        let told = self.told.clone();
-        let mut ended = std::pin::pin!(told.ended(&hop));
-        let mut late = std::pin::pin!(tokio::time::sleep(REQUEST_BODY_WAIT));
-        loop {
-            let caught = tokio::select! {
-                biased;
-                Some(caught) = self.from_catcher.recv() => caught,
-                why = &mut ended => return match why {
-                    Some(why) if why.contains("ABORT") => Ok(false),
-                    Some(why) => Err(format!("it did not reach Spul's proxy: {why}")),
-                    None => Err("something other than Spul answered it".into()),
-                },
-                _ = &mut late => return Err("the browser did not hand over its body".into()),
-            };
-            match caught {
-                // A page that asks twice gives up on the first.
-                Caught::Request(missed) if missed.reply.is_closed() => {}
-                Caught::Request(missed) if is_request(params, &missed) => {
-                    let caught = CaughtHop {
-                        asked: params.clone(),
-                        body: missed.body,
-                        reply: Some(missed.reply),
-                        told: true,
-                        answer: None,
-                        refusable: false,
-                    };
-                    self.caught.insert(hop.clone(), caught);
-                    return Ok(true);
-                }
-                other => self.later.push_back(other),
-            }
-        }
     }
 
     /// Passes a request the browser holds on to the service it names, with
@@ -2513,9 +2408,6 @@ impl Task {
                 return;
             }
         };
-        if missed.reply.is_closed() {
-            return;
-        }
         let Missed {
             method,
             url,
@@ -2562,7 +2454,6 @@ impl Task {
             asked: asked.clone(),
             body,
             reply: Some(reply),
-            told: false,
             answer: None,
             refusable: false,
         };
@@ -2614,14 +2505,12 @@ impl Task {
         if let Reply::Answer(response, _) = &answer {
             let status = response.status().as_u16();
             if let Some(redirect) = redirect {
-                if !caught.told {
-                    // Told first: the browser may ask for the next at once.
-                    let bidi = self.owner.bidi();
-                    self.told
-                        .completed(bidi, &redirect.asked, status, &redirect.headers);
-                }
+                // Told first: the browser may ask for the next at once.
+                let bidi = self.owner.bidi();
+                self.told
+                    .completed(bidi, &redirect.asked, status, &redirect.headers);
                 self.redirected.insert(hop.clone(), redirect);
-            } else if !caught.told {
+            } else {
                 caught.refusable = !readable(&caught.asked, response.headers());
                 caught.answer = Some((status, args["headers"].clone()));
             }

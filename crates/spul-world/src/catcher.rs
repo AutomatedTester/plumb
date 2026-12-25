@@ -40,7 +40,7 @@ use spul_browser::bidi::{BidiClient, BidiEvent, Correct};
 use spul_protocol::tool::{ToolError, ToolResult};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, Notify, OnceCell},
+    sync::{mpsc, oneshot, OnceCell},
     task::JoinSet,
 };
 use url::Url;
@@ -341,17 +341,13 @@ pub(crate) fn next_method(status: u64, method: &str) -> &str {
 
 /// What the browser has told of its requests, put right.
 #[derive(Debug, Default)]
-pub(crate) struct Told {
-    hops: Mutex<Hops>,
-    /// Notified each time the browser tells how a request ended.
-    ended: Notify,
-}
+pub(crate) struct Told(Mutex<Hops>);
 
 #[derive(Debug, Default)]
 struct Hops {
     urls: HashMap<Hop, String>,
-    /// Those whose end the browser has told, and why, of one that failed.
-    ended: HashMap<Hop, Option<String>>,
+    /// Those whose end the browser has told.
+    ended: HashSet<Hop>,
     /// Those whose end was announced for it: it may still tell of it.
     announced: HashSet<Hop>,
     /// Those the browser did not tell of.
@@ -364,32 +360,15 @@ struct Hops {
 
 impl Told {
     fn hops(&self) -> std::sync::MutexGuard<'_, Hops> {
-        self.hops.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Puts right what `browser` tells, until the result is dropped.
     pub fn correct(self: &Arc<Self>, browser: &BidiClient) -> Arc<Correct> {
         let told = self.clone();
-        let correct: Arc<Correct> = Arc::new(move |event| {
-            let heard = told.hops().correct(event);
-            told.ended.notify_waiters();
-            heard
-        });
+        let correct: Arc<Correct> = Arc::new(move |event| told.hops().correct(event));
         browser.correct(&correct);
         correct
-    }
-
-    /// Returns once the browser has told how a request ended: with why, when
-    /// it failed.
-    pub async fn ended(&self, hop: &Hop) -> Option<String> {
-        loop {
-            let mut told = std::pin::pin!(self.ended.notified());
-            told.as_mut().enable();
-            if let Some(why) = self.hops().ended.get(hop) {
-                return why.clone();
-            }
-            told.await;
-        }
     }
 
     /// Tells everyone that the browser sent the request `params` is about.
@@ -408,7 +387,7 @@ impl Told {
     pub fn completed(&self, browser: &BidiClient, asked: &Value, status: u16, headers: &Value) {
         browser.announce(|| {
             let (mut hops, hop) = (self.hops(), hop(asked));
-            if hops.ended.contains_key(&hop) || !hops.announced.insert(hop) {
+            if hops.ended.contains(&hop) || !hops.announced.insert(hop) {
                 return Vec::new();
             }
             let mut params = asked.clone();
@@ -487,7 +466,7 @@ impl Hops {
                     return false;
                 }
                 let url = self.urls.get(&hop);
-                self.ended.insert(hop.clone(), None);
+                self.ended.insert(hop.clone());
                 let status = event.params["response"]["status"].as_u64();
                 if let Some(url) = url.filter(|_| status.is_some_and(redirects)) {
                     event.params["request"]["url"] = json!(url);
@@ -500,8 +479,7 @@ impl Hops {
                 if self.refused.contains(&hop) {
                     event.params["errorText"] = json!("net::ERR_FAILED");
                 }
-                let why = event.params["errorText"].as_str().unwrap_or_default();
-                self.ended.insert(hop, Some(why.to_owned()));
+                self.ended.insert(hop);
             }
             _ => {}
         }
