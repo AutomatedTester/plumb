@@ -1,6 +1,6 @@
 class ReceiptJob < ApplicationJob
   # The mail provider's bad days, and the network's.
-  retry_on Postmark::Error, IOError, SocketError, SystemCallError, Timeout::Error,
+  retry_on Postmark::Error, IOError, OpenSSL::SSL::SSLError, SocketError, SystemCallError, Timeout::Error,
     wait: 10.minutes, jitter: 0, attempts: 12
 
   def perform(order)

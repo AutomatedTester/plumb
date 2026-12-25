@@ -3,13 +3,14 @@ require "test_helper"
 class ReceiptJobTest < ActiveJob::TestCase
   include ActionMailer::TestHelper
 
-  # A mail provider that is down for as many deliveries as it is told to be.
+  # A mail provider that fails in each of these ways before it works.
   class FlakyDelivery
-    cattr_accessor :failures, default: 0
+    cattr_accessor :failures, default: []
     def initialize(settings) = nil
 
     def deliver!(mail)
-      raise Net::ReadTimeout if (self.failures -= 1) >= 0
+      failure = failures.shift
+      raise failure if failure
 
       ActionMailer::Base.deliveries << mail
     end
@@ -29,21 +30,29 @@ class ReceiptJobTest < ActiveJob::TestCase
   end
 
   test "tries again ten minutes later when the mail provider fails" do
-    with_failing_deliveries(1) do
-      assert_enqueued_with(job: ReceiptJob, args: [ @order ], at: 10.minutes.from_now) do
-        ReceiptJob.perform_now(@order)
+    with_deliveries_failing(Net::ReadTimeout, Postmark::InternalServerError, OpenSSL::SSL::SSLError) do
+      3.times do
+        assert_enqueued_with(job: ReceiptJob, args: [ @order ], at: 10.minutes.from_now) do
+          enqueued_jobs.any? ? perform_enqueued_jobs : ReceiptJob.perform_now(@order)
+        end
+        assert_not_predicate @order.reload, :receipt_sent?
+        travel 10.minutes
       end
-      assert_not_predicate @order.reload, :receipt_sent?
 
-      travel 10.minutes
       assert_emails(1) { perform_enqueued_jobs }
       assert_equal Time.current, @order.reload.receipt_sent_at
     end
   end
 
+  test "overdue receipts are sent after all" do
+    travel 4.hours
+
+    assert_enqueued_with(job: ReceiptJob, args: [ @order ]) { OverdueReceiptsJob.perform_now }
+  end
+
   private
-    def with_failing_deliveries(count)
-      FlakyDelivery.failures = count
+    def with_deliveries_failing(*failures)
+      FlakyDelivery.failures = failures
       ActionMailer::Base.add_delivery_method :flaky, FlakyDelivery
       OrderMailer.delivery_method = :flaky
       yield

@@ -14,6 +14,8 @@ class BasketTest < ActiveSupport::TestCase
     @basket.add(products(:grinder), 1)
     @basket.add(products(:mug), 1)
 
+    basket_items(:two_mugs).touch
+
     assert_equal products(:mug, :beans, :grinder), @basket.items.reload.map(&:product)
   end
 
@@ -23,6 +25,15 @@ class BasketTest < ActiveSupport::TestCase
     item = @basket.add(products(:mug), 1)
     assert_equal [ "Choose a quantity from 1 to 99." ], item.errors[:quantity]
     assert_equal 99, basket_items(:two_mugs).reload.quantity
+  end
+
+  test "adds only whole numbers from 1 to 99" do
+    [ 0, -1, 100, "", "abc", "2.7", nil ].each do |quantity|
+      item = @basket.add(products(:mug), quantity)
+
+      assert_equal [ "Choose a quantity from 1 to 99." ], item.errors[:quantity], quantity.inspect
+      assert_equal 2, basket_items(:two_mugs).reload.quantity
+    end
   end
 
   test "takes a code without regard to case" do
@@ -40,6 +51,13 @@ class BasketTest < ActiveSupport::TestCase
     assert_equal [ "BULK needs a subtotal of £50.00 or more." ], @basket.errors[:discount_code]
   end
 
+  test "keeps the code it has when another is refused" do
+    @basket.update!(discount_code: "WELCOME10")
+
+    assert_not @basket.update(discount_code: "nope")
+    assert_equal discounts(:welcome), @basket.discount
+  end
+
   test "gives the best tier of a code that the subtotal reaches" do
     @basket.add(products(:grinder), 1) # £72.45
     @basket.update!(discount_code: "BULK")
@@ -55,7 +73,6 @@ class BasketTest < ActiveSupport::TestCase
     @basket.items.find_by!(product: products(:grinder)).destroy
 
     assert_nil @basket.discount
-    assert_equal 50_00, @basket.discount_shortfall_cents
     assert_equal 0, @basket.quote.discount_cents
   end
 end

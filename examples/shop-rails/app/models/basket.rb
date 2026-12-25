@@ -4,34 +4,42 @@ class Basket < ApplicationRecord
 
   normalizes :discount_code, with: ->(code) { code.strip.upcase.presence }
 
-  validate :discount_code_exists, if: :discount_code_changed?
-  validate :discount_code_is_reached, if: :discount_code_changed?
+  validate :discount_code_applies, if: :discount_code_changed?
 
-  # Adds to what is there of the product already.
+  scope :unpaid, -> { where.missing(:order) }
+
+  # Adds to what is there of the product already. The item it gives back has
+  # errors if it was not added.
   def add(product, quantity)
-    items.find_or_initialize_by(product:).tap do |item|
-      item.quantity = item.quantity.to_i + quantity
-      item.save
+    added = BasketItem.new(basket: self, product:, quantity:)
+    return added if added.invalid?
+
+    with_lock do
+      items.find_or_initialize_by(product:).tap do |item|
+        item.quantity = item.quantity.to_i + added.quantity
+        item.save
+      end
     end
   end
 
   def quote = Quote.new(subtotal_cents:, discount:)
   def subtotal_cents = items.includes(:product).sum(&:total_cents)
-  def discount = discount_code && Discount.for(discount_code, subtotal_cents)
 
-  # What the subtotal has to come to for the code, while it falls short.
-  def discount_shortfall_cents = (Discount.minimum_for(discount_code) if discount_code && !discount)
+  # What the code that was applied takes off. Nothing, while the subtotal is
+  # below what the code needs.
+  def discount = Discount.for(discount_code_in_database, subtotal_cents)
 
   def quantity = items.sum(:quantity)
 
   private
-    def discount_code_exists
-      errors.add(:discount_code, :unknown) if discount_code && !Discount.exists?(code: discount_code)
-    end
+    def discount_code_applies
+      return unless discount_code
 
-    def discount_code_is_reached
-      return if errors.include?(:discount_code) || !discount_shortfall_cents
-
-      errors.add(:discount_code, :not_reached, minimum: Pounds.format(discount_shortfall_cents))
+      minimum = Discount.minimum_for(discount_code)
+      if minimum.nil?
+        errors.add(:discount_code, :unknown)
+      elsif subtotal_cents < minimum
+        errors.add(:discount_code, :not_reached, minimum: Pounds.format(minimum))
+      end
     end
 end
