@@ -253,28 +253,39 @@ the animations the page drives, `Math.random` and
   than `clock.advance`, also runs the page's soon timers and moves the clock
   to them.
   - A timer is *soon* when it was set to fall due at most `clock.soon_ms`
-    (300 by default) later. Those set by a soon timer's callback, or by the
-    promise reactions that follow it, make a chain with it, as when React
-    shows one part of a page after another. A timer in a chain is soon only
-    if it also falls due within a second of when the chain's first was set.
+    (300 by default) later. Those set by a soon timer's callback, by the
+    promise reactions that follow it, or by the answer to a request that it
+    sent, make a chain with it, as when React shows one part of a page after
+    another. A timer in a chain is soon only if it also falls due within a
+    second of when the chain's first was set.
+    A chain that has ended stays ended: nothing its timers set later is
+    soon, so a page that polls for ever is not followed for ever.
   - An animation frame is soon in the same way, but a chain of frames ends
     `soon_ms` after its first. So most transitions finish, and an animation
     that asks for a frame in each frame is not sought out again after that.
-  - `setInterval` is not soon.
+    A frame that a timer asks for begins a new chain of frames, within the
+    second of the timer's own chain.
+  - `setInterval` is not soon. What its callbacks set is one chain, which
+    began when the interval was set.
   - The probe gets `soon_ms` in its `ProbeClockConfig` and reports when the
     earliest pending soon timer falls due as `soon_due_ms`, on `idle` and
     on `busy`, and sends the message again when that changes. The marks
     (`busy` with only `input`, `clock` or `lifecycle`, and a fresh probe's
     `load`) never carry it and are never repeated. A frame posts its own
     with its reasons; the top-level document reports the earliest of all.
-    A page is busy from when an iframe is added until the frame's `load`
-    event or its first report, so a new frame's timers are not missed.
+    So that a new frame's timers are not missed, a page is busy from when
+    an iframe is added until its `load` event, or until the daemon says
+    that no page is coming for it (`navigation.ended`, which the page that
+    holds the frame gets too), and for two seconds at most. The frame's
+    first report does not end that: Firefox shows a blank page in a new
+    frame first, which has nothing to wait for. Once the frame has loaded,
+    the page asks it for its reasons and waits for the answer, for at most
+    500 ms, as a frame that runs no scripts has none to give.
   - The daemon notes the clock's position when it starts to wait. Once the
     page is idle, or waits only for its hydration or for services that
     themselves wait on the clock, and `soon_due_ms` is at most a second after
-    that position, it
-    moves every clock of the session to it as `clock.advance` does, and
-    waits on. Otherwise the page has settled. The limit does not move while
+    that position, it moves every clock of the session to it as
+    `clock.advance` does, and waits on. Otherwise the page has settled. The limit does not move while
     it waits, so a page whose answers set new timers cannot keep it going.
     Typing waits twice, after the press that focuses the field and after
     the keys, so each has a limit of its own.
