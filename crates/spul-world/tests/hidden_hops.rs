@@ -356,11 +356,15 @@ struct Catching {
 
 impl Catching {
     async fn new(world: World, services: Option<Arc<ServiceGate>>) -> Catching {
+        Catching::with(options(world), services).await
+    }
+
+    async fn with(options: Options, services: Option<Arc<ServiceGate>>) -> Catching {
         let browser = Scripted::new().await;
         let client = browser.client.clone();
         let gate = match services {
-            Some(services) => within(Interceptor::before(client, options(world), services)).await,
-            None => within(Interceptor::start(client, options(world))).await,
+            Some(services) => within(Interceptor::before(client, options, services)).await,
+            None => within(Interceptor::start(client, options)).await,
         };
         let gate = gate.unwrap();
         let catcher = Catcher::start().await.unwrap();
@@ -577,6 +581,28 @@ async fn a_request_to_a_pass_through_host_passes() {
     assert!(!served.contains("proxy-connection"), "{served}");
     assert!(served.ends_with("\r\n\r\nsent"), "{served}");
     assert_eq!(c.gate.caught(), [""; 0]);
+}
+
+/// While recording, a request that nothing declares goes to the network, and
+/// one that a fixture answers does not.
+#[tokio::test]
+async fn a_request_to_record_passes() {
+    let recording = Options {
+        mode: Mode::Record,
+        ..options(world("gated"))
+    };
+    let mut c = Catching::with(recording, None).await;
+    let (port, served) = server(SERVED).await;
+    c.answered("GET", "http://app.test/moved").await;
+    let url = format!("http://127.0.0.1:{port}/new");
+    let answer = c.asked("GET", &url, "", "").await;
+    assert!(answer.ends_with("\r\n\r\nserved"), "{answer}");
+    let served = served.await.unwrap();
+    assert!(served.starts_with("GET /new HTTP/1.1\r\n"), "{served}");
+    assert_eq!(c.gate.caught(), [""; 0]);
+    let answer = c.asked("GET", "http://app.test/new", "", "").await;
+    assert!(answer.ends_with("\r\n\r\nnew"), "{answer}");
+    assert_eq!(c.gate.caught(), ["GET http://app.test/new"]);
 }
 
 /// A 304 says how long the answer is that the browser kept, and brings none.
