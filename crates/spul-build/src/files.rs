@@ -79,8 +79,18 @@ fn names_local_package(record: &str) -> bool {
 /// root). No markers skip no subdirectory. Packages installed further down
 /// count as the record of what is installed.
 pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
+    walk_but(dir, markers, &|_, _| false)
+}
+
+/// [`walk`], but for the paths that `skip` names, told whether each is a
+/// directory.
+pub(crate) fn walk_but(
+    dir: &Path,
+    markers: &[&str],
+    skip: &dyn Fn(&Path, bool) -> bool,
+) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
-    visit(dir, markers, true, &mut out)?;
+    visit(dir, markers, skip, true, &mut out)?;
     out.sort();
     Ok(out)
 }
@@ -126,7 +136,13 @@ pub fn walk_code(dir: &Path) -> ToolResult<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+fn visit(
+    dir: &Path,
+    markers: &[&str],
+    skip: &dyn Fn(&Path, bool) -> bool,
+    top: bool,
+    out: &mut Vec<PathBuf>,
+) -> ToolResult<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| io(dir, e))?;
     for entry in entries {
         let entry = entry.map_err(|e| io(dir, e))?;
@@ -134,16 +150,19 @@ fn visit(dir: &Path, markers: &[&str], top: bool, out: &mut Vec<PathBuf>) -> Too
         let name = name.to_string_lossy();
         let path = entry.path();
         let kind = entry.file_type().map_err(|e| io(&path, e))?;
+        if skip(&path, kind.is_dir()) {
+            continue;
+        }
         if kind.is_dir() {
-            let skip = SKIP_ALWAYS.contains(&name.as_ref())
+            let skipped = SKIP_ALWAYS.contains(&name.as_ref())
                 || (top && SKIP_DIRS.contains(&name.as_ref()))
                 || markers.iter().any(|m| path.join(m).is_file());
-            if skip {
+            if skipped {
                 continue;
             }
             let records = installed(&path);
             if records.is_empty() {
-                visit(&path, markers, false, out)?;
+                visit(&path, markers, skip, false, out)?;
             } else {
                 out.extend(records);
             }
