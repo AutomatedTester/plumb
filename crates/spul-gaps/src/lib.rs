@@ -96,9 +96,12 @@ pub fn is_test(path: &str) -> bool {
     let stem = file.split('.').next().unwrap_or(file);
     let words: Vec<&str> = stem.split(['_', '-']).collect();
     dirs.split('/')
-        .any(|d| matches!(d, "test" | "tests" | "__tests__" | "spec"))
+        .any(|d| matches!(d, "test" | "tests" | "__tests__"))
         || matches!(words.first(), Some(&"test" | &"tests" | &"conftest"))
-        || matches!(words.last(), Some(&"test" | &"spec"))
+        || words.last() == Some(&"test")
+        || (Language::of(path) == Some(Language::Ruby)
+            && (dirs.split('/').any(|d| d == "spec")
+                || (words.len() > 1 && words.last() == Some(&"spec"))))
         || [".test.", ".spec.", ".e2e."]
             .iter()
             .any(|m| file.contains(m))

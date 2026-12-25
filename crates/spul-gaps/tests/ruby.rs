@@ -118,7 +118,7 @@ fn a_method_can_be_written_in_every_way_ruby_has() {
         ("def f() 1 end", "f", "-1"),
         ("def self.f\n  1\nend", "f", "-1"),
         ("def f\n  yield 1\nend", "f { |x| x }", "-1"),
-        ("def f\n  return a: 1\nend", "f == { a: -1 }", "true"),
+        ("def f\n  return :a => 1\nend", "f == { a: -1 }", "true"),
         ("def f(*a)\n  return *a\nend", "f(1, 2)", "[-1, -2]"),
         (
             "def f(a)\n  a.map do |x|\n    x + 1\n  end\nend",
@@ -139,9 +139,119 @@ fn a_method_can_be_written_in_every_way_ruby_has() {
         ),
         ("def f\n  x = 1\n  # done\nend", "f", "-1"),
         ("def f(a)\n  a and 1\nend", "f(2)", "-1"),
+        // Its `fail` is not the word that raises.
+        (
+            "def f(job)\n  job.fail(1)\nend\ndef (O = Object.new).fail(x) = x",
+            "f(O)",
+            "-1",
+        ),
+        (
+            "def f(a)\n  a.map { |x| return [0] if x.nil?; x + 1 }\nend",
+            "[f([1]), f([nil])]",
+            "[[-2], [1]]",
+        ),
+        (
+            "def f(x)\n  x || (return 4)\nend",
+            "[f(1), f(nil)]",
+            "[-1, -4]",
+        ),
+        // What a lambda in it returns is not what it returns.
+        (
+            "def f\n  l = lambda { |x| return x + 1 }\n  l.(3) * 2\nend",
+            "f",
+            "-8",
+        ),
+        // Whether it is true is all that is asked.
+        ("def f?(s)\n  s =~ /b/\nend", "f?('ab')", "false"),
+        (
+            "def f = 'a'.encode('UTF-16LE')",
+            "f.encode('UTF-8')",
+            "\"a~\"",
+        ),
+        (
+            "module M\n  class Set; end\n  def self.f = [::Set.new, Set.new]\nend",
+            "M.f == [::Set['~'], nil]",
+            "true",
+        ),
     ] {
-        assert_eq!(wrong(source, print), value, "{source}");
+        let f = &all(source)[0];
+        let print = format!("puts(({print}).inspect)");
+        let ran = ruby(&[&f.corrupted, &f.same, source].map(|code| format!("{code}\n{print}")));
+        assert_eq!(ran[0], value, "{source}");
+        assert_eq!(ran[1], ran[2], "{source}");
+        // Whatever it is given, and with nothing done first.
+        let silent = f.silent.as_ref().unwrap();
+        for nothing in [&silent.after_all, &silent.at_once[0]] {
+            assert_eq!(all(nothing).len(), all(source).len(), "{nothing}");
+        }
     }
+}
+
+#[test]
+fn a_method_that_does_nothing_does_not_tidy_up_either() {
+    let source = "\
+def f
+  $said << 1
+  2
+ensure
+  $said << 3 # always
+end
+";
+    let run =
+        |code: &str| ruby(&[format!("$said = []\n{code}\nputs [f, $said].inspect")]).remove(0);
+    let f = &all(source)[0];
+    assert_eq!(run(&f.same), "[2, [1, 3]]");
+    assert_eq!(run(&f.corrupted), "[-2, [1, 3]]");
+    let silent = f.silent.as_ref().unwrap();
+    assert_eq!(run(&silent.after_all), "[nil, [1, 3]]");
+    assert_eq!(run(&silent.at_once[0]), "[nil, []]");
+}
+
+#[test]
+fn a_method_that_is_one_expression_and_gives_nothing_can_do_nothing() {
+    let source = "class A\n  def f = raise(NotImplementedError)\n  def g = 1\nend";
+    let f = &all(source)[0];
+    assert!(!f.returns);
+    let print = "puts((A.new.f rescue 1).inspect)\nputs A.new.g";
+    let codes = [&f.corrupted, &f.same].map(|code| {
+        // NotImplementedError is not a StandardError.
+        format!(
+            "{code}\n{}",
+            print
+                .replace(" rescue 1", "")
+                .replace("A.new.f", "begin; A.new.f; rescue ScriptError; 1; end")
+        )
+    });
+    assert_eq!(ruby(&codes), ["nil", "1", "1", "1"]);
+}
+
+#[test]
+fn a_lambda_or_a_block_that_makes_a_method_is_one() {
+    for source in [
+        "def self.scope(name, body) = define_singleton_method(name, &body)\nscope :f, ->(x) { $a << 1; next 9 if x; 2 }",
+        "def self.scope(name, body) = define_singleton_method(name, &body)\nscope :f, lambda { |x| $a << 1; return 9 if x; 2 }",
+        "define_singleton_method(:f) do |x|\n  $a << 1\n  next 9 if x\n  2\nend",
+    ] {
+        let found = all(source);
+        let f = found.iter().find(|f| f.name == "f").expect(source);
+        let print = "$a = []; puts [f(true), f(nil), $a].inspect";
+        let silent = f.silent.as_ref().unwrap();
+        let codes = [&f.same, &f.corrupted, &silent.after_all, &silent.at_once[0]]
+            .map(|code| format!("{code}\n{print}"));
+        assert_eq!(
+            ruby(&codes),
+            ["[9, 2, [1, 1]]", "[-9, -2, [1, 1]]", "[nil, nil, [1, 1]]", "[nil, nil, []]"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_line_the_grammar_does_not_know_hides_no_other_method() {
+    let source = "def f = puts 'x'\n\ndef g\n  1\nend\n";
+    assert_eq!(names(source, &[(3, 5)]), ["g"]);
+    let found = found(source, &[(1, 1)]);
+    assert_eq!((found.functions.len(), found.outside), (0, Some(1)));
 }
 
 #[test]
@@ -255,6 +365,9 @@ fn code_that_runs_outside_methods_is_told_from_what_only_declares() {
     // An object cannot be made without it.
     assert_eq!(outside((12, 12)), Some(12));
     assert_eq!(outside((8, 8)), None);
+    let outside = |source: &str| found(source, &[(1, 1)]).outside;
+    assert_eq!(outside("private :a, :b"), None);
+    assert_eq!(outside("private attr_accessor :a"), Some(1));
 }
 
 #[test]
@@ -270,5 +383,9 @@ fn a_file_is_ruby_by_its_name_and_a_test_by_where_tests_are_kept() {
         "test/models/cart_test.rb",
     ] {
         assert!(is_test(path), "{path}");
+    }
+    // Other languages keep code under these names.
+    for path in ["openapi/spec/parser.py", "src/job_spec.ts", "lib/spec.rb"] {
+        assert!(!is_test(path), "{path}");
     }
 }
