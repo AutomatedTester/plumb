@@ -265,10 +265,11 @@ def run(url, sql):
     server.sendall(struct.pack("!i", len(start) + 4) + start)
     query = sql.encode() + b"\0"
     server.sendall(b"Q" + struct.pack("!i", len(query) + 4) + query)
-    server.sendall(b"X" + struct.pack("!i", 4))
-    answer = b""
-    while more := server.recv(65536):
+    # Until it is ready once more: Windows resets the connection as it ends.
+    ready, answer = b"Z" + struct.pack("!i", 5), b""
+    while answer.count(ready) < 2 and (more := server.recv(65536)):
         answer += more
+    server.sendall(b"X" + struct.pack("!i", 4))
     if b"ERROR" in answer:
         sys.exit("migration failed: " + answer.decode(errors="replace"))
 
