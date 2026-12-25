@@ -433,11 +433,11 @@ mod tests {
     fn a_clock_that_asks_for_soon_timers_is_refused_until_actions_run_them() {
         let with = |soon: &str| clock(Some(&world(&format!("[world]\nclock = {{ {soon} }}\n"))));
         assert!(matches!(
-            with("soon_ms = 50"),
+            with("soon_ms = 300"),
             Err(ToolError::NotImplemented(_))
         ));
         assert!(with("soon_ms = 0").is_ok());
-        assert!(with("mode = \"real\", soon_ms = 50").is_ok());
+        assert!(with("mode = \"real\", soon_ms = 300").is_ok());
     }
 
     #[test]

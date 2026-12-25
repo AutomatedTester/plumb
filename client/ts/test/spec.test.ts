@@ -242,17 +242,17 @@ test("timeline.diverge requests and replies are schema-valid", () => {
 
 test("snapshot inputs fold in the device, clock and seed, as in Rust", async () => {
   const setup = `sha256:${"ab".repeat(32)}`;
-  assert.equal(await snapshotInputs(setup, {}), "sha256:cf82e03c759225da76a25849dbbf42afa93b4e2cac194cacfdee50f233011577");
+  assert.equal(await snapshotInputs(setup, {}), "sha256:24001651b8ec4f10c819a99a2b48932c0e6c89ade65b2341287845bb57db7115");
   assert.equal(
     await snapshotInputs(setup, {
       device: { locale: "en-GB", timezone: "Europe/London", viewport: { width: 1280, height: 720, device_pixel_ratio: 1.5 } },
       clock: { mode: "virtual", start: "2026-01-01T09:00:00Z" },
       seed: 1234,
     }),
-    "sha256:764c6fb0946a73cb87167a5b9f59aa9881cfbd8f74df251511fe101b03f46d47",
+    "sha256:707ce5bedc6907ccf5bcbf2e33050c5205547b6e5a50716107111ef5c98038a2",
   );
   const start = "2026-01-01T09:00:00Z";
-  assert.equal(await snapshotInputs(setup, { clock: { start, soon_ms: 50 } }), await snapshotInputs(setup, { clock: { start } }));
+  assert.equal(await snapshotInputs(setup, { clock: { start, soon_ms: 300 } }), await snapshotInputs(setup, { clock: { start } }));
   const device = { locale: "en-GB", timezone: "Europe/London", viewport: { width: 1280, height: 720, device_pixel_ratio: 1.5 } };
   assert.equal(await snapshotInputs(setup, { device, clock: { start, soon_ms: 0 }, seed: 1234 }), "sha256:a62e133b3164162923a61aaa0d1004eed17ef20c343ed397d7f0274533614e30");
 });
@@ -324,9 +324,9 @@ test("database inputs fold into a snapshot's inputs, as in Rust", async () => {
   assert.equal(checkout, "sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713");
   const audit = await databaseInputs(migrations);
   assert.equal(audit, "sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b");
-  const inputs = "sha256:cf82e03c759225da76a25849dbbf42afa93b4e2cac194cacfdee50f233011577";
-  assert.equal(await foldDatabases(inputs, { checkout }), "sha256:b0ad9d4142eb956c28ab7b5fb9edf36eabc6fd2f7b5143aecdf7f4a35ecc9a42");
-  assert.equal(await foldDatabases(inputs, { checkout, audit }), "sha256:bdf575adaed26cabaead9aed400230c6964195f3744ee16537bf00a8d9155d35");
+  const inputs = "sha256:24001651b8ec4f10c819a99a2b48932c0e6c89ade65b2341287845bb57db7115";
+  assert.equal(await foldDatabases(inputs, { checkout }), "sha256:0dcfde8d1b25ce45fda31855d775c5cd61554e414a8c6ffa712e4d01366682ba");
+  assert.equal(await foldDatabases(inputs, { checkout, audit }), "sha256:24e8a63e3a3e004b943893868ff08c7833068aafc8f666dc75cf2b8ce18281c2");
 });
 
 test("contract.check and the world for services are schema-valid", () => {
