@@ -396,9 +396,29 @@ without a probe.
   process that runs the job reports it as an item without `queued` before it
   records `started`, and that one counts until it ends. A probe that only
   ever sees jobs run where they were queued can leave `queued` out.
+  A job waits on after the process that queued it has gone, as long as the
+  service has workers to run it. A probe records a job `queued` once the queue
+  has taken it, so one that a queue drops as a duplicate, and says so, is not
+  waited for. If a queue drops one in silence, settling waits for a job that
+  never starts, and `not_idle` names it.
 - Where the queue has room for it, the probe sends the trace along with the
-  job, so the job runs in the trace it was queued in. A job scheduled for
-  later is not work until it is due: `next_due_ms` counts it instead.
+  job, so the job runs in the trace it was queued in. A job queued for
+  later, such as one that is tried again in ten minutes, is not work until it
+  is due. Its `queued` record has `due_ms`, when that is on the clock, as a
+  `Date.now` value, and the daemon counts the record only once the clock has
+  reached it. So a job that failed and waits for its next try is not work,
+  though the process that queued it first may report its item still. From
+  then on the job waits to run like any other, and while the service has
+  workers it needs no item to do so. Until then the daemon takes `due_ms` for a timer of the service's: `clock.advance` to the
+  next timer goes there, and a longer advance stops there. The probe leaves
+  it out of `next_due_ms`, as only the daemon knows when another process has
+  taken the job.
+- A job taken off its queue before it started, as when a shop calls off a
+  reminder, is recorded as `cancelled`. It ends the oldest `queued` record of
+  that job that has neither started nor been cancelled, as `started` does,
+  whether that one was due yet or not, and no run follows it. A probe records
+  it only once the queue says that it removed the job, and for each job by
+  id: one cancelled while it runs ends as `finished` or `failed`.
 - A queue library that looks for work over and over does so on real time, a
   different number of times in each run. The statements it runs to look for
   jobs, to claim them and to say it is alive are not recorded as queries:
@@ -444,16 +464,20 @@ without a probe.
   `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval` and
   `setImmediate`; in Python `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
-  `utcnow` and `date.today`, and the asyncio loop's clock and timers; in
-  Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
+  `utcnow` and `date.today`, `time.sleep`, `threading.Timer`, and the
+  asyncio loop's clock and timers; in Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
   `DateTime.now`, `Process.clock_gettime` for the real and monotonic
   clocks, `sleep`, `Random`, `Kernel#rand` and `SecureRandom`. A wait with a
-  deadline inside Ruby's own library (`Queue#pop`, `ConditionVariable#wait`,
-  `Thread#join`, `IO.select`) keeps to real time, and so does
-  `Timeout.timeout`, so that a server's idle threads and its database's
+  deadline inside the language's own library (in Ruby `Queue#pop`,
+  `ConditionVariable#wait`, `Thread#join`, `IO.select` and
+  `Timeout.timeout`; in Python `queue`, `threading.Event`, `subprocess`,
+  `selectors` and `concurrent.futures`) keeps to real time, so that a server's idle threads and its database's
   timeouts still work.
   Anything else that reads time or schedules on it is reported as
   `escaped`. Under a real clock it takes nothing over and only reports.
+  A service and each of its workers get seeds of their own, made from the
+  world's seed and the worker's place in `workers`, so that two processes never
+  make the same random id.
 - A `reply` with `error` instead of `result` is a tool error, never a pass
   or a fail.
 
