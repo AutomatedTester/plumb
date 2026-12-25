@@ -449,6 +449,15 @@ function deepElementFromPoint(doc: Document, x: number, y: number): Element | nu
   return e;
 }
 
+/**
+ * Whether a page may draw this control itself. A checkbox or radio cannot be
+ * styled much, so a page draws its own and lays the real one over it, fully
+ * transparent, to take the clicks. What a person sees there is that control.
+ */
+function isDrawnByPage(el: Element): boolean {
+  return tag(el) === "input" && /^(checkbox|radio)$/.test((el as HTMLInputElement).type);
+}
+
 class Builder {
   private ids: WeakMap<Node, string>;
   private next: { n: number };
@@ -652,14 +661,18 @@ class Builder {
     return node;
   }
 
+  /** Whether a flat-tree ancestor of the element is fully transparent. */
+  private inTransparent(el: Element): boolean {
+    const parent = flatParent(el);
+    return parent !== null && isElement(parent) && this.transparent(parent);
+  }
+
   /** Whether the element or a flat-tree ancestor is fully transparent. */
   private transparent(el: Element | null): boolean {
     if (!el) return false;
     const cached = this.opacity.get(el);
     if (cached !== undefined) return cached;
-    const parent = flatParent(el);
-    const t =
-      parseFloat(getComputedStyle(el).opacity) === 0 || (parent !== null && isElement(parent) && this.transparent(parent));
+    const t = parseFloat(getComputedStyle(el).opacity) === 0 || this.inTransparent(el);
     this.opacity.set(el, t);
     return t;
   }
@@ -673,7 +686,7 @@ class Builder {
   private hiddenAt(el: Element, boxes: DOMRect[], self: Node[]): boolean {
     const sized = boxes.filter((b) => b.width > 0 && b.height > 0);
     if (sized.length === 0) return true;
-    if (this.transparent(el)) return true;
+    if (isDrawnByPage(el) ? this.inTransparent(el) : this.transparent(el)) return true;
     if (el.closest("[inert]")) return true;
     const win = this.doc.defaultView!;
     const r = union(sized);
