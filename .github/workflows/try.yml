@@ -28,4 +28,4 @@ jobs:
         run: cargo test -p spul-engine --test ruby -- --nocapture
       - if: always()
         shell: bash
-        run: npm test -w probe/conformance
+        run: cargo run -p spul -- build py:spul-probe && npm test -w probe/conformance
