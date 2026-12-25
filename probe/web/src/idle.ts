@@ -224,7 +224,11 @@ interface IdleWindow {
   closed?: boolean;
   location?: { href: string };
   performance?: { getEntriesByType?: (type: string) => Timing[] };
-  MutationObserver?: new (cb: (changes: Array<{ addedNodes: ArrayLike<CodeElement> }>) => void) => {
+  MutationObserver?: new (
+    cb: (
+      changes: Array<{ addedNodes: ArrayLike<CodeElement>; removedNodes: ArrayLike<CodeElement> }>,
+    ) => void,
+  ) => {
     observe: (target: unknown, options: unknown) => void;
   };
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
@@ -360,17 +364,19 @@ interface CodeElement {
 }
 
 /**
- * Whether an element is a link that Vite's build adds for a chunk, or for
- * what one needs, just before its `import()` of the chunk. To the browser the
- * request is then the link's, and nothing says that the page called for it.
+ * What Vite's build adds a link for just before its `import()` of a chunk:
+ * the chunk and the code it needs ("code"), or a style sheet ("style"). It
+ * imports the chunk once every sheet has loaded, and not if one fails. To the
+ * browser the request for the chunk is the link's, and nothing says that the
+ * page calls for it.
+ *
+ * A page that preloads a module with a link of this very shape, and does not
+ * import it, has it run too soon.
  */
-function isVites(e: CodeElement): boolean {
-  return (
-    e.localName === "link" &&
-    e.rel === "modulepreload" &&
-    e.as === "script" &&
-    e.crossOrigin === "anonymous"
-  );
+function addedByVite(e: CodeElement): "code" | "style" | undefined {
+  if (e.localName !== "link" || e.crossOrigin !== "anonymous") return undefined;
+  if (e.rel === "stylesheet") return "style";
+  return e.rel === "modulepreload" && e.as === "script" ? "code" : undefined;
 }
 
 /** What `trackCode` is told, by the daemon. */
@@ -408,7 +414,8 @@ interface Asked {
  * what the page only had fetched, so it is only for what the page called
  * `import()` for, as far as the browser can tell, and never for the URL of
  * an element there has been or one an import map would change. The exception
- * is a link that Vite's build adds: it imports what that names right after.
+ * is a link that Vite's build adds: it imports what that names, once the style
+ * sheets it adds with it have loaded, which the page is busy for.
  * After anything else the page has RUN_FRAMES to go on in.
  *
  * Code can await what no work here brings: a timer of the virtual clock, or
@@ -430,8 +437,10 @@ function trackCode(
   const timings = win.performance?.getEntriesByType?.bind(win.performance);
   /** The URLs that scripts and links have had: theirs, not an `import()`'s. */
   const named = new Set<string>();
-  /** The URLs of links that Vite's build has added. */
+  /** The URLs of code that Vite's build has added links for. */
   const bundled = new Set<string>();
+  /** The style sheets it has added and waits for. */
+  const sheets = new Map<CodeElement, () => void>();
   /**
    * Whether a script has added an inline module since the last code was over.
    * Gecko reports what one needs just as it does an `import()`.
@@ -487,7 +496,7 @@ function trackCode(
   const isBehind = () => {
     const fetched = (timings?.("resource") ?? [])
       .map((one) => ({ file: bare(one.name)!, at: one.startTime, by: one.initiatorType }))
-      .filter((one) => one.by === "script" || bundled.has(one.file));
+      .filter((one) => one.by === "script" || (one.by === "link" && bundled.has(one.file)));
     return [...asked].some((code) => {
       const own = isCalled(code) && fetched.find((one) => one.file === bare(code.url));
       if (!own) return false;
@@ -541,7 +550,7 @@ function trackCode(
     let frames = AWAIT_FRAMES;
     const look = () => {
       const all = [...asked];
-      const there = all.every((code) => code.there);
+      const there = sheets.size === 0 && all.every((code) => code.there);
       // Some it is never told of, such as a worker's.
       if (there && frames-- > 0 && isBehind()) {
         later(look);
@@ -553,12 +562,24 @@ function trackCode(
     after(RUN_FRAMES, look);
   };
 
+  /** A style sheet has loaded, or never will. */
+  const isStyled = (link: CodeElement, loaded: boolean) => {
+    const end = sheets.get(link);
+    if (!end) return;
+    sheets.delete(link);
+    if (!loaded) bundled.clear();
+    // The page's import comes right after this event, and before this one's.
+    settle();
+    after(RUN_FRAMES, end);
+  };
+
   // An element's own word, wherever it is by now. One in a shadow root is
   // not heard, and has the frames that other code has.
   const heard = (e?: unknown) => {
-    const script = (e as { target?: CodeElement } | undefined)?.target;
+    const { target: script, type } = (e ?? {}) as { target?: CodeElement; type?: string };
     if (!script || !isNaming(script)) return;
     name(script);
+    isStyled(script, type === "load");
     if (script.localName !== "script") return;
     ran.add(script);
     for (const code of asked) if (code.there && bare(code.url) === bare(script.src)) isOver(code);
@@ -568,11 +589,16 @@ function trackCode(
   // One can be taken out before it loads.
   if (doc && win.MutationObserver) {
     const observer = new win.MutationObserver((changes) => {
-      for (const { addedNodes } of changes) {
+      for (const { addedNodes, removedNodes } of changes) {
+        for (const node of Array.from(removedNodes)) isStyled(node, false);
         for (const node of Array.from(addedNodes)) {
           if (!isNaming(node)) continue;
           name(node);
-          if (isVites(node) && doc.readyState !== "loading") bundled.add(bare(node.href)!);
+          const added = doc.readyState !== "loading" ? addedByVite(node) : undefined;
+          if (added === "code") bundled.add(bare(node.href)!);
+          if (added === "style") {
+            sheets.set(node, tracker.begin(`style sheet ${bare(node.href)}`));
+          }
           if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
         }
       }
