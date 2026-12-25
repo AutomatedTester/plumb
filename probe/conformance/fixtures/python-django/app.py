@@ -1,16 +1,16 @@
 """The conformance suite's service in Python on Django: the same paths as
 every fixture (see fixtures/README.md), served through WSGI by waitress,
 which runs on Windows too, with calls made by ``requests`` and, for
-``via=http``, by ``http.client``, and queries made through Django's
+``via``, by ``http.client``, and queries made through Django's
 database connection, which is ``psycopg``. It knows nothing of Spul beyond
 the optional ``spul_probe`` module.
 """
 
 import asyncio
 import contextlib
-import http.client
 import os
 import random
+import sys
 import threading
 import time
 from urllib.parse import unquote, urlsplit
@@ -23,6 +23,10 @@ from django.db import connection
 from django.http import HttpResponse, JsonResponse
 from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
+
+sys.path.append(os.path.join(os.path.dirname(__file__), "..", "python"))
+
+import clients  # noqa: E402
 
 try:
     from spul_probe import declare, job
@@ -78,14 +82,9 @@ def text(body, status=200):
 
 
 def call(target, via):
-    if via != "http":
-        return requests.get(target, timeout=30).content
-    parts = urlsplit(target)
-    conn = http.client.HTTPConnection(parts.hostname, parts.port)
-    conn.request("GET", parts.path or "/")
-    body = conn.getresponse().read()
-    conn.close()
-    return body
+    if via:
+        return clients.get(target, via)
+    return requests.get(target, timeout=30).content
 
 
 def hello(request):
@@ -119,6 +118,11 @@ def call_view(request):
     # The URL can come in the body, so the call starts after the body is read.
     target = request.body.decode() if request.method == "POST" else request.GET.get("url", "")
     return text(call(target, request.GET.get("via")))
+
+
+def connect(request):
+    status, body = clients.connect(request.GET["host"], request.GET["port"])
+    return text(body, status=status)
 
 
 async def run_job(j, ms, fail):
@@ -177,6 +181,7 @@ urlpatterns = [
     path("now", now),
     path("random", rand),
     path("call", call_view),
+    path("connect", connect),
     path("job", queue_job),
     path("declare", declare_work),
     path("end", end_work),
