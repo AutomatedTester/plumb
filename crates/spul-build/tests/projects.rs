@@ -194,18 +194,129 @@ fn a_repository_with_no_package_at_its_root_can_have_one_below() {
 }
 
 #[test]
-fn two_packages_of_one_name_are_an_error_that_says_where() {
+fn samples_of_one_name_are_told_apart_by_their_place() {
     let t = repo(&[
+        ("package.json", r#"{"name":"app"}"#),
         ("a/package.json", r#"{"name":"app"}"#),
         ("a/package-lock.json", "{}"),
         ("b/package.json", r#"{"name":"app"}"#),
         ("b/package-lock.json", "{}"),
+    ]);
+    assert_eq!(names(t.path()), ["npm:app", "npm:app@a", "npm:app@b"]);
+    // npm refuses these itself.
+    let t = repo(&[
+        ("package.json", r#"{"workspaces":["a","b"]}"#),
+        ("a/package.json", r#"{"name":"app"}"#),
+        ("b/package.json", r#"{"name":"app"}"#),
     ]);
     let why = wrong(t.path());
     assert!(
         why.contains("two JavaScript packages are called app"),
         "{why}"
     );
+}
+
+#[test]
+fn a_manifest_that_is_not_as_it_should_be_spoils_only_its_own_package() {
+    let t = repo(&[
+        (
+            "package.json",
+            "\u{feff}{\"name\":\"\",\"scripts\":{\"//\":[\"a note\"]},\"bin\":null,\"dependencies\":null}",
+        ),
+        ("odd/package.json", r#"{"name":"odd","scripts":null}"#),
+        ("odd/yarn.lock", ""),
+        // What a generator fills in.
+        ("template/package.json", r#"{"name":{{name}}}"#),
+        ("template/yarn.lock", ""),
+        ("wrong/package.json", r#"{"name":"wrong",}"#),
+        ("wrong/yarn.lock", ""),
+    ]);
+    let names = names(t.path());
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.contains(&"npm:odd".into()) && names.contains(&"npm:wrong".into()));
+    let managers = managers();
+    for items in [
+        test(t.path(), managers.path()),
+        driver(t.path(), managers.path())
+            .build(&BuildRunParams {
+                targets: Some(vec!["npm:wrong".into()]),
+                max_bytes: None,
+            })
+            .unwrap()
+            .items,
+    ] {
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].outcome, ItemOutcome::ToolError);
+        let why = items[0].reason.as_deref().unwrap();
+        assert!(why.contains("bad ") && why.contains("wrong"), "{why}");
+    }
+}
+
+#[test]
+fn what_a_workspace_builds_is_none_of_its_packages() {
+    let cjs = r#"{"type":"commonjs"}"#;
+    let t = repo(&[
+        ("package.json", "{}"),
+        ("pnpm-workspace.yaml", "packages: ['packages/**']\n"),
+        ("packages/a/package.json", r#"{"name":"a"}"#),
+        ("packages/a/dist/cjs/package.json", cjs),
+        ("packages/a/lib/cjs/package.json", cjs),
+        (
+            "packages/a/test/app/package.json",
+            r#"{"name":"in-a-test"}"#,
+        ),
+        (
+            "packages/nameless/package.json",
+            r#"{"scripts":{"test":"node --test"}}"#,
+        ),
+    ]);
+    assert_eq!(names(t.path()), ["npm:a", "npm:nameless"]);
+}
+
+#[test]
+fn a_directory_with_a_manifest_is_part_of_the_package_it_is_in() {
+    let t = repo(&[
+        ("package.json", r#"{"name":"app"}"#),
+        ("src/esm/package.json", r#"{"type":"module"}"#),
+        ("src/esm/index.js", ""),
+        ("functions/package.json", r#"{"name":"functions"}"#),
+        ("functions/a.test.js", ""),
+        ("api/package.json", r#"{"name":"api"}"#),
+        ("api/yarn.lock", ""),
+    ]);
+    assert_eq!(
+        inputs(t.path(), "npm:app"),
+        [
+            "functions/a.test.js",
+            "functions/package.json",
+            "package.json",
+            "src/esm/index.js",
+            "src/esm/package.json",
+        ]
+    );
+}
+
+#[test]
+fn a_directory_a_manifest_takes_a_package_from_is_read() {
+    let t = repo(&[
+        (
+            "app/package.json",
+            r#"{"name":"app","dependencies":{"shared":"file:../shared","kit":"link:../kit","p":"file:../p.tgz","out":"file:../../out"}}"#,
+        ),
+        ("app/yarn.lock", ""),
+        ("shared/package.json", r#"{"name":"shared"}"#),
+        ("shared/i.js", ""),
+        ("shared/node_modules/x/index.js", ""),
+        ("p.tgz", ""),
+        ("kit/package.json", r#"{"name":"@x/kit"}"#),
+        ("kit/yarn.lock", ""),
+    ]);
+    assert_eq!(packages(t.path())[1].1, ["npm:@x/kit"]);
+    let inputs = inputs(t.path(), "npm:app");
+    for file in ["p.tgz", "shared/i.js", "shared/package.json"] {
+        assert!(inputs.iter().any(|i| i == file), "{file}: {inputs:?}");
+    }
+    assert!(!inputs.iter().any(|i| i.contains("node_modules")));
 }
 
 /// Package managers that run a script as the real ones do, and note how they

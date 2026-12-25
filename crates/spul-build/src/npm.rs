@@ -90,20 +90,25 @@ impl BuildAdapter for Npm {
         let packages = self.packages()?;
         let mut node = Command::new("node");
         node.arg("--version").current_dir(&self.root);
+        // Without node, it is these packages' scripts that cannot run: a
+        // repository's other tests still can.
         let node = crate::timing::noted(&self.commands, "node --version", &mut node, None)
-            .map_err(|e| internal(format!("cannot run node: {e}")))?;
-        let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
+            .map_or_else(
+                |_| "no node".to_string(),
+                |node| format!("node {}", String::from_utf8_lossy(&node.stdout).trim()),
+            );
+        let tree = Tree::new(&self.root, &packages);
         packages
             .iter()
             .map(|p| {
-                let (mut inputs, deps) = p.reads(&self.root, &packages)?;
+                let (mut inputs, deps) = tree.reads(p)?;
                 let shared = ROOT_INPUTS.iter().map(|f| p.project.join(f));
                 inputs.extend(shared.filter(|f| f.is_file()));
                 inputs.sort();
                 inputs.dedup();
                 Ok(Target {
                     id: format!("{PREFIX}{}", p.name),
-                    kind: if p.manifest.bin.is_some() {
+                    kind: if p.manifest.bin {
                         TargetKind::Binary
                     } else {
                         TargetKind::Library
@@ -135,7 +140,7 @@ impl BuildAdapter for Npm {
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        self.test_at(targets, None)
+        self.test_at(targets, None, &self.plan()?)
     }
 
     /// Each node's tests, with `SPUL_DEP_HASH` set to its hash.
@@ -151,8 +156,11 @@ impl BuildAdapter for Npm {
     }
 
     fn test_timed_nodes(&self, nodes: &[&[String]], hashes: &[&str]) -> Vec<Timed> {
+        // What depends on what is worked out once for them all.
+        let plan = self.plan();
         one_by_one(nodes, hashes, |targets, hash| {
-            self.test_at(targets, Some(hash))
+            let plan = plan.as_ref().map_err(Clone::clone)?;
+            self.test_at(targets, Some(hash), plan)
         })
     }
 
@@ -185,71 +193,104 @@ impl BuildAdapter for Npm {
 
 pub(crate) const PREFIX: &str = "npm:";
 
-/// The package `path` is in, the innermost of them.
-fn holding<'p>(packages: &'p [Package], path: &Path) -> Option<&'p Package> {
-    let around = packages
-        .iter()
-        .filter(|p| path.starts_with(normalize(&p.dir)));
-    around.max_by_key(|p| p.dir.components().count())
+/// The packages of a repository, to say what each reads. What is found out
+/// for one is used again for the next.
+struct Tree<'p> {
+    root: PathBuf,
+    packages: &'p [Package],
+    /// Each package's place among them, by its directory.
+    at: BTreeMap<PathBuf, usize>,
+    aliases: Aliases,
 }
 
-impl Package {
-    /// Whether `path`, in this package, is what its build writes.
-    fn writes(&self, path: &Path) -> bool {
-        let rest = path.strip_prefix(normalize(&self.dir)).ok();
+impl<'p> Tree<'p> {
+    fn new(root: &Path, packages: &'p [Package]) -> Tree<'p> {
+        let dirs = packages.iter().map(|p| normalize(&p.dir));
+        Tree {
+            root: normalize(root),
+            packages,
+            at: dirs.zip(0..).collect(),
+            aliases: Aliases::new(root),
+        }
+    }
+
+    /// The package `path` is in, the innermost of them.
+    fn holding(&self, path: &Path) -> Option<&'p Package> {
+        let at = path.ancestors().find_map(|dir| self.at.get(dir))?;
+        Some(&self.packages[*at])
+    }
+
+    /// Whether the build of `p` writes `path`.
+    fn writes(&self, p: &Package, path: &Path) -> bool {
+        let rest = path.strip_prefix(normalize(&p.dir)).ok();
         let first = rest.and_then(|rest| rest.components().next());
         first.is_some_and(|first| first.as_os_str() == "dist")
     }
 
-    /// The files of the package, and the targets among `packages` that it declares or its sources import.
-    fn reads(
-        &self,
-        root: &Path,
-        packages: &[Package],
-    ) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
-        // Those installed with it are linked to it by name. Another project's
-        // is only what its manifest says to take from a directory: any other
-        // package of that name comes from the registry.
-        let beside = packages.iter().filter(|p| p.project == self.project);
-        let mut names: BTreeSet<&str> = beside.map(|p| p.name.as_str()).collect();
-        let local = |wanted: &str| {
-            let kinds = ["file:", "link:", "portal:", "workspace:"];
-            kinds.iter().any(|kind| wanted.starts_with(kind))
-        };
-        let linked = self.manifest.declared().filter(|(_, wanted)| local(wanted));
-        let linked: BTreeSet<&str> = linked.map(|(name, _)| name).collect();
-        let all = packages.iter().map(|p| p.name.as_str());
-        names.extend(all.filter(|name| linked.contains(name)));
+    /// The files of `p`, those elsewhere in the repository that it takes by
+    /// their path, and the targets that it declares or its sources import.
+    fn reads(&self, p: &Package) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
+        // Those installed with it are linked to it by name. Any other package
+        // of a name here comes from the registry.
+        let beside = self.packages.iter().filter(|b| b.project == p.project);
+        let names: BTreeMap<&str, String> = beside
+            .filter_map(|b| Some((b.manifest.name.as_deref()?, format!("{PREFIX}{}", b.name))))
+            .collect();
 
-        // A Python project inside a package is the Python adapter's.
-        let mut files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
-        let mut deps: BTreeSet<String> = self
+        // A Python project inside a package is the Python adapter's, and a
+        // package inside it is that package's. Any other directory with a
+        // manifest, such as one that says its modules are CommonJS, is part
+        // of this one.
+        let another =
+            |path: &Path, dir: bool| dir && self.at.contains_key(normalize(path).as_path());
+        let mut files = files::walk_but(&p.dir, &["pyproject.toml"], &another)?;
+        let mut deps: BTreeSet<String> = p
             .manifest
             .declared()
-            .map(|(name, _)| name)
-            .filter(|d| names.contains(d))
-            .map(|d| format!("{PREFIX}{d}"))
+            .filter_map(|(name, _)| names.get(name).cloned())
             .collect();
-        let aliases = Aliases::new(root);
+        // What its manifest takes from a directory, whatever it is called.
+        for (_, wanted) in p.manifest.declared() {
+            let kinds = ["file:", "link:", "portal:"];
+            let Some(path) = kinds.iter().find_map(|kind| wanted.strip_prefix(kind)) else {
+                continue;
+            };
+            let path = normalize(&p.dir.join(path));
+            if !path.starts_with(&self.root) {
+                continue;
+            }
+            if let Some(at) = self.at.get(&path) {
+                deps.insert(format!("{PREFIX}{}", self.packages[*at].name));
+            } else if path.is_dir() {
+                files.extend(files::walk(&path, &[])?);
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
         let own: BTreeSet<PathBuf> = files.iter().map(|f| normalize(f)).collect();
         let mut outside = BTreeSet::new();
-        for f in files.iter().filter(|f| is_source(f)) {
+        for f in own.iter().filter(|f| is_source(f)) {
             let text = std::fs::read_to_string(f).unwrap_or_default();
-            let f = normalize(f);
-            let dir = f.parent().unwrap_or(root);
+            let dir = f.parent().unwrap_or(&self.root);
             for spec in imports(&text) {
                 // By name it is the package as built, wherever an editor is
                 // told to look for its sources.
-                if let Some(name) = package_of(&spec).filter(|n| names.contains(n)) {
-                    deps.insert(format!("{PREFIX}{name}"));
+                if let Some(id) = package_of(&spec).and_then(|name| names.get(name)) {
+                    deps.insert(id.clone());
                 }
-                let mut paths = aliases.paths(dir, &spec);
-                if spec.starts_with("..") {
-                    paths.push(normalize(&dir.join(&spec)));
+                let mut paths = self.aliases.paths(dir, &spec);
+                if spec.starts_with('.') {
+                    let path = normalize(&dir.join(bare(&spec)));
+                    // Most are of its own files, which are inputs already.
+                    let near = |path| self.holding(path).is_some_and(|of| of.dir == p.dir);
+                    if spec.starts_with("..") || !near(&path) {
+                        paths.push(path);
+                    }
                 }
+                paths.retain(|path| path.starts_with(&self.root));
                 for path in &paths {
-                    let of = holding(packages, path);
-                    if let Some(built) = of.filter(|of| of.writes(path)) {
+                    let of = self.holding(path);
+                    if let Some(built) = of.filter(|of| self.writes(of, path)) {
                         deps.insert(format!("{PREFIX}{}", built.name));
                         break;
                     }
@@ -264,13 +305,12 @@ impl Package {
         }
         // Code it takes from elsewhere in the repository by its path.
         if !outside.is_empty() {
-            let (read, imported) = closure(root, outside);
+            let (read, imported) = closure(&self.root, outside);
             files.extend(read);
-            let imported = imported.iter().map(String::as_str);
-            let imported = imported.filter(|name| names.contains(name));
-            deps.extend(imported.map(|name| format!("{PREFIX}{name}")));
+            let imported = imported.iter();
+            deps.extend(imported.filter_map(|name| names.get(name.as_str()).cloned()));
         }
-        deps.remove(&format!("{PREFIX}{}", self.name));
+        deps.remove(&format!("{PREFIX}{}", p.name));
         Ok((files, deps))
     }
 }
@@ -314,7 +354,10 @@ impl Npm {
         });
         cmd.args(["run", name]).stdin(Stdio::null());
         if p.manager == Manager::Npm && p.dir != p.project {
-            cmd.arg(format!("--workspace={}", p.name))
+            // By its place, as it can have no name.
+            let place = p.dir.strip_prefix(&p.project).unwrap_or(&p.dir);
+            let place = place.to_string_lossy().replace('\\', "/");
+            cmd.arg(format!("--workspace={place}"))
                 .current_dir(&p.project);
         } else {
             cmd.current_dir(&p.dir);
@@ -350,6 +393,9 @@ impl Npm {
     }
 }
 
+/// Every package, and all that each one's target depends on.
+type Plan = (Vec<Package>, BTreeMap<String, BTreeSet<String>>);
+
 /// How a package's build went.
 enum Build {
     Done,
@@ -370,6 +416,9 @@ impl Npm {
             .iter()
             .map(|t| {
                 let p = find(&packages, t)?;
+                if let Some(why) = &p.unreadable {
+                    return Ok(item(t, ItemOutcome::ToolError, Some(why.clone())));
+                }
                 let hash = hash(t);
                 let skipped = |why| item(t, ItemOutcome::Skipped, Some(why));
                 if !p.manifest.scripts.contains_key("build") {
@@ -387,14 +436,21 @@ impl Npm {
             .collect()
     }
 
+    fn plan(&self) -> ToolResult<Plan> {
+        let packages = self.packages()?;
+        let below = self.below(&packages)?;
+        Ok((packages, below))
+    }
+
     /// Each package's target, with every target it depends on, directly or
     /// not, by its manifest, its imports or `spul.toml`.
     fn below(&self, packages: &[Package]) -> ToolResult<BTreeMap<String, BTreeSet<String>>> {
         let config = Config::read(&self.root)?;
+        let tree = Tree::new(&self.root, packages);
         let mut direct = BTreeMap::new();
         for p in packages {
             let id = format!("{PREFIX}{}", p.name);
-            let (_, mut deps) = p.reads(&self.root, packages)?;
+            let (_, mut deps) = tree.reads(p)?;
             deps.extend(config.deps_of(&id).iter().cloned());
             direct.insert(id, deps);
         }
@@ -455,18 +511,25 @@ impl Npm {
 
     /// Runs the named targets' test scripts; with `dep_hash`, each script
     /// sees it as `SPUL_DEP_HASH`.
-    fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
-        let packages = self.packages()?;
-        let below = self.below(&packages)?;
+    fn test_at(
+        &self,
+        targets: &[String],
+        dep_hash: Option<&str>,
+        (packages, below): &Plan,
+    ) -> ToolResult<Vec<RunItem>> {
         let mut items = Vec::new();
         for t in targets {
-            let p = find(&packages, t)?;
+            let p = find(packages, t)?;
+            if let Some(why) = &p.unreadable {
+                items.push(item(t, ItemOutcome::ToolError, Some(why.clone())));
+                continue;
+            }
             let Some(script) = p.manifest.script(TEST) else {
                 continue;
             };
             // Tests import the package's build output, so build it first.
             if p.manifest.scripts.contains_key("build") {
-                if let Build::Failed(why) = self.build_package(t, p, dep_hash, &packages, &below)? {
+                if let Build::Failed(why) = self.build_package(t, p, dep_hash, packages, below)? {
                     let why = format!("build failed: {why}");
                     items.push(item(t, ItemOutcome::Fail, Some(why)));
                     continue;
@@ -702,6 +765,11 @@ pub fn imports(source: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// A specifier without what a bundler is told after it, such as Vite's `?raw`.
+pub(crate) fn bare(specifier: &str) -> &str {
+    specifier.split('?').next().unwrap_or(specifier)
 }
 
 /// The package a bare specifier names: `@scope/name` or `name`, without any

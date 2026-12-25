@@ -31,7 +31,7 @@ use spul_protocol::{
 };
 
 use crate::aliases::Aliases;
-use crate::npm::{imports, package_of, SOURCE_EXTENSIONS};
+use crate::npm::{bare, imports, package_of, SOURCE_EXTENSIONS};
 use crate::{Target, TargetKind};
 
 /// The id prefix of a snapshot's node.
@@ -270,14 +270,15 @@ pub(crate) fn closure(
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let dir = file.parent().unwrap_or(Path::new(""));
         for spec in imports(&text) {
-            let named = aliases.paths(dir, &spec);
+            let spec = bare(&spec);
+            let named = aliases.paths(dir, spec);
             if let Some(found) = named.iter().find_map(|p| resolve(p)) {
                 todo.push(found);
                 seen.extend(aliases.said_in(dir));
-            } else if let Some(name) = package_of(&spec) {
+            } else if let Some(name) = package_of(spec) {
                 packages.insert(name.to_string());
             } else if spec.starts_with('.') {
-                if let Some(found) = resolve(&dir.join(&spec)).filter(|f| f.starts_with(root)) {
+                if let Some(found) = resolve(&dir.join(spec)).filter(|f| f.starts_with(root)) {
                     todo.push(found);
                 }
             }
