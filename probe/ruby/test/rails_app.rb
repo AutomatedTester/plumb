@@ -2,7 +2,8 @@
 
 # A Rails application with a job on Solid Queue, in the database at
 # DATABASE_URL. `ruby rails_app.rb web` makes the tables, then does what it
-# reads, line by line; `ruby rails_app.rb jobs` is its bin/jobs.
+# reads, line by line; `ruby rails_app.rb jobs` is its bin/jobs, once it has
+# read a line.
 
 $stdout.sync = true
 require "rails"
@@ -70,10 +71,15 @@ when "web"
     puts "did it"
   end
 when "jobs"
-  options = { mode: ENV.fetch("MODE", "fork"), skip_recurring: true }
+  # Looks for jobs more often than it would by itself, on real time.
+  often = { "dispatchers" => [{ "polling_interval" => 0.1 }], "workers" => [{ "polling_interval" => 0.05 }] }
+  File.write(queue = App.root.join("queue.yml"), often.to_yaml)
+  options = { mode: ENV.fetch("MODE", "fork"), config_file: queue, skip_recurring: true }
   if ENV["RECURRING"]
     File.write(tasks = App.root.join("recurring.yml"), { "development" => { "note" => { "class" => "NoteJob", "schedule" => "every second" } } }.to_yaml)
     options.update(skip_recurring: false, recurring_schedule_file: tasks)
   end
+  puts "loaded"
+  $stdin.gets # Until the web server has made the tables.
   SolidQueue::Supervisor.start(**options)
 end
