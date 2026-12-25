@@ -227,7 +227,8 @@ fn a_worker_without_a_command_is_a_tool_error() {
 
 /// A service whose one worker runs `script`.
 fn python_worker(script: &str) -> (tempfile::TempDir, spul_service::Planned) {
-    let (dir, mut planned) = python_service(free_port(), None, SERVER);
+    // Only its worker is started, so nothing listens on the port.
+    let (dir, mut planned) = python_service(1, None, SERVER);
     std::fs::write(dir.path().join("worker.py"), script).unwrap();
     planned.service.workers = Some(vec![vec!["python3".into(), "worker.py".into()]]);
     (dir, planned)

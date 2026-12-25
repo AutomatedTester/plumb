@@ -55,6 +55,48 @@ type Output = Arc<Mutex<VecDeque<String>>>;
 #[derive(Debug)]
 pub struct Running {
     pub member: Member,
+    process: Process,
+}
+
+impl Running {
+    /// The process id, while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.process.child.id()
+    }
+
+    /// How the process Spul started exited, or `None` while it runs.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.process.exited()
+    }
+
+    /// If it has exited, that it did so (`when`), quoting its output.
+    pub async fn why_exited(&mut self, when: &str) -> Option<ToolError> {
+        self.process.why_exited(when).await
+    }
+
+    /// The last lines it wrote so far, stdout and stderr together.
+    pub fn output(&self) -> Vec<String> {
+        lines(&self.process.output)
+    }
+
+    /// Stops it and everything it started, and waits until they have gone.
+    pub async fn stop(mut self) -> ToolResult<()> {
+        self.process.halt().await
+    }
+
+    /// Stops it, and returns all it wrote.
+    pub async fn stop_and_output(mut self) -> Vec<String> {
+        let _ = self.process.halt().await;
+        self.process.drain().await;
+        self.output()
+    }
+}
+
+/// A command Spul started, with what it started in turn.
+#[derive(Debug)]
+pub(crate) struct Process {
+    /// What it is, for errors.
+    what: String,
     child: Child,
     /// Its process group, on Unix: the leader's pid.
     group: Option<u32>,
@@ -66,40 +108,33 @@ pub struct Running {
     readers: Vec<JoinHandle<()>>,
 }
 
-impl Running {
-    /// The process id, while it runs.
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+impl Process {
+    /// Waits up to `limit` until it exits, then ends whatever it left
+    /// running. Anything but success is a tool error that quotes its output.
+    pub(crate) async fn succeed(mut self, limit: Duration) -> ToolResult<()> {
+        let ended = timeout(limit, self.child.wait()).await;
+        let failure = match ended {
+            Ok(Ok(status)) if status.success() => None,
+            Ok(Ok(status)) => Some(format!("exited ({status})")),
+            Ok(Err(e)) => Some(format!("could not be waited for ({e})")),
+            Err(_) => Some(format!("did not end within {} s", limit.as_secs_f32())),
+        };
+        let stopped = self.halt().await;
+        self.drain().await;
+        match failure {
+            Some(what) => Err(failed(&self, &what)),
+            None => stopped,
+        }
     }
 
-    /// How the process Spul started exited, or `None` while it runs.
-    pub fn exited(&mut self) -> Option<ExitStatus> {
+    fn exited(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
 
-    /// If it has exited, that it did so (`when`), quoting its output.
-    pub async fn why_exited(&mut self, when: &str) -> Option<ToolError> {
+    async fn why_exited(&mut self, when: &str) -> Option<ToolError> {
         let status = self.exited()?;
         self.drain().await;
         Some(failed(self, &format!("exited ({status}) {when}")))
-    }
-
-    /// The last lines it wrote so far, stdout and stderr together.
-    pub fn output(&self) -> Vec<String> {
-        lines(&self.output)
-    }
-
-    /// Stops the service and everything it started, and waits until they
-    /// have gone.
-    pub async fn stop(mut self) -> ToolResult<()> {
-        self.halt().await
-    }
-
-    /// Stops the service, and returns all it wrote.
-    pub async fn stop_and_output(mut self) -> Vec<String> {
-        let _ = self.halt().await;
-        self.drain().await;
-        self.output()
     }
 
     async fn halt(&mut self) -> ToolResult<()> {
@@ -127,7 +162,7 @@ impl Running {
         self.child
             .kill()
             .await
-            .map_err(|e| ToolError::Internal(format!("cannot stop {}: {e}", self.member)))
+            .map_err(|e| ToolError::Internal(format!("cannot stop {}: {e}", self.what)))
     }
 
     /// Whether the group has a process left. Reaps the leader first: an
@@ -194,7 +229,8 @@ pub async fn start(
         )));
     }
     let member = Member::start(&planned.name);
-    let mut running = spawn(member, &service.start, &planned.dir, vars)?;
+    let process = Process::spawn(member.to_string(), &service.start, &planned.dir, vars)?;
+    let mut running = Running { member, process };
     let deadline = Instant::now() + limit;
     loop {
         if let Some(why) = running.why_exited("before it was ready").await {
@@ -205,10 +241,10 @@ pub async fn start(
             return Ok(running);
         }
         if Instant::now() >= deadline {
-            let _ = running.halt().await;
-            running.drain().await;
+            let _ = running.process.halt().await;
+            running.process.drain().await;
             return Err(failed(
-                &running,
+                &running.process,
                 &format!("was not ready within {} s", limit.as_secs_f32()),
             ));
         }
@@ -226,93 +262,98 @@ pub fn start_worker(
     let member = Member::worker(&planned.name, worker);
     let command = planned.workers().get(worker);
     let command = command.map(Vec::as_slice).unwrap_or_default();
-    spawn(member, command, &planned.dir, vars)
+    let process = Process::spawn(member.to_string(), command, &planned.dir, vars)?;
+    Ok(Running { member, process })
 }
 
-/// Starts one command in `dir`.
-fn spawn(
-    member: Member,
-    command: &[String],
-    dir: &Path,
-    vars: &BTreeMap<String, String>,
-) -> ToolResult<Running> {
-    let (program, args) = command
-        .split_first()
-        .ok_or_else(|| ToolError::Internal(format!("{member} has no command")))?;
-    let mut command = if cfg!(windows) {
-        let path = vars
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
-        let path = path.map_or_else(|| std::env::var_os("PATH"), |(_, p)| Some(p.into()));
-        Command::new(on_windows(program, dir, path.as_deref()))
-    } else {
-        Command::new(program)
-    };
-    command
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (name, _) in std::env::vars_os() {
-        let name = name.to_string_lossy();
-        if is_withheld(&name) {
-            command.env_remove(name.as_ref());
-        }
-    }
-    command.envs(vars);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command.spawn().map_err(|e| {
-        ToolError::Internal(format!(
-            "cannot start {member} ({program} in {}): {e}",
-            dir.display()
-        ))
-    })?;
-    #[cfg(windows)]
-    let family = child
-        .raw_handle()
-        .and_then(|process| match spul_process::Family::of(process) {
-            Ok(family) => Some(family),
-            Err(e) => {
-                if matches!(child.try_wait(), Ok(None)) {
-                    eprintln!(
-                        "spul: cannot hold {member} and what it starts together, \
-                         so stopping it may leave some of that running: {e}"
-                    );
-                }
-                None
+impl Process {
+    /// Starts a command in `dir`, with `vars` added to Spul's own environment
+    /// less what [`is_withheld`]. `what` names it in errors.
+    pub(crate) fn spawn(
+        what: String,
+        command: &[String],
+        dir: &Path,
+        vars: &BTreeMap<String, String>,
+    ) -> ToolResult<Process> {
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| ToolError::Internal(format!("{what} has no command")))?;
+        let mut command = if cfg!(windows) {
+            let path = vars
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"));
+            let path = path.map_or_else(|| std::env::var_os("PATH"), |(_, p)| Some(p.into()));
+            Command::new(on_windows(program, dir, path.as_deref()))
+        } else {
+            Command::new(program)
+        };
+        command
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy();
+            if is_withheld(&name) {
+                command.env_remove(name.as_ref());
             }
-        });
-    let output: Output = Arc::new(Mutex::new(VecDeque::new()));
-    let mut readers = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        readers.push(keep(out, output.clone()));
-    }
-    if let Some(err) = child.stderr.take() {
-        readers.push(keep(err, output.clone()));
-    }
-    let group = if cfg!(unix) { child.id() } else { None };
-    Ok(Running {
-        member,
-        child,
-        group,
+        }
+        command.envs(vars);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|e| {
+            ToolError::Internal(format!(
+                "cannot start {what} ({program} in {}): {e}",
+                dir.display()
+            ))
+        })?;
         #[cfg(windows)]
-        family,
-        output,
-        readers,
-    })
+        let family =
+            child
+                .raw_handle()
+                .and_then(|process| match spul_process::Family::of(process) {
+                    Ok(family) => Some(family),
+                    Err(e) => {
+                        if matches!(child.try_wait(), Ok(None)) {
+                            eprintln!(
+                                "spul: cannot hold {what} and what it starts together, \
+                         so stopping it may leave some of that running: {e}"
+                            );
+                        }
+                        None
+                    }
+                });
+        let output: Output = Arc::new(Mutex::new(VecDeque::new()));
+        let mut readers = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            readers.push(keep(out, output.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            readers.push(keep(err, output.clone()));
+        }
+        let group = if cfg!(unix) { child.id() } else { None };
+        Ok(Process {
+            what,
+            child,
+            group,
+            #[cfg(windows)]
+            family,
+            output,
+            readers,
+        })
+    }
 }
 
-fn failed(running: &Running, what: &str) -> ToolError {
-    let lines = running.output();
+fn failed(process: &Process, what: &str) -> ToolError {
+    let lines = lines(&process.output);
     let tail = if lines.is_empty() {
         "(no output)".to_string()
     } else {
         lines.join("\n")
     };
-    ToolError::Internal(format!("{} {what}; its output:\n{tail}", running.member))
+    ToolError::Internal(format!("{} {what}; its output:\n{tail}", process.what))
 }
 
 /// Reads a stream to its end, keeping its last lines, whatever bytes they
