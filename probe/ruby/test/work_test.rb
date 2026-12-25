@@ -22,6 +22,21 @@ class WorkTest < Minitest::Test
     refute ran
   end
 
+  # Ruby lets an interrupt in while it asks a class for its hash, as it does to
+  # build `{ Object => :never }`.
+  def test_a_thread_interrupted_as_its_work_ends_leaves_none_behind
+    work = SpulProbe::Work.new([]) {}
+    interrupt = TracePoint.new(:c_call) { |call| raise Stop if call.method_id == :hash }
+    begin
+      work.during("message", "query") { interrupt.enable(target_thread: Thread.current) }
+    rescue Stop
+      nil
+    ensure
+      interrupt.disable
+    end
+    assert_empty work.items
+  end
+
   def test_an_interrupt_ends_what_the_work_does
     seen = []
     work = SpulProbe::Work.new([]) { seen << work.items.map { |i| i[:id] } }
