@@ -162,8 +162,10 @@ env = ["SPUL_BROWSER", "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER"]
 env = ["SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES", "SPUL_REDIS_SERVER", "SPUL_REQUIRE_REDIS"]
 
 # Its component tests mount the samples of spul-build's, and its Ruby test
-# loads the probe into a service.
+# loads the probe into a service. Its slice tests start services with the
+# built Node.js probe.
 [build.targets."cargo:spul-engine"]
+deps = ["npm:@spul/probe-node"]
 inputs = ["crates/spul-build/tests/samples", "probe/ruby/lib"]
 env = [
   "SPUL_RUBY", "SPUL_REQUIRE_RUBY",
