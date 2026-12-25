@@ -9,95 +9,89 @@ require_relative "postgres_server"
 require_relative "../lib/spul_probe/connection"
 
 class TrialTest < Minitest::Test
-  def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-
-  def pair
-    server = TCPServer.new("127.0.0.1", 0)
-    mine = TCPSocket.new("127.0.0.1", server.addr[1], connect_timeout: 5)
-    theirs = server.accept
-    yield mine, theirs
-  ensure
-    [mine, theirs, server].compact.each(&:close)
-  end
-
-  def test_sockets
-    parts = { "two bytes" => ["\x81\x00".b], "two bytes and none" => ["\x81\x00".b, ""], "none and two bytes" => ["", "\x81\x00".b],
-              "two and one" => ["\x81\x01".b, "x"], "none" => [""] }
-    parts.each do |what, args|
-      %i[main thread].each do |writer|
-        %i[wait read].each do |reader|
-          pair do |mine, theirs|
-            began = now
-            write = -> { theirs.write(*args) }
-            thread = writer == :thread ? Thread.new(&write) : write.call
-            got = begin
-              Timeout.timeout(3) do
-                ready = reader == :wait ? mine.wait_readable(2) : :none
-                ready ? mine.readpartial(100) : "not readable; then #{mine.read_nonblock(100, exception: false).inspect}"
-              end
-            rescue Timeout::Error, IOError, SystemCallError => e
-              e.class
-            end
-            thread.join if thread.is_a?(Thread)
-            puts "TRIAL socket #{what}, #{writer} writes, #{reader}: #{got.inspect} in #{(now - began).round(3)}"
-          end
-        end
-      end
-    end
-  end
-
-  def test_connection
-    [0, 1, 0, 0, 2].each_slice(1).to_a.push([0, 0, 1], [1, 0, 1]).each do |lengths|
-      %i[main thread].each do |writer|
-        [false, true].each do |small|
-        server = TCPServer.new("127.0.0.1", 0)
-        server.setsockopt(:SOCKET, :RCVBUF, 4096) if small
-        opening = Thread.new { SpulProbe::Connection.open("ws://127.0.0.1:#{server.addr[1]}/", 2) }
-        peer = server.accept
-        peer.gets("\r\n\r\n")
-        peer.write("HTTP/1.1 101 Switching Protocols\r\n\r\n")
-        connection = opening.value
-        got = lengths.map do |length|
-          write = -> { peer.write([0x81, length].pack("CC"), "x" * length) }
-          writer == :thread ? Thread.new(&write) : write.call
-          connection.receive
-        rescue SpulProbe::Connection::Closed => e
-          "#{e.message}, buffer #{connection.instance_variable_get(:@buffer).inspect}"
-        end
-        puts "TRIAL connection #{lengths}, small buffer #{small}, #{writer} writes: #{got.inspect}"
+  # Work#during as it is, noting each step it takes.
+  STEPS = <<~'RUBY'
+    class SpulProbe::Work
+      STEPS = []
+      def during(kind, id, **rest)
+        finish = nil
+        STEPS.clear
+        STEPS << :begin
+        SpulProbe::Work.uninterrupted { STEPS << :adding; finish = add(kind, id, **rest); STEPS << :added }
+        STEPS << :yield
+        yield
+      rescue Exception => e
+        STEPS << [:raised, e.class, e.backtrace&.first(3)]
+        raise
       ensure
-        [peer, server].compact.each(&:close)
+        STEPS << [:ensure, finish.nil?]
+        finish&.call
+        STEPS << :finished
       end
+      def add(kind, id, detail: nil, periodic: nil, queued: nil, trace_id: nil)
+        item = { kind:, id:, detail:, periodic:, queued:, trace_id: }.compact.freeze
+        key = Object.new
+        SpulProbe::Work.uninterrupted do
+          @lock.synchronize { @items[key] = item }
+          STEPS << :inserted
+          @changed.call
+          STEPS << :told
+        end
+        lambda do
+          STEPS << :called
+          SpulProbe::Work.uninterrupted do
+            STEPS << :masked
+            gone = @lock.synchronize { @items.delete(key) }
+            STEPS << [:deleted, !gone.nil?]
+            @changed.call if gone
+          end
+          nil
+        end
+      end
+    end
+  RUBY
+
+  LOOP = <<~'RUBY'
+    work = SpulProbe::Service.current.work
+    leaks = n = 0
+    log = []
+    stop = false
+    Thread.new { $stdin.gets; stop = true }
+    until stop
+      n += 1
+      begin
+        Timeout.timeout(0.001 + (n % 13) * 0.001) { loop { act.call } }
+      rescue Timeout::Error, StandardError => e
+        left = work.items
+        if left.any?
+          leaks += 1
+          log << "LEAK #{n}: #{left.size} left, connected #{SpulProbe.connected?}, #{e.class} from #{e.cause.class} at #{(e.cause || e).backtrace.first(14).join(" < ")}, steps #{SpulProbe::Work::STEPS.inspect if defined?(SpulProbe::Work::STEPS)}"
+          work.instance_variable_get(:@items).clear
+        end
+        after.call
+      end
+    end
+    log.first(5).each { |l| puts l }
+    puts "#{leaks} leaks in #{n} rounds", "done"
+  RUBY
+
+  def interrupted(name, script, seconds: 25, env: {})
+    FakeDaemon.run("$VERBOSE = nil\nrequire 'timeout'\n#{script}\n#{LOOP}", env:) do |daemon, _|
+      sleep seconds
+      daemon.go_on
+      until (line = daemon.line(60)) == "done" || line.nil?
+        puts "TRIAL #{name}: #{line}"
       end
     end
   end
 
-  def test_interrupted
-    skip PostgresServer.missing if PostgresServer.missing
-    out = FakeDaemon.run(<<~'RUBY', env: { "DATABASE_URL" => PostgresServer.url }) { |daemon, _| sleep 0.1 until daemon.line(60) == "done" }
-      require "pg"
-      require "timeout"
-      db = PG.connect(ENV["DATABASE_URL"])
-      work = SpulProbe::Service.current.work
-      leaks = 0
-      log = []
-      300.times do |i|
-        seen = nil
-        begin
-          Timeout.timeout(0.01) { loop { db.exec("SELECT 1") } }
-        rescue Timeout::Error, PG::Error => e
-          seen = e
-          left = work.items
-          log << "#{i} after #{e.class} #{e.message.inspect}: #{left} at #{e.backtrace.first(14).join(" < ")}" if left.any?
-          db.reset
-        end
-        leaks += 1 if work.items.any?
-        work.instance_variable_get(:@items).clear
-      end
-      $stderr.puts "TRIAL leaks #{leaks} of 300", log.first(4).map { |l| "TRIAL #{l}" }
-      File.write(ENV.fetch("TRIAL_OUT", "trial.out"), ["TRIAL leaks #{leaks} of 300", *log.first(4)].join("\n"))
-      puts "done"
-    RUBY
-    puts out, File.read("trial.out")
-  end
+  DB = "require 'pg'\ndb = PG.connect(ENV['DATABASE_URL'])\nact = -> { db.exec('SELECT 1') }\nafter = -> { db.reset }"
+  NAP = "act = -> { SpulProbe::Service.current.work.during('message', 'nap') { sleep 0.0005 } }\nafter = -> {}"
+  BUSY = "act = -> { SpulProbe::Service.current.work.during('message', 'busy') { 200.times { rand } } }\nafter = -> {}"
+
+  def test_nap = interrupted("nap", NAP)
+  def test_busy = interrupted("busy", BUSY)
+  def test_nap_steps = interrupted("nap, steps", "#{STEPS}\n#{NAP}")
+  def test_database = interrupted("database", DB, env: { "DATABASE_URL" => PostgresServer.url })
+  def test_database_steps = interrupted("database, steps", "#{STEPS}\n#{DB}", seconds: 60, env: { "DATABASE_URL" => PostgresServer.url })
 end
