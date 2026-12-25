@@ -19,3 +19,9 @@ jobs:
       - uses: actions/checkout@v4
       - shell: bash
         run: SPUL_POSTGRES_BIN="$PGBIN" node pgtry.mjs 0 0
+      - if: always()
+        shell: bash
+        run: npm ci >/dev/null && cd examples/checkout && SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN" node --test --test-force-exit test/postgres.test.ts
+      - if: always()
+        shell: bash
+        run: cd examples/checkout && git show HEAD:pg-before.ts > scripts/postgres.ts && SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN" node --test --test-force-exit test/postgres.test.ts || true

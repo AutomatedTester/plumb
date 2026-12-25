@@ -70,10 +70,50 @@ function start(bin: string, data: string, log: string, options: string): void {
   if (status !== 0) throw new Error(`Postgres did not start; its log:\n${existsSync(log) ? readFileSync(log, "utf8") : "(none)"}`);
 }
 
-/** Deletes a server's directory. On Windows its last processes can hold files
- * there for a moment after it has stopped. */
-function remove(dir: string): void {
-  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+/** The process id of the server of the cluster in `data`, while it runs. */
+function serverId(data: string): number | undefined {
+  const lock = join(data, "postmaster.pid");
+  return existsSync(lock) ? Number(readFileSync(lock, "utf8").split("\n")[0]) : undefined;
+}
+
+/** Stops the server `pid` of the cluster in `data`. `pg_ctl` can fail to, as
+ * on a machine too busy to hear its signal, and then it is killed: a server
+ * left running would keep its directory from being deleted. */
+function end(bin: string, data: string, pid: number | undefined): void {
+  const args = ["--pgdata", data, "--mode", "immediate", "--wait", "stop"];
+  const { error, status, stderr } = spawnSync(join(bin, "pg_ctl"), args, { encoding: "utf8" });
+  if (status === 0 || pid === undefined) return;
+  console.warn(`killing the Postgres server ${pid}, as pg_ctl did not stop it: ${error?.message ?? stderr.trim()}`);
+  if (windows) {
+    // Only if it is still Postgres: the id can be another process's by now.
+    spawnSync("taskkill", ["/T", "/F", "/FI", "IMAGENAME eq postgres.exe", "/PID", String(pid)]);
+    return;
+  }
+  const named = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).stdout ?? "";
+  // Its other processes end once they see that it has.
+  if (named.trim().endsWith("postgres")) process.kill(pid, "SIGKILL");
+}
+
+function runs(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
+
+/** Deletes the directory of the server `pid`. On Windows its last processes
+ * can hold files there for a moment after it has stopped, and so can programs
+ * that are not ours, such as a virus scanner. Those can take longer than is
+ * worth waiting for, and say nothing about what was tested, so what they hold
+ * is left in the system's temporary directory. */
+function remove(dir: string, pid: number | undefined): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (!windows || (pid !== undefined && runs(pid))) throw error;
+    console.warn(`left ${dir} behind, as another program holds it: ${(error as Error).message}`);
+  }
 }
 
 /** Starts a fresh server. Stop it when done; it is deleted with its data. */
@@ -89,10 +129,12 @@ export async function startPostgres(bin: string): Promise<Postgres> {
     start(bin, data, join(dir, "log"), options);
   } catch (error) {
     // A server that started but did not answer in time is stopped too.
-    spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
-    remove(dir);
+    const pid = serverId(data);
+    end(bin, data, pid);
+    remove(dir, pid);
     throw error;
   }
+  const pid = serverId(data);
   const url = (database: string) => `postgres://postgres@127.0.0.1:${port}/${database}`;
   const psql = (database: string, args: string[]) =>
     run(join(bin, "psql"), ["--no-psqlrc", "--quiet", "--set", "ON_ERROR_STOP=1", "--dbname", url(database), ...args]);
@@ -109,11 +151,8 @@ export async function startPostgres(bin: string): Promise<Postgres> {
     stop() {
       if (stopped) return;
       stopped = true;
-      try {
-        run(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
-      } finally {
-        remove(dir);
-      }
+      end(bin, data, pid);
+      remove(dir, pid);
     },
   };
 }
