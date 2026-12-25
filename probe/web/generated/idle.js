@@ -27,6 +27,7 @@ var __spulIdle = (() => {
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     MOVING_MS: () => MOVING_MS,
+    PRELOAD_FRAMES: () => PRELOAD_FRAMES,
     RUN_FRAMES: () => RUN_FRAMES,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
@@ -254,6 +255,7 @@ var __spulIdle = (() => {
   }
   var RUN_FRAMES = 2;
   var AWAIT_FRAMES = 30;
+  var PRELOAD_FRAMES = 300;
   var IMPORT = "import ";
   function addedByVite(e) {
     if (e.localName !== "link" || e.crossOrigin !== "anonymous") return void 0;
@@ -363,6 +365,31 @@ var __spulIdle = (() => {
       };
       after(RUN_FRAMES, look);
     };
+    const heardOf = /* @__PURE__ */ new WeakSet();
+    const preloads = /* @__PURE__ */ new Map();
+    const isPreloaded = (link) => {
+      heardOf.add(link);
+      preloads.get(link)?.();
+      preloads.delete(link);
+    };
+    const awaitPreloads = () => {
+      const links = doc?.querySelectorAll?.(
+        ":is(link[rel=modulepreload], link[rel=preload][as=script]):not([href=''])"
+      );
+      for (const link of Array.from(links ?? [])) {
+        const applies = (!link.media || win.matchMedia?.(link.media).matches !== false) && (!link.type || /(java|ecma)script/i.test(link.type));
+        if (heardOf.has(link) || !bare(link.href) || !applies) continue;
+        preloads.set(link, tracker.begin(`preload GET ${bare(link.href)}`));
+        after(PRELOAD_FRAMES, () => isPreloaded(link));
+      }
+    };
+    win.addEventListener(
+      "load",
+      (e) => {
+        if (doc && e?.target === doc) awaitPreloads();
+      },
+      { capture: true }
+    );
     const isStyled = (link, loaded) => {
       const end = sheets.get(link);
       if (!end) return;
@@ -375,6 +402,7 @@ var __spulIdle = (() => {
       const { target: script, type } = e ?? {};
       if (!script || !isNaming(script)) return;
       name(script);
+      isPreloaded(script);
       isStyled(script, type === "load");
       if (script.localName !== "script") return;
       ran.add(script);
@@ -385,7 +413,10 @@ var __spulIdle = (() => {
     if (doc && win.MutationObserver) {
       const observer = new win.MutationObserver((changes) => {
         for (const { addedNodes, removedNodes } of changes) {
-          for (const node of Array.from(removedNodes)) isStyled(node, false);
+          for (const node of Array.from(removedNodes)) {
+            isPreloaded(node);
+            isStyled(node, false);
+          }
           for (const node of Array.from(addedNodes)) {
             if (!isNaming(node)) continue;
             name(node);
