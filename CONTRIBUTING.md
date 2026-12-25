@@ -51,9 +51,22 @@ the way Python projects are built, with no `package.json`: a virtual
 environment at `.venv` in the project (`SPUL_PYTHON` picks the interpreter
 that creates it), `pip install -e '.[test]'` (only the requirements, for a
 project with no `[build-system]`), and its tests run with pytest, which is
-installed there when the project does not require it. `spul test`
+installed there when the project does not require it. A Django project, with
+`manage.py` beside its `pyproject.toml`, that does not require pytest runs
+`manage.py test` instead, with its own test runner. `spul test`
 runs them too, except with `--affected`, or with a `--filter` that names what
 to keep.
+
+A JavaScript project is the repository's root, when it has a `package.json`,
+and any directory below with a `package.json` and a lockfile of its own, but
+not under `fixtures`, `__fixtures__` or `testdata`. It is one package, or the
+packages its workspaces list (`workspaces` in `package.json`, or `packages`
+in `pnpm-workspace.yaml`); the root of a workspace is one of them only when
+it lists `.`. Its scripts run with the package manager that `packageManager`
+names, or else the one whose lockfile it has: `build`, then `test` (or
+`test:unit`), and `typecheck` (or `type-check` or `check-types`). Projects
+below the root that share a name with another are called by their place too, as
+`npm:app@examples/one`.
 
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
