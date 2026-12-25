@@ -35,16 +35,11 @@ def _instrument_backend(probe, Backend):
         _jobs.Job(probe, task.queue_name, task.name, str(result.id)).queued(due)
 
     def once_committed(result):
-        from django.db import router, transaction
+        from django.db import router
 
         from django_tasks_db.models import DBTaskResult
 
-        report = functools.partial(queued, result)
-        try:
-            transaction.on_commit(report, using=router.db_for_write(DBTaskResult), robust=True)
-        except transaction.TransactionManagementError:
-            # The application commits by hand, which nothing tells of.
-            report()
+        _db.once_committed(functools.partial(queued, result), django=router.db_for_write(DBTaskResult))
 
     def enqueue_(self, task, args, kwargs):
         result = enqueue(self, task, args, kwargs)

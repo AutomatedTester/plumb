@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 
-from . import _clock, _db, _django_tasks, _http, _jobs, _servers, _ws
+from . import _clock, _db, _django_tasks, _http, _jobs, _procrastinate, _servers, _ws
 
 PROBE_NAME = "spul-probe-python"
 PROBE_VERSION = "0.1.0"
@@ -256,6 +256,14 @@ class _Delegate:
         if current is not None:
             current.record(body, t)
 
+    def escaped(self, api, detail=None):
+        if current is not None:
+            current.escaped(api, detail)
+
+    @property
+    def clock(self):
+        return current.clock if current is not None else None
+
     def now(self):
         return current.now() if current is not None else time.perf_counter() * 1000.0
 
@@ -273,6 +281,7 @@ def _install(probe):
     _db.instrument_asyncpg(delegate)
     _db.instrument_psycopg(delegate)
     _django_tasks.instrument(delegate)
+    _procrastinate.instrument(delegate)
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(before=_count_fork, after_in_child=_after_fork)
 
