@@ -755,6 +755,31 @@ async fn reordered_answers_go_out_one_by_one_in_an_order_the_seed_draws() {
 }
 
 #[tokio::test]
+async fn a_reorder_with_its_window_full_goes_before_one_that_is_short() {
+    let on = |url: &str| json!({"kind": "reorder", "window": 2, "match": {"url": url}});
+    let (gate, steps, _) = faulty(json!([on("*/a*"), on("*/b*")])).await;
+    let mut tasks = Vec::new();
+    for path in ["/a1", "/b1", "/b2"] {
+        tasks.push(held(&gate, path).await);
+    }
+    let mut changes = gate.changes();
+    for (left, short) in [(2, false), (1, false), (0, true)] {
+        assert_eq!(gate.reorder_short(), short, "{left} left after it");
+        assert!(gate.release_reordered());
+        while gate.open_calls().len() > left {
+            changes.changed().await.unwrap();
+        }
+    }
+    assert!(!gate.reorder_short());
+    for task in tasks {
+        assert!(!task.await.unwrap().is_empty());
+    }
+    let steps = steps.lock().unwrap();
+    let last = steps.last().unwrap();
+    assert!(last.url.ends_with("/a1"), "{}", last.url);
+}
+
+#[tokio::test]
 async fn a_faulted_call_is_never_taped() {
     let (port, _) = service("{}").await;
     let live = Service {

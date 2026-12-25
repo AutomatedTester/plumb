@@ -362,6 +362,22 @@ impl State {
         }
     }
 
+    /// The `reorder` whose answers go next, by its index, and all it holds:
+    /// the first whose window is full, or else the first that holds any.
+    fn turns(&self) -> Option<(usize, Vec<u64>)> {
+        let mut turns = BTreeMap::<usize, Vec<u64>>::new();
+        for (id, call) in &self.open {
+            if let Some(Held::Turn(index)) = call.held {
+                turns.entry(index).or_default().push(*id);
+            }
+        }
+        let full = turns
+            .iter()
+            .find(|(index, held)| held.len() >= self.faults.window(**index));
+        let next = *full.or_else(|| turns.iter().next())?.0;
+        turns.remove_entry(&next)
+    }
+
     /// The held calls that wait for the clock, soonest first. Those due
     /// together go by what they asked, not by which happened to come first.
     fn waiting(&self) -> Vec<(f64, &str, u64)> {
@@ -671,9 +687,25 @@ impl ServiceGate {
         true
     }
 
+    /// Whether the next answer [`Self::release_reordered`] would let go is
+    /// one of fewer than its `reorder` holds at once. Any more that come
+    /// first change the order.
+    pub fn reorder_short(&self) -> bool {
+        let state = self.shared.lock();
+        if state
+            .releasing
+            .iter()
+            .any(|id| state.holding.contains_key(id))
+        {
+            return false;
+        }
+        let turns = state.turns();
+        turns.is_some_and(|(index, held)| held.len() < state.faults.window(index))
+    }
+
     /// Lets the next answer a `reorder` holds go, if there is one. Call it
-    /// once the world has otherwise settled: of each `reorder` in turn, up
-    /// to its window go, in an order drawn from the seed. Which go first is
+    /// once the world has otherwise settled: of each `reorder` in turn, those
+    /// with a full window first, up to its window go, in an order drawn from the seed. Which go first is
     /// drawn too, never which came first.
     pub fn release_reordered(&self) -> bool {
         let seed = self.shared.options.world.seed.unwrap_or(0);
@@ -686,17 +718,10 @@ impl ServiceGate {
                 }
                 continue;
             }
-            let turns = state.open.iter().filter_map(|(id, call)| match call.held {
-                Some(Held::Turn(index)) => Some((index, *id)),
-                _ => None,
-            });
-            let turns: Vec<_> = turns.collect();
-            let Some(index) = turns.iter().map(|(index, _)| *index).min() else {
+            let Some((index, mut batch)) = state.turns() else {
                 return false;
             };
-            let its = turns.iter().filter(|(i, _)| *i == index);
             let window = state.faults.window(index);
-            let mut batch: Vec<u64> = its.map(|(_, id)| *id).collect();
             let round = state.rounds;
             state.rounds += 1;
             batch.sort_by_cached_key(|id| {
