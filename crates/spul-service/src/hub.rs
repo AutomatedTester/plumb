@@ -587,7 +587,7 @@ impl Hub {
             session: session.clone(),
             clock: s.clock.clock,
             now_ms: s.clock.now_ms,
-            seed: s.clock.seed,
+            seed: seed_for(s.clock.seed, member.worker),
             periodic: s.services[&service].periodic.clone(),
         };
         Ok((
@@ -692,6 +692,16 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+/// The seed one process of a service draws its random numbers from. Its
+/// workers each have their own: with the same one, a worker would make the
+/// ids that the service's start makes.
+fn seed_for(world: u32, worker: Option<usize>) -> u32 {
+    // An odd number, so that no two workers share a seed.
+    const APART: u32 = 0x9E37_79B9;
+    let nth = worker.map_or(0, |worker| worker as u32 + 1);
+    world.wrapping_add(nth.wrapping_mul(APART))
 }
 
 async fn next_text<S>(source: &mut S) -> Option<String>
