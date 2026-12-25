@@ -13,13 +13,13 @@ class CodeForm(forms.Form):
         widget=forms.TextInput(attrs={"autocomplete": "off", "autocapitalize": "characters", "spellcheck": "false"}),
     )
 
-    def __init__(self, *args, basket, **kwargs):
+    def __init__(self, *args, subtotal, **kwargs):
         super().__init__(*args, **kwargs)
-        self.basket = basket
+        self.subtotal = subtotal
 
     def clean_code(self):
         code = self.cleaned_data["code"].upper()
-        if problem := problem_with(code, self.basket.subtotal()):
+        if problem := problem_with(code, self.subtotal):
             raise forms.ValidationError(problem)
         return code
 

@@ -1,6 +1,6 @@
 """The basket of a browser, whose session holds its id."""
 
-from .models import Basket
+from .models import Basket, BasketPaid
 
 KEY = "basket"
 
@@ -19,9 +19,18 @@ def current_basket(request):
 
 
 def start_basket(request):
-    """The browser's basket, or a new one."""
-    basket = current_basket(request)
-    if not basket:
-        basket = Basket.objects.create()
-        request.session[KEY] = str(basket.pk)
+    basket = Basket.objects.create()
+    request.session[KEY] = str(basket.pk)
     return basket
+
+
+def add_to_basket(request, product, quantity):
+    """Adds to the browser's basket, or to a new one."""
+    basket = current_basket(request) or start_basket(request)
+    try:
+        basket.add(product, quantity)
+    except BasketPaid:
+        # Just now, in another tab.
+        start_basket(request).add(product, quantity)
+    # It is kept from now on, not from when it was started.
+    request.session.modified = True

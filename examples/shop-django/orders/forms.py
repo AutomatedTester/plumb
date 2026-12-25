@@ -32,6 +32,8 @@ class CheckoutForm(forms.Form):
         },
         widget=forms.TextInput(attrs={"autocomplete": "postal-code"}),
     )
+    # What the page said Pay would charge.
+    total = forms.IntegerField(required=False, widget=forms.HiddenInput)
     card = CardField(
         label="Saved cards",
         queryset=Card.objects.none(),

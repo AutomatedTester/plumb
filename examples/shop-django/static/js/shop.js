@@ -19,7 +19,16 @@ document.addEventListener("click", ({ target }) => {
   if (target.closest("[data-reload]")) location.reload();
 });
 
-// The basket changes in place. When that fails, nothing on it has changed.
+// The basket changes in place. Where the button that was pressed goes with
+// what it changed, whoever uses the keyboard carries on from the top.
+document.addEventListener("htmx:afterSettle", () => {
+  if (document.activeElement !== document.body) return;
+  const heading = document.querySelector("h1");
+  heading.tabIndex = -1;
+  heading.focus();
+});
+
+// When a change fails, nothing on the basket has changed.
 const problem = () => document.getElementById("problem");
 document.addEventListener("htmx:beforeRequest", () => {
   problem().hidden = true;

@@ -29,7 +29,8 @@
         {% for line in lines %}<li>{{ line }}</li>{% endfor %}
       </ul>
       {% include "basket/summary.html" %}
-      <button data-busy="Paying…">Pay {{ quote.total|pounds }}</button>
+      <input type="hidden" name="total" value="{{ quote.total }}">
+      <button data-busy="Paying…" autocomplete="off">Pay {{ quote.total|pounds }}</button>
     </aside>
   </form>
 {% endblock %}

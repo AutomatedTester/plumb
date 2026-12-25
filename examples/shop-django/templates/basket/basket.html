@@ -5,7 +5,7 @@
   <h1>Basket</h1>
   {% partialdef contents inline %}
     {% if request.htmx %}{% include "basket/count.html" %}{% endif %}
-    <div id="basket" class="columns" hx-target="this" hx-swap="outerHTML" hx-disabled-elt="find button, find input" hx-sync="this:drop">
+    <div id="basket" class="columns" hx-target="this" hx-swap="outerHTML" hx-sync="this:drop">
       {% if not lines %}
         <div>
           <p>Your basket is empty.</p>
@@ -34,13 +34,13 @@
             <form method="post" action="{% url 'basket:remove-code' %}" hx-post="{% url 'basket:remove-code' %}" class="code">
               {% csrf_token %}
               <p>{% if problem %}{{ problem }}{% else %}{{ basket.code }} applied.{% endif %}</p>
-              <button class="quiet">Remove {{ basket.code }}</button>
+              <button id="remove-code" class="quiet">Remove {{ basket.code }}</button>
             </form>
           {% else %}
-            <form method="post" action="{% url 'basket:apply-code' %}" hx-post="{% url 'basket:apply-code' %}" novalidate class="code">
+            <form method="post" action="{% url 'basket:basket' %}" hx-post="{% url 'basket:basket' %}" novalidate class="code">
               {% csrf_token %}
               {{ form.code.as_field_group }}
-              <button class="quiet">Apply</button>
+              <button id="apply-code" class="quiet">Apply</button>
             </form>
           {% endif %}
           <a class="button" href="{% url 'orders:checkout' %}">Check out</a>

@@ -85,6 +85,7 @@ class BasketPageTests(TestCase):
     def test_the_browser_keeps_no_copy_of_a_page_to_go_back_to(self):
         for page in ("/", "/products/enamel-mug", "/basket"):
             self.assertIn("no-store", self.client.get(page)["Cache-Control"])
+        self.assertNotIn("Cache-Control", self.client.post("/products/enamel-mug", {"quantity": ""}))
 
     def test_what_is_added_as_the_basket_is_paid_for_goes_into_the_next(self):
         self.add("enamel-mug")

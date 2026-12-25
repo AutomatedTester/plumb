@@ -2,8 +2,8 @@ from django.contrib import messages
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_safe
 
-from basket import session
 from basket.models import MOST_OF_ONE, TooMany
+from basket.session import add_to_basket
 
 from .forms import AddToBasketForm
 from .models import Product
@@ -11,7 +11,8 @@ from .models import Product
 
 @require_safe
 def catalogue(request):
-    words = request.GET.get("q", "").strip()
+    # No text in Postgres holds a NUL.
+    words = request.GET.get("q", "").replace("\0", "").strip()
     return render(request, "catalogue/catalogue.html", {"words": words, "products": Product.objects.search(words)})
 
 
@@ -22,7 +23,7 @@ def product(request, slug):
     if form.is_valid():
         quantity = form.cleaned_data["quantity"]
         try:
-            session.start_basket(request).add(product, quantity)
+            add_to_basket(request, product, quantity)
         except TooMany:
             form.add_error("quantity", f"A basket holds {MOST_OF_ONE} of each product, and that would be more.")
         else:

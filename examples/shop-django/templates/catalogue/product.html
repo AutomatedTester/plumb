@@ -11,7 +11,7 @@
       <form method="post" novalidate class="add">
         {% csrf_token %}
         {{ form.quantity.as_field_group }}
-        <button data-busy="Adding…">Add to basket</button>
+        <button data-busy="Adding…" autocomplete="off">Add to basket</button>
       </form>
     </div>
   </article>
