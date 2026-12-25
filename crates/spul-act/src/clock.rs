@@ -1261,8 +1261,17 @@ mod tests {
         // What else falls due by then runs when it is due, whoever set it.
         let steps = services.steps.lock().unwrap().clone();
         assert_eq!(steps, [5.0, 20.0, 25.0, 30.0, 40.0]);
-        // A page that a timer opens starts where the clock then is.
-        assert_eq!(*documents.1.lock().unwrap(), [(5.0, 0.0), (40.0, 5.0)]);
+        // A page opened on the way starts where the clock then is.
+        assert_eq!(
+            *documents.1.lock().unwrap(),
+            [
+                (5.0, 0.0),
+                (20.0, 5.0),
+                (25.0, 20.0),
+                (30.0, 25.0),
+                (40.0, 30.0)
+            ]
+        );
         assert_eq!(
             clock_events(&t),
             vec![ClockBody::Advance {
@@ -1325,6 +1334,25 @@ mod tests {
             "{:?}",
             clock_events(&t)
         );
+    }
+
+    #[tokio::test]
+    async fn new_documents_start_where_the_clock_stayed_when_the_page_did_not_move() {
+        let p = page_with_soon(&[5.0], &[5.0]);
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0).with_soon_ms(50);
+        let documents = Documents(&p, Mutex::default());
+        let soon = Soon {
+            clock: &clock,
+            beside: None,
+            documents: &documents,
+        };
+        // The probe is ahead of the daemon: moving it to START + 5 throws.
+        p.state.lock().unwrap().clock.as_mut().unwrap().now_ms = START + 6.0;
+        soon.settle(&p, &t, TAP, SHORT, None).await.unwrap_err();
+        assert_eq!(clock.now_ms(), START);
+        assert_eq!(*documents.1.lock().unwrap(), [(5.0, 6.0), (0.0, 6.0)]);
+        assert!(clock_events(&t).is_empty());
     }
 
     #[tokio::test]

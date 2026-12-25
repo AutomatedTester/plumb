@@ -70,6 +70,11 @@ const soon = () => {
     order();
   }, 5);
 };
+const leave = () => {
+  fetch('/after/10').then(() => { location.href = '/next'; });
+  fetch('/after/20');
+  setTimeout(() => {}, 30);
+};
 const work = () => fetch('/work').then(() => say('Worked at ' + at()));
 const picture = () => {
   document.body.append(Object.assign(new Image(), { src: '/slow', alt: '' }));
@@ -84,7 +89,7 @@ const asks = () => { fetch('/ask'); fetch('/ask/quick'); };
 const both = () => { order(); fetch('/remind'); };
 </script><body>
 <button onclick="order()">Order</button> <button onclick="wait()">Wait</button>
-<button onclick="soon()">Soon</button>
+<button onclick="soon()">Soon</button> <button onclick="leave()">Leave</button>
 <button onclick="later()">Later</button> <button onclick="both()">Both</button>
 <button onclick="asks()">Ask twice</button>
 <button onclick="fetch('/ask')">Ask</button> <button onclick="work()">Work</button>
@@ -92,6 +97,11 @@ const both = () => { order(); fetch('/remind'); };
 <button onclick="setInterval(() => {}, 16)">Tick</button>
 <button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
 <button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>"""
+
+NEXT = PAGE.split(b"</script>")[0] + b"""</script><body><script>
+say('Next at ' + at());
+setTimeout(() => say('Next ran at ' + at()), 15);
+</script>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -146,6 +156,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path == "/news":
             asyncio.run_coroutine_threadsafe(asyncio.wait_for(news.wait(), 60), loop).result()
+            return self.answer(200, {})
+        if self.path == "/next":
+            return self.answer(200, NEXT, "text/html")
+        if self.path.startswith("/after/"):
+            ms = int(self.path.split("/")[-1])
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(ms / 1000), loop).result()
             return self.answer(200, {})
         if self.path == "/away":
             self.send_response(302)
@@ -1734,6 +1750,25 @@ async fn a_page_that_waits_for_a_service_that_waits_for_the_clock_still_runs_its
     let answered = api.events(Stream::Service).pop().unwrap();
     assert_eq!(answered.body["path"], "/slow", "{answered:?}");
     assert_eq!(answered.t, 1_000_000_000);
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_page_opened_on_the_way_to_a_soon_timer_starts_where_the_clock_is() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    // The page leaves when a service answers, before its own timer is due.
+    let done = api.tap("Leave").await;
+    assert_eq!(done["outcome"], "pass", "{done:#}");
+    assert_eq!(api.says().await, ["Next at 10", "Next ran at 25"]);
+    let moved = api.advance(1).await;
+    assert_eq!(
+        moved["wall_ms"].as_f64().unwrap() % 1000.0,
+        26.0,
+        "{moved:#}"
+    );
     api.end().await;
 }
 
