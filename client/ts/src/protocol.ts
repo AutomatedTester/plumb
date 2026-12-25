@@ -86,7 +86,9 @@ export interface Bounds {
   height: number;
 }
 
-/** Find an element by meaning: a role and name, or a declared test handle. */
+/** Find an element by meaning: a role and name, or a declared test handle.
+ * When several elements match and exactly one of them is not hidden, it is
+ * that one; otherwise several matches are ambiguous. */
 export type Locator =
   | { role: string; name?: string; within?: Locator }
   | { handle: string; within?: Locator };
@@ -170,10 +172,11 @@ export const PROBE_GLOBAL = "__spulProbe";
 
 /**
  * Busy reasons with a fixed meaning: a fresh page before its load event,
- * unhandled input, a timer due at or before the clock's position, and the
- * virtual clock's move (one per `clock.advance`).
+ * unhandled input, a timer due at or before the clock's position, the
+ * virtual clock's move (one per `clock.advance`), a lifecycle event, and a
+ * server's markup that no framework has made live yet.
  */
-export const BUSY_REASONS = ["load", "input", "timer", "clock", "lifecycle"] as const;
+export const BUSY_REASONS = ["load", "input", "timer", "clock", "lifecycle", "hydration"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
@@ -185,7 +188,9 @@ export type ProbeMessage =
   | { type: "version"; version: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   /** A timer or time source the clock probe could not take over. */
-  | { type: "clock.escaped"; api: string; detail?: string };
+  | { type: "clock.escaped"; api: string; detail?: string }
+  /** Markup this framework will hydrate, where the probe cannot tell when it has. */
+  | { type: "hydration.unknown"; framework: string; detail?: string };
 
 /** Sent by the daemon to the in-page probe through globalThis.__spulProbe.call. */
 export type ProbeCommand =
@@ -198,7 +203,11 @@ export type ProbeCommand =
   | { type: "clock.advance"; to_ms: number }
   | { type: "clock.now" }
   /** The navigation to url ended and brought no new page: stop waiting for one. */
-  | { type: "navigation.ended"; url: string };
+  | { type: "navigation.ended"; url: string }
+  /** The document asked for code that its HTML did not name; called: with import(), as far as the browser can tell. */
+  | { type: "import.started"; url: string; called: boolean }
+  /** That request is over; loaded: it brought the code. */
+  | { type: "import.ended"; url: string; loaded: boolean };
 
 /** The reply to a snapshot command. */
 export interface ProbeSnapshot {
@@ -234,6 +243,8 @@ export interface ProbeReplies {
   register: null;
   mark: null;
   "navigation.ended": null;
+  "import.started": null;
+  "import.ended": null;
   "clock.advance": ProbeClockState;
   "clock.now": ProbeClockState;
 }
@@ -330,6 +341,8 @@ export interface ServiceWork {
   detail?: string;
   /** Declared periodic work, which settling never waits for. */
   periodic?: boolean;
+  /** A job that waits to run, here or in another process of the service. */
+  queued?: boolean;
   trace_id?: string;
 }
 
@@ -339,6 +352,7 @@ export type ServiceProbeMessage =
   /** Idle when items has nothing but periodic work. */
   | { type: "work"; items: ServiceWork[]; next_due_ms: number | null }
   | { type: "escaped"; api: string; detail?: string }
+  | { type: "blocked"; host: string; port: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   | { type: "record"; origin: Origin; body: ServiceBody }
   /** The answer to the command with the same id. */

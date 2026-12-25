@@ -478,7 +478,8 @@ fn the_probe_channel_and_global_match_the_schema() {
             spul_protocol::protocol::BUSY_INPUT,
             spul_protocol::protocol::BUSY_TIMER,
             spul_protocol::protocol::BUSY_CLOCK,
-            spul_protocol::protocol::BUSY_LIFECYCLE
+            spul_protocol::protocol::BUSY_LIFECYCLE,
+            spul_protocol::protocol::BUSY_HYDRATION
         ])
     );
 }
