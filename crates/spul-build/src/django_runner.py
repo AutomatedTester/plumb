@@ -2,9 +2,10 @@
 ``TEST_RUNNER``), which also writes what became of each test to the JUnit
 file ``SPUL_JUNIT`` names. Django's own prints them only."""
 
+import functools
 import os
 import time
-import unittest
+import traceback
 from xml.etree import ElementTree
 
 from django.conf import settings
@@ -18,82 +19,89 @@ def _legal(text):
     return "".join(c if c in "\t\n\r" or " " <= c <= "\ud7ff" or "\ue000" <= c <= "\ufffd" or c > "\uffff" else "\ufffd" for c in text)
 
 
-class _Recorder:
-    """Keeps the outcome of each test. The first that is not a pass stands:
-    a test can fail in several subtests, and again as it is torn down."""
+class _Record:
+    """What became of each test, in every suite this process runs. The first
+    outcome that is not a pass stands: a test can fail in several subtests,
+    and again as it is torn down."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._cases = {}
-        self._started = {}
+    def __init__(self):
+        self.cases = {}
+        self.times = {}
 
-    def _keep(self, test, outcome=None, why="", details=""):
-        id = test.id()
-        kept = self._cases.get(id)
-        if kept is None or (kept[1] != "failure" and outcome is not None):
-            self._cases[id] = (test, outcome, why, details)
+    def keep(self, test, outcome=None, why="", details=""):
+        # A subtest is its test's.
+        id = getattr(test, "test_case", test).id()
+        kept = self.cases.get(id)
+        if kept is None or (kept[0] != "failure" and outcome is not None):
+            self.cases[id] = (outcome, why, details)
 
-    def _keep_error(self, test, err):
-        self._keep(test, "failure", "%s: %s" % (err[0].__name__, err[1]), self._exc_info_to_string(err, test))
+    def keep_error(self, test, err):
+        kind, error, trace = err
+        try:
+            why = "%s: %s" % (kind.__name__, error)
+            details = "".join(traceback.format_exception(kind, error, trace))
+        except Exception:  # noqa: BLE001 - an error that cannot say what it is
+            why, details = kind.__name__, ""
+        self.keep(test, "failure", why, details)
 
-    def startTest(self, test):
-        self._started[test.id()] = [time.perf_counter(), 0.0]
-        super().startTest(test)
+    def watch(self, result):
+        """Has ``result``, whichever class the project's runner makes it of,
+        tell this too. It is the object that is changed, not its class,
+        which may be made in a way of its own."""
 
-    def stopTest(self, test):
-        super().stopTest(test)
-        started = self._started.get(test.id())
-        if started:
-            started[1] = time.perf_counter() - started[0]
+        def also(name, tell):
+            method = getattr(result, name)
 
-    def addSuccess(self, test):
-        super().addSuccess(test)
-        self._keep(test)
+            @functools.wraps(method)
+            def told(test, *args, **kwargs):
+                tell(test, *args, **kwargs)
+                return method(test, *args, **kwargs)
 
-    def addError(self, test, err):
-        super().addError(test, err)
-        self._keep_error(test, err)
+            setattr(result, name, told)
 
-    def addFailure(self, test, err):
-        super().addFailure(test, err)
-        self._keep_error(test, err)
+        def started(test):
+            self.times[test.id()] = time.perf_counter()
 
-    def addSubTest(self, test, subtest, err):
-        super().addSubTest(test, subtest, err)
-        if err is not None:
-            self._keep_error(test, err)
+        def stopped(test):
+            if test.id() in self.times:
+                self.times[test.id()] -= time.perf_counter()
 
-    def addSkip(self, test, reason):
-        super().addSkip(test, reason)
-        self._keep(test, "skipped", reason)
+        also("startTest", started)
+        also("stopTest", stopped)
+        also("addSuccess", self.keep)
+        also("addError", self.keep_error)
+        also("addFailure", self.keep_error)
+        also("addSubTest", lambda test, subtest, err: err is not None and self.keep_error(test, err))
+        also("addSkip", lambda test, reason: self.keep(test, "skipped", str(reason)))
+        also("addExpectedFailure", lambda test, err: self.keep(test))
+        also(
+            "addUnexpectedSuccess",
+            lambda test: self.keep(test, "failure", "it passed, and is marked as an expected failure"),
+        )
 
-    def addExpectedFailure(self, test, err):
-        super().addExpectedFailure(test, err)
-        self._keep(test)
-
-    def addUnexpectedSuccess(self, test):
-        super().addUnexpectedSuccess(test)
-        self._keep(test, "failure", "it passed, and is marked as an expected failure")
-
-    def stopTestRun(self):
-        super().stopTestRun()
+    def write(self, path):
         suite = ElementTree.Element("testsuite")
-        for id, (test, outcome, why, details) in self._cases.items():
-            case = ElementTree.SubElement(suite, "testcase", time="%.6f" % self._started.get(id, (0, 0.0))[1])
-            method = getattr(test, "_testMethodName", None)
-            if method is None:
-                # Not a test: what a class or a module sets up, which failed.
-                case.set("name", _legal(id))
-            else:
-                case.set("name", _legal(method))
-                case.set("classname", "%s.%s" % (type(test).__module__, type(test).__qualname__))
+        for id, (outcome, why, details) in self.cases.items():
+            took = max(0.0, -self.times.get(id, 0.0))
+            case = ElementTree.SubElement(suite, "testcase", name=_legal(id), time="%.6f" % took)
             if outcome is not None:
-                said = ElementTree.SubElement(case, outcome, message=_legal(why))
-                said.text = _legal(details)
-        ElementTree.ElementTree(suite).write(os.environ["SPUL_JUNIT"], encoding="utf-8", xml_declaration=True)
+                ElementTree.SubElement(case, outcome, message=_legal(why)).text = _legal(details)
+        ElementTree.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
+
+
+_record = _Record()
 
 
 class Runner(Project):
-    def get_resultclass(self):
-        result = getattr(super(), "get_resultclass", lambda: None)() or unittest.TextTestResult
-        return type("Result", (_Recorder, result), {})
+    def run_suite(self, suite, **kwargs):
+        run = suite.run
+
+        def watched(result, *args, **kwargs):
+            _record.watch(result)
+            return run(result, *args, **kwargs)
+
+        suite.run = watched
+        try:
+            return super().run_suite(suite, **kwargs)
+        finally:
+            _record.write(os.environ["SPUL_JUNIT"])
