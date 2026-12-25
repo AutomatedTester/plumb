@@ -63,6 +63,13 @@ const hang = () => {
   for (let i = 0; i < 3e8; i++) window.last = i;
 };
 const later = () => setTimeout(order, 500);
+const soon = () => {
+  wait();
+  setTimeout(() => {
+    say('Soon at ' + at());
+    order();
+  }, 5);
+};
 const work = () => fetch('/work').then(() => say('Worked at ' + at()));
 const picture = () => {
   document.body.append(Object.assign(new Image(), { src: '/slow', alt: '' }));
@@ -77,6 +84,7 @@ const asks = () => { fetch('/ask'); fetch('/ask/quick'); };
 const both = () => { order(); fetch('/remind'); };
 </script><body>
 <button onclick="order()">Order</button> <button onclick="wait()">Wait</button>
+<button onclick="soon()">Soon</button>
 <button onclick="later()">Later</button> <button onclick="both()">Both</button>
 <button onclick="asks()">Ask twice</button>
 <button onclick="fetch('/ask')">Ask</button> <button onclick="work()">Work</button>
@@ -1705,6 +1713,29 @@ fn said(node: &Value, out: &mut Vec<String>) {
 }
 
 const TIMED: &str = "slice = \"both\"\nclock = { start = \"2026-01-01T00:00:00Z\" }";
+
+#[tokio::test]
+async fn a_page_that_waits_for_a_service_that_waits_for_the_clock_still_runs_its_soon_timers() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    let done = api.tap("Soon").await;
+    assert_eq!(done["outcome"], "pass", "{done:#}");
+    assert_eq!(
+        api.says().await,
+        ["Quick at 0", "Soon at 5", "Total 40 at 5"]
+    );
+    // The service's own timer is left to the clock: it is due where it was.
+    let moved = api.advance(995).await;
+    assert_eq!(moved["to"], 1_000_000_000u64, "{moved:#}");
+    assert_eq!(api.says().await.last().unwrap(), "Waited until 1000");
+    // The services moved with the page.
+    let slow = |e: &Event| e.body["path"] == "/slow" && e.body["event"] == "answered";
+    let answered = api.events(Stream::Service).into_iter().find(slow);
+    assert_eq!(answered.unwrap().t, 1_000_000_000);
+    api.end().await;
+}
 
 #[tokio::test]
 async fn a_tap_reaches_every_service_behind_the_page_in_one_trace() {
