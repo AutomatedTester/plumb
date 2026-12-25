@@ -28,7 +28,8 @@ a `Gemfile.lock` that names another.
   the types and tables there are, are left out, since how often it asks
   depends on how many connections its pool happened to open.
 - **The trace.** A request's `traceparent` is kept while it is served, for the
-  threads and fibers it starts too, and added to every `Net::HTTP` call made
+  threads and fibers it starts and what it gives a Concurrent Ruby thread pool
+  too, and added to every `Net::HTTP` call made
   meanwhile that has none of its own. Most Ruby clients use `Net::HTTP`
   (Faraday, HTTParty, `open-uri`, and Stripe's and AWS's libraries).
 - **The clock.** Under a virtual clock: `Time.now`, `Time.new` without

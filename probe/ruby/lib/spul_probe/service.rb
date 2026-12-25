@@ -124,6 +124,7 @@ module SpulProbe
         end
         Http.install
         Postgres.install
+        Trace.install
         Process.singleton_class.prepend(Fork)
       end
     end

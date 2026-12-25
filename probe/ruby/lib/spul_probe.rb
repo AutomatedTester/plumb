@@ -21,16 +21,11 @@ module SpulProbe
   # Without one, calling the proc this returns ends it. Work declared with
   # the name of one of the service's `periodic` entries in spul.toml is
   # periodic: settling never waits for it.
-  def self.declare(id, detail: nil)
+  def self.declare(id, detail: nil, &)
     probe = Service.current
-    finished = probe&.connected? ? probe.work.declare(id, detail) : -> {}
-    return finished unless block_given?
+    return probe.work.declare(id, detail, &) if probe&.connected?
 
-    begin
-      yield
-    ensure
-      finished.call
-    end
+    block_given? ? yield : -> {}
   end
 
   # A job on a queue the service runs, such as a row in a jobs table. Call
