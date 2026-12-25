@@ -26,7 +26,8 @@ field has a default that controls its part of the world:
 | `tapes.varies` | none | Body fields that are not compared with the tape's. |
 | `pass_through` | none | Hosts that reach the real network. |
 | `polls` | none | Requests that are periodic work. |
-| `clock.mode` | `virtual` | Time moves only on `clock.advance`. |
+| `clock.mode` | `virtual` | Time moves only on `clock.advance`, and a little as an action settles. |
+| `clock.soon_ms` | `50` | How soon a timer the page sets must fall due for an action to run it before it settles ([`probe.md`](probe.md), "Due soon"). `0` turns it off; at most `1000`. |
 | `clock.start` | `2000-01-01T00:00:00Z` | The virtual clock's first wall time. |
 | `seed` | `0` | The seed for `Math.random` and `crypto.getRandomValues`. |
 | `device` | the browser's | Locale, time zone and viewport. |
@@ -316,8 +317,8 @@ by `browser` or one service):
 
 - `latency`: the response is held and released `ms` later on the world's
   clock. While it is held it counts as a timer due at that time, not as a
-  request in flight, so the app settles and a virtual clock reaches it with
-  `clock.advance`; no test waits on real time. A service without a probe
+  request in flight, so the app settles and a virtual clock reaches it when it
+  moves, with `clock.advance`; no test waits on real time. A service without a probe
   keeps its own timeouts on real time, so one may fire first, as declared
   nondeterminism.
 - `drop`: the call fails as a reset connection before it reaches the
@@ -400,16 +401,19 @@ setup=<the setup module's dependency hash>
 locale=<device.locale, or empty>
 timezone=<device.timezone, or empty>
 viewport=<width>x<height>@<device_pixel_ratio>   (no @ part without a ratio; empty without a viewport)
-clock=<clock.mode>@<clock.start>                (defaults applied: virtual@2000-01-01T00:00:00Z)
+clock=<clock.mode>@<clock.start>+<clock.soon_ms>
+                                                (defaults applied: virtual@2000-01-01T00:00:00Z+50)
 seed=<seed>                                     (0 by default)
 ```
 
 Numbers are written in their shortest form (`2`, `1.5`). With setup hash
 `sha256:abab…ab` (`ab` 32 times) and nothing else declared, `inputs` is
-`sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5`;
+`sha256:cf82e03c759225da76a25849dbbf42afa93b4e2cac194cacfdee50f233011577`;
 with locale `en-GB`, time zone `Europe/London`, viewport 1280 by 720 at
 ratio 1.5, clock `virtual` from `2026-01-01T09:00:00Z` and seed 1234 it is
-`sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81`.
+`sha256:764c6fb0946a73cb87167a5b9f59aa9881cfbd8f74df251511fe101b03f46d47`, and
+with `clock.soon_ms` 0 besides,
+`sha256:a62e133b3164162923a61aaa0d1004eed17ef20c343ed397d7f0274533614e30`.
 `world::snapshot_inputs` in Rust and `snapshotInputs` in `client/ts`
 compute it.
 
@@ -471,9 +475,9 @@ Names are distinct. So with migrations `sha256:abab…ab` and seed
 (`sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b`
 with no seed). Folding that database as `checkout` into the first inputs
 example above gives
-`sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e`;
+`sha256:b0ad9d4142eb956c28ab7b5fb9edf36eabc6fd2f7b5143aecdf7f4a35ecc9a42`;
 adding a seedless `audit` database as well gives
-`sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb`.
+`sha256:bdf575adaed26cabaead9aed400230c6964195f3744ee16537bf00a8d9155d35`.
 `world::database_inputs` and `world::fold_databases` in Rust, and
 `databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
 snapshot with no `databases` is not folded.

@@ -232,9 +232,10 @@ Under a virtual clock (`clock.mode = "virtual"` in `[world]`, see
 the animations the page drives, `Math.random` and
 `crypto.getRandomValues`, so that time moves only when the daemon moves it.
 
-- **Starting.** The daemon writes a `ProbeClockConfig`, `{ now_ms, seed }`,
-  into the clock probe's preload function text, such as
-  `(send) => installClock(send, {"now_ms": 946684800000, "seed": 0})`.
+- **Starting.** The daemon writes a `ProbeClockConfig`,
+  `{ now_ms, seed, soon_ms }`, into the clock probe's preload function
+  text, such as
+  `(send) => installClock(send, {"now_ms": 946684800000, "seed": 0, "soon_ms": 50})`.
   `now_ms` is the clock's current position as a `Date.now` value, so a
   document loaded after the clock moved starts where the clock is. The
   daemon replaces this preload script each time the clock moves.
@@ -244,7 +245,41 @@ the animations the page drives, `Math.random` and
   `setTimeout(f, 0)`, runs as an ordinary task without waiting for the
   clock to move, and the probe reports busy with `timer` until it has
   finished. `requestIdleCallback` callbacks are timers due now. A timer due
-  later waits for `clock.advance`, and does not keep the page busy.
+  later waits for the clock to move, and does not keep the page busy.
+- **Due soon.** Libraries put off work by a few milliseconds to gather it
+  up, as form validation does, and nobody would see the wait. So whatever
+  waits for the page to settle, other than `clock.advance`, also runs the
+  page's soon timers and moves the clock to them.
+  - A timer or animation frame is *soon* when it falls due at most
+    `clock.soon_ms` (50 by default) after it was set. One set by a timer's
+    callback, or by the promise reactions that follow it, has the same end
+    as that timer: it is soon only if it falls due by then. So an animation
+    that asks for a frame in each frame stops being soon after 50 ms and is
+    never sought out again. `setInterval` is not soon.
+  - The probe gets `soon_ms` in its `ProbeClockConfig` and reports when the
+    earliest pending soon timer falls due as `soon_due_ms`, on `idle` and
+    on `busy`, and sends the message again when that changes. The marks
+    (`busy` with only `input`, `clock` or `lifecycle`, and a fresh probe's
+    `load`) never carry it and are never repeated. A frame posts its own
+    with its reasons; the top-level document reports the earliest of all.
+  - The daemon notes the clock's position when it starts to wait. Once the
+    page is idle, or waits only for services that themselves wait on the
+    clock, and `soon_due_ms` is at most `soon_ms` after that position, it
+    moves every clock of the session to it as `clock.advance` does, and
+    waits on. Otherwise the page has settled. The limit does not move while
+    it waits, so a page whose answers set new timers cannot keep it going.
+    Typing waits twice, after the press that focuses the field and after
+    the keys, so each has a limit of its own.
+  - Moving the clock runs everything due by then, whoever set it, also in
+    the services. Services' own timers and responses a world holds are not
+    sought out: those wait for `clock.advance`, which itself moves exactly
+    as far as it was asked to.
+  - A document that loads after such a move starts at the clock's new
+    position, so the daemon replaces the clock's preload script before it
+    moves on.
+  - A wait that moved the clock writes one `advance` event with the reason
+    `settle` when it ends, also when it ends in `not_idle`: from where to
+    where, how many timers fired in all, and the action as its cause.
 - **Moving.** `clock.advance` with `to_ms` runs every timer and animation
   frame due at or before `to_ms`, in due order (ties in the order they were
   scheduled), with the clock set to each one's due time while it runs, then

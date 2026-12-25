@@ -56,6 +56,8 @@ struct Seen {
     reasons: Vec<String>,
     /// The latest version of its tree.
     version: u64,
+    /// When its next soon timer falls due.
+    soon_due_ms: Option<f64>,
 }
 
 impl<'a> Front<'a> {
@@ -77,10 +79,20 @@ impl<'a> Front<'a> {
     fn note(&self, message: &ProbeMessage) {
         let mut seen = self.seen.lock().expect("seen lock");
         match message {
-            ProbeMessage::Busy { reasons } => seen.reasons.clone_from(reasons),
-            ProbeMessage::Idle { version } => {
+            ProbeMessage::Busy {
+                reasons,
+                soon_due_ms,
+            } => {
+                seen.reasons.clone_from(reasons);
+                seen.soon_due_ms = *soon_due_ms;
+            }
+            ProbeMessage::Idle {
+                version,
+                soon_due_ms,
+            } => {
                 seen.reasons.clear();
                 seen.version = *version;
+                seen.soon_due_ms = *soon_due_ms;
             }
             ProbeMessage::Version { version } => seen.version = *version,
             ProbeMessage::TreeDiff { diff } => seen.version = diff.to_version,
@@ -119,14 +131,15 @@ impl<'a> Front<'a> {
         error
     }
 
-    fn version(&self) -> u64 {
-        self.seen.lock().expect("seen lock").version
+    fn idle(&self) -> ProbeMessage {
+        let seen = self.seen.lock().expect("seen lock");
+        ProbeMessage::Idle { version: seen.version, soon_due_ms: seen.soon_due_ms }
     }
 
     /// Ends once all the page waits for is answers that wait for the clock
-    /// (or that a declared poll waits for), and never otherwise. Gives its
-    /// tree's version, or why Spul lost the services.
-    async fn waits(&self) -> ToolResult<u64> {
+    /// (or that a declared poll waits for), and never otherwise. Gives the
+    /// idle that stands for, or why Spul lost the services.
+    async fn waits(&self) -> ToolResult<ProbeMessage> {
         let gate = self.slice.gate();
         let mut changes = gate.changes();
         loop {
@@ -146,12 +159,12 @@ impl<'a> Front<'a> {
                 }
                 let settled = !matches!(self.slice.standing(), Standing::Busy(_));
                 match self.at(Vec::new()) {
-                    At::Services if settled => return Ok(self.version()),
+                    At::Services if settled => return Ok(self.idle()),
                     // Whatever the page says starts this wait again. Letting
                     // answers by was progress itself, so only what comes
                     // after it counts.
                     At::HeldUp if settled => tokio::select! {
-                        () = tokio::time::sleep(QUIET) => return Ok(self.version()),
+                        () = tokio::time::sleep(QUIET) => return Ok(self.idle()),
                         Ok(()) = changes.changed() => continue,
                         () = self.holder.progress().notified() => continue,
                     },
@@ -300,7 +313,7 @@ impl BrowserSession for Front<'_> {
                 self.note(&message);
                 Ok((document, message))
             }
-            version = self.waits() => Ok((None, ProbeMessage::Idle { version: version? })),
+            idle = self.waits() => Ok((None, idle?)),
         }
     }
     async fn show(&self) -> ToolResult<bool> {

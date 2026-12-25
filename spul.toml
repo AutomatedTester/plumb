@@ -314,6 +314,7 @@ response = { dir = "examples/shop-react/dist", fallback = "index.html", except =
 [[world.overrides]]
 tests = "@spul/shop-next::*"
 slice = "shop-next"
+clock = { soon_ms = 300 }
 
 [world.overrides.fixtures.shop-next-mail]
 match = { method = "POST", url = "https://api.resend.com/emails" }

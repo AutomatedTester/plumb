@@ -521,7 +521,7 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
     let setup = format!("sha256:{}", "ab".repeat(32));
     assert_eq!(
         snapshot_inputs(&setup, None, None, None),
-        "sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5"
+        "sha256:cf82e03c759225da76a25849dbbf42afa93b4e2cac194cacfdee50f233011577"
     );
     let device = Device {
         locale: Some("en-GB".into()),
@@ -535,10 +535,27 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
     let clock = ClockDecl {
         mode: Some(ClockMode::Virtual),
         start: Some("2026-01-01T09:00:00Z".into()),
+        soon_ms: None,
     };
     assert_eq!(
         snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
-        "sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81"
+        "sha256:764c6fb0946a73cb87167a5b9f59aa9881cfbd8f74df251511fe101b03f46d47"
+    );
+    // The default written out is the same clock; another value is not.
+    let soon = |ms| {
+        let clock = ClockDecl {
+            soon_ms: Some(ms),
+            ..clock.clone()
+        };
+        snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234))
+    };
+    assert_eq!(
+        soon(50),
+        "sha256:764c6fb0946a73cb87167a5b9f59aa9881cfbd8f74df251511fe101b03f46d47"
+    );
+    assert_eq!(
+        soon(0),
+        "sha256:a62e133b3164162923a61aaa0d1004eed17ef20c343ed397d7f0274533614e30"
     );
 }
 
@@ -560,17 +577,17 @@ fn database_inputs_fold_into_a_snapshots_inputs() {
         audit,
         "sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b"
     );
-    let inputs = "sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5";
+    let inputs = "sha256:cf82e03c759225da76a25849dbbf42afa93b4e2cac194cacfdee50f233011577";
     assert_eq!(
         fold_databases(inputs, &[("checkout", checkout.as_str())]),
-        "sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e"
+        "sha256:b0ad9d4142eb956c28ab7b5fb9edf36eabc6fd2f7b5143aecdf7f4a35ecc9a42"
     );
     assert_eq!(
         fold_databases(
             inputs,
             &[("checkout", checkout.as_str()), ("audit", audit.as_str())]
         ),
-        "sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb",
+        "sha256:bdf575adaed26cabaead9aed400230c6964195f3744ee16537bf00a8d9155d35",
         "databases fold in by name, whatever order they are given in"
     );
 }
