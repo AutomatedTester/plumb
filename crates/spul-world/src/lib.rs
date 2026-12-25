@@ -26,6 +26,7 @@ pub mod host;
 pub mod internet;
 pub mod network;
 pub mod overrides;
+mod proxy;
 pub mod requests;
 pub mod services;
 pub mod snapshot;

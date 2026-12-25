@@ -57,11 +57,12 @@ use crate::{
     faults::{self, Applied, Faults},
     gate::{Decision, Gate, Mode},
     internet::{Host, Io},
+    proxy::{self, Closed},
 };
 
 mod outside;
 
-pub use outside::Outside;
+pub use outside::{connection_url, Outside};
 
 /// The largest request or response body the gate carries, in bytes.
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -508,8 +509,11 @@ impl ServiceGate {
                 me.urls.insert((from.clone(), (*to).clone()), url);
             }
             if shared.options.outside.is_some() {
-                let (shared, caller) = (shared.clone(), from.clone());
-                let serve = move |stream| outside::serve(shared.clone(), stream, caller.clone());
+                let answers = Arc::new(outside::Proxy {
+                    shared: shared.clone(),
+                    from: from.clone(),
+                });
+                let serve = move |stream| proxy::serve(answers.clone(), stream);
                 let url = me.listen(serve).await?;
                 me.proxies.insert(from.clone(), url);
             }
@@ -1009,11 +1013,6 @@ struct Asked {
     headers: HeaderMap,
     body: Bytes,
 }
-
-/// Ends a connection without an answer: to its caller, a reset.
-#[derive(Debug, thiserror::Error)]
-#[error("the gate closed the connection")]
-struct Closed;
 
 impl Shared {
     fn in_slice(&self, service: &str) -> bool {
