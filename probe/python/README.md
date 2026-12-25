@@ -91,8 +91,9 @@ pipelines the application opens, `stream` and `copy`, and psycopg 2.
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp, asyncpg, httpx, psycopg, and the web servers), which its tests use (those of `test_postgres.py` also need a Postgres server's
-programs, and a user other than root):
+(aiohttp, asyncpg, httpx, psycopg, and the web servers), which its
+tests use (those of `test_postgres.py` also need a Postgres server's programs,
+and a user other than root):
 
 ```sh
 python3 -m venv .venv

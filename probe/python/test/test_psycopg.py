@@ -61,6 +61,7 @@ def cursor(kind):
     c = kind.__new__(kind)
     c._conn = Connection()
     c._rowcount = -1
+    c._adapters = psycopg.adapters
     return c
 
 def execute(kind, *args, **kwargs):
