@@ -5,6 +5,7 @@ class Order < ApplicationRecord
   belongs_to :basket
   has_many :items, -> { order(:id) }, class_name: "OrderItem", dependent: :destroy
 
+  scope :receipt_overdue, -> { where(receipt_sent_at: nil, placed_at: 7.days.ago..3.hours.ago) }
   scope :newest_first, -> { order(number: :desc) }
 
   before_create :take_next_number

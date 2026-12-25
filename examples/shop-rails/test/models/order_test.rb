@@ -28,6 +28,18 @@ class OrderTest < ActiveSupport::TestCase
     assert_equal 1002, checkout_for(baskets(:empty)).place.number
   end
 
+  test "a receipt is overdue once its job should have sent it" do
+    order = checkout_for(@basket).place
+    travel 2.hours
+    assert_empty Order.receipt_overdue
+
+    travel 2.hours
+    assert_equal [ order ], Order.receipt_overdue
+
+    order.update!(receipt_sent_at: Time.current)
+    assert_empty Order.receipt_overdue
+  end
+
   test "places one order for a basket that is paid for twice" do
     first = second = nil
 

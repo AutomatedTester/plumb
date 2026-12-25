@@ -97,12 +97,6 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_25_094845) do
     t.index ["number"], name: "index_orders_on_number", unique: true
   end
 
-  create_table "posts", force: :cascade do |t|
-    t.string "title"
-    t.datetime "created_at", null: false
-    t.datetime "updated_at", null: false
-  end
-
   create_table "products", force: :cascade do |t|
     t.string "slug", null: false
     t.string "sku", null: false
