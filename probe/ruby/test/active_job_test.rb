@@ -46,9 +46,12 @@ class ActiveJobTest < Minitest::Test
       runner = FakeDaemon.new(clock: "virtual", seed: 0)
       runner.start(nil, file: APP, args: ["jobs"], env:)
       jobs = Processes.new(runner)
+      done = 0
+      # Does it, and waits until all that the probe says of it has arrived.
       act = lambda do |line|
-        web.go_on(line)
+        web.go_on("#{line}; SpulProbe.declare('done #{done += 1}').call")
         assert_equal "did it", web.line
+        peer.wait_for("the end of #{line}") { |m| m["items"]&.any? { |i| i["id"] == "done #{done}" } }
       end
       yield act, peer, jobs
     ensure
@@ -97,7 +100,8 @@ class ActiveJobTest < Minitest::Test
         assert_in_delta START + 600_000, due, 100_000, "ten minutes, and what Active Job adds at random"
         assert_equal 1, jobs.wait_for("started").size
 
-        jobs.peers.each { |p| p.ask("clock.advance", to_ms: due) }
+        # Its own clock first, before another process can give it the job.
+        [worker, *jobs.peers].uniq.each { |p| p.ask("clock.advance", to_ms: due) }
         waiting = worker.wait_for("the job waiting") { |m| m["items"]&.any? { |i| i["queued"] } }
         assert_equal "default #{failed["id"]}", waiting["items"].first["id"]
         assert_equal failed["id"], jobs.wait_for("finished").first["body"]["id"]
@@ -125,12 +129,13 @@ class ActiveJobTest < Minitest::Test
   def test_a_job_taken_off_its_queue_is_cancelled
     running("async") do |act, web, jobs|
       jobs.wait_for_process
-      act.call("$one, *$two = Array.new(3) { NoteJob.set(wait: 1.hour).perform_later }")
+      act.call("$one, *$two = Array.new(4) { NoteJob.set(wait: 1.hour).perform_later }")
       act.call("SolidQueue::Job.find_by(active_job_id: $one.job_id).discard")
+      act.call("SolidQueue::Job.find_by(active_job_id: $two.pop.job_id).destroy")
       act.call("SolidQueue::ScheduledExecution.discard_all_in_batches")
       act.call("ActiveRecord::Base.transaction { SolidQueue::Job.find(NoteJob.set(wait: 1.hour).perform_later.provider_job_id).discard; raise ActiveRecord::Rollback }")
       ids = queued(web).map { |b| b["id"] }
-      assert_equal 3, ids.uniq.size
+      assert_equal 4, ids.uniq.size
       cancelled = web.messages.filter_map { |m| m["body"] }.select { |b| b["phase"] == "cancelled" }
       assert_equal ids.sort, cancelled.map { |b| b["id"] }.sort
       assert_equal({ "kind" => "job", "phase" => "cancelled", "queue" => "default", "job" => "NoteJob", "id" => ids.first }, cancelled.first)
@@ -140,7 +145,29 @@ class ActiveJobTest < Minitest::Test
       # One that has failed for good is over: it is not called off any more.
       act.call("ReceiptJob.perform_later(Gone.new)")
       act.call("Thread.pass until SolidQueue::FailedExecution.exists?; SolidQueue::FailedExecution.discard_all_in_batches")
-      assert_equal 3, web.messages.count { |m| m.dig("body", "phase") == "cancelled" }
+      assert_equal 4, web.messages.count { |m| m.dig("body", "phase") == "cancelled" }
+    end
+  end
+
+  def test_a_job_its_queue_drops_is_cancelled
+    running("async") do |act, web, jobs|
+      jobs.wait_for_process
+      # Two of one kind at once: the second is not taken, or is dropped once due.
+      act.call("OnceJob.perform_later('a'); OnceJob.perform_later('a')")
+      assert_equal 1, queued(web).size
+      act.call("OnceJob.set(wait: 1.minute).perform_later('b'); OnceJob.set(wait: 1.minute).perform_later('b')")
+      jobs.wait_for("finished")
+      jobs.peers.dup.each { |p| p.advance(60_000) }
+      jobs.wait_for("cancelled")
+      jobs.wait_for("finished", 2)
+      assert_equal %w[cancelled finished finished started started], steps(jobs, "OnceJob").sort
+    end
+  end
+
+  def test_a_job_may_be_due_at_a_date_and_time
+    running("async") do |act, web, _jobs|
+      act.call("ActiveJob.perform_all_later(NoteJob.new.set(wait_until: DateTime.now + 1))")
+      assert_equal START + 86_400_000, queued(web).last["due_ms"]
     end
   end
 
