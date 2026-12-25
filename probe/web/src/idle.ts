@@ -18,9 +18,10 @@
 // messages could not be told apart. A frame's probe tracks its own work the
 // same way but posts to the top window instead: each committing input, which
 // the top marks, and each change in what the frame has pending, which the
-// top reports as its own, as "frame <reason>". Two gaps remain: work the
+// top reports as its own, as "frame <reason>". Three gaps remain: work the
 // top starts in a frame by posting to it is not waited for (the top can go
-// idle before the frame's report arrives), and any frame can post an input
+// idle before the frame's report arrives), nor is a frame the page has just
+// added, so whether its soon timers run is up to the browser, and any frame can post an input
 // mark it never follows with a report, which holds the page busy until the
 // daemon's ceiling. Frames are matched to their iframe elements only in the
 // top document: a frame inside a frame, or inside a shadow root, that shows
@@ -43,19 +44,23 @@
 //
 // Under a virtual clock (src/clock.ts) the clock probe owns timers,
 // animation frames and animations: the page is busy with "timer" only while
-// a timer due now waits or runs, or clock.advance runs what fell due.
+// a timer due now waits or runs, or clock.advance runs what fell due. When
+// the next soon timer falls due goes with each report but the marks.
 
 import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
-  | { type: "busy"; reasons: string[] }
-  | { type: "idle"; version: number };
+  | { type: "busy"; reasons: string[]; soon_due_ms?: number }
+  | { type: "idle"; version: number; soon_due_ms?: number };
 
 /** The busy reason the daemon waits on after an input. */
 export const INPUT = "input";
 
 /** The busy reason a fresh page starts with, until its load event. */
 export const LOAD = "load";
+
+/** What `loading` reports, as the tracker compares it. */
+const ONLY_LOADING = JSON.stringify([LOAD]);
 
 /**
  * Timers further out than this are background work (a session timeout, a
@@ -70,6 +75,7 @@ export class IdleTracker {
   readonly #defer: (cb: () => void) => void;
   readonly #work = new Map<number, string>();
   readonly #checks: Array<() => string[]> = [];
+  readonly #soon: Array<() => number | undefined> = [];
   #nextId = 1;
   #scheduled = false;
   /** Where the page has set off for, and what ends each wait. */
@@ -166,6 +172,11 @@ export class IdleTracker {
     this.#checks.push(check);
   }
 
+  /** Adds a source of when a soon timer falls due, read on every check. */
+  addSoon(due: () => number | undefined): void {
+    this.#soon.push(due);
+  }
+
   /** Re-checks soon, for sources that cannot say when they change. */
   recheck(): void {
     this.#schedule();
@@ -197,13 +208,17 @@ export class IdleTracker {
 
   #evaluate(): void {
     const reasons = this.#reasons();
-    const key = reasons.length > 0 ? JSON.stringify(reasons) : "idle";
+    const state = reasons.length > 0 ? JSON.stringify(reasons) : "idle";
+    // A page that is only loading says so once, with its mark.
+    const due = state === ONLY_LOADING ? Infinity : Math.min(...this.#soon.map((s) => s() ?? Infinity));
+    const soon = due === Infinity ? {} : { soon_due_ms: due };
+    const key = due === Infinity ? state : `${state} ${due}`;
     if (key === this.#last) return;
     this.#last = key;
     this.#send(
       reasons.length > 0
-        ? { type: "busy", reasons }
-        : { type: "idle", version: this.#version() },
+        ? { type: "busy", reasons, ...soon }
+        : { type: "idle", version: this.#version(), ...soon },
     );
   }
 }
@@ -738,13 +753,18 @@ function isForwardedInput(data: unknown): boolean {
   );
 }
 
-/** A frame's pending reasons, as it posts them to the top window. */
-function frameState(data: unknown): string[] | undefined {
+/** What a frame has pending, and when its next soon timer falls due. */
+interface FrameState {
+  reasons: string[];
+  due?: number | undefined;
+}
+
+/** A frame's state, as it posts it to the top window. */
+function frameState(data: unknown): FrameState | undefined {
   if (typeof data !== "object" || data === null) return undefined;
-  const reasons = (data as Record<string, unknown>)["spulFrame"];
-  return Array.isArray(reasons) && reasons.every((r) => typeof r === "string")
-    ? (reasons as string[])
-    : undefined;
+  const { spulFrame: reasons, soon_due_ms: due } = data as Record<string, unknown>;
+  if (!Array.isArray(reasons) || !reasons.every((r) => typeof r === "string")) return undefined;
+  return { reasons: reasons as string[], due: typeof due === "number" ? due : undefined };
 }
 
 /** The top window, as a frame sees it: only postMessage is reachable. */
@@ -756,15 +776,16 @@ export interface TopWindow {
  * The `send` for a tracker in a frame, which never uses the shared channel.
  * An input mark becomes `{spulInput: true}`, which the top marks as its
  * own input; every other report becomes `{spulFrame: reasons}`, the
- * frame's pending work, empty when it is quiet. Posting works across
+ * frame's pending work, empty when it is quiet, with its `soon_due_ms`. Posting works across
  * origins. If the top's probe is not installed (mid-navigation), the post
  * is lost.
  */
 export function frameSender(top: TopWindow): (m: IdleMessage) => void {
   return (m) => {
     const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
+    const soon = m.soon_due_ms === undefined ? {} : { soon_due_ms: m.soon_due_ms };
     top.postMessage(
-      mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
+      mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [], ...soon },
       "*",
     );
   };
@@ -782,16 +803,21 @@ export function frameSender(top: TopWindow): (m: IdleMessage) => void {
  * tracked work, or looking again would itself be pending.
  */
 function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => void) => void): void {
-  const frames = new Map<IdleWindow, string[]>();
+  const frames = new Map<IdleWindow, FrameState>();
   tracker.addCheck(() => {
     const reasons: string[] = [];
-    for (const [frame, pending] of frames) {
+    for (const [frame, state] of frames) {
       if (frame.closed) frames.delete(frame);
-      else reasons.push(...pending.map((r) => `frame ${r}`));
+      else reasons.push(...state.reasons.map((r) => `frame ${r}`));
     }
     // A frame says nothing when it is removed: look again next frame.
     if (reasons.length > 0) later(() => tracker.recheck());
     return reasons;
+  });
+  // The check above has just let go of the frames that were removed.
+  tracker.addSoon(() => {
+    const due = [...frames.values()].flatMap((state) => state.due ?? []);
+    return due.length > 0 ? Math.min(...due) : undefined;
   });
   win.addEventListener(
     "message",
@@ -803,7 +829,7 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
       const fromFrame = typeof source === "object" && source !== null && source !== win;
       if (isForwardedInput(event?.data)) {
         event?.stopImmediatePropagation?.();
-        if (fromFrame) frames.set(source, [INPUT]);
+        if (fromFrame) frames.set(source, { reasons: [INPUT] });
         tracker.input();
         return;
       }
@@ -811,8 +837,9 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
       if (state === undefined) return;
       event?.stopImmediatePropagation?.();
       if (!fromFrame) return;
-      if (state.length === 0) {
-        frames.delete(source);
+      if (state.reasons.length === 0) {
+        if (state.due === undefined) frames.delete(source);
+        else frames.set(source, state);
         tracker.recheck();
         return;
       }
@@ -829,11 +856,13 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
     (e?: unknown) => {
       const frame = (e as { target?: { contentWindow?: unknown } } | undefined)?.target
         ?.contentWindow as IdleWindow | null | undefined;
-      const pending = frame ? frames.get(frame) : undefined;
-      if (!frame || !pending) return;
+      const state = frame ? frames.get(frame) : undefined;
+      if (!frame || !state) return;
       // After "navigation", everything pending was the old page's.
-      const left = pending.includes("navigation") ? [] : pending.filter((r) => r !== LOAD);
-      if (left.length > 0) frames.set(frame, left);
+      const left: FrameState = state.reasons.includes("navigation")
+        ? { reasons: [] }
+        : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
+      if (left.reasons.length > 0 || left.due !== undefined) frames.set(frame, left);
       else frames.delete(frame);
       tracker.recheck();
     },
@@ -894,6 +923,7 @@ export function installIdle(
   clock.mark = isChild ? () => tracker.recheck() : (reason) => tracker.mark(reason);
   clock.settled = isChild ? () => tracker.flush() : () => {};
   tracker.addCheck(() => clock.reasons());
+  tracker.addSoon(() => clock.soonDue());
   const virtual = clock.virtual;
   const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
 

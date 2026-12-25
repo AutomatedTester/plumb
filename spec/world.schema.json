@@ -162,13 +162,20 @@
       "type": "object",
       "properties": {
         "mode": {
-          "description": "virtual (the default): time moves only on clock.advance. real: time is wall time, and the run declares clock nondeterminism.",
+          "description": "virtual (the default): time moves only on clock.advance, and by up to soon_ms as an action settles. real: time is wall time, and the run declares clock nondeterminism.",
           "enum": ["virtual", "real"]
         },
         "start": {
           "description": "The wall time the virtual clock starts at, as an RFC 3339 string (in TOML, a quoted string, not a TOML datetime). Defaults to 2000-01-01T00:00:00Z.",
           "type": "string",
           "format": "date-time"
+        },
+        "soon_ms": {
+          "description": "How soon a timer the page sets must fall due for an action to run it, moving the clock to it, before the action settles. 0 runs only what is due at once. It does nothing under a real clock.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 50
         }
       },
       "additionalProperties": false

@@ -271,7 +271,15 @@ pub struct ClockDecl {
     /// RFC 3339; defaults to 2000-01-01T00:00:00Z.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// How soon a timer the page sets must fall due for an action to run it
+    /// before it settles. Defaults to [`SOON_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soon_ms: Option<u32>,
 }
+
+/// The default of [`ClockDecl::soon_ms`]: long enough for the timers that
+/// libraries use to gather work, too short for a person to see.
+pub const SOON_MS: u32 = 50;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,13 +429,14 @@ pub fn snapshot_inputs(
         ClockMode::Real => "real",
     };
     let start = clock.start.as_deref().unwrap_or(DEFAULT_CLOCK_START);
+    let soon = clock.soon_ms.unwrap_or(SOON_MS);
     let text = [
         "spul.snapshot-inputs.v1".to_string(),
         format!("setup={setup_hash}"),
         format!("locale={}", device.locale.unwrap_or_default()),
         format!("timezone={}", device.timezone.unwrap_or_default()),
         format!("viewport={viewport}"),
-        format!("clock={mode}@{start}"),
+        format!("clock={mode}@{start}+{soon}"),
         format!("seed={}", seed.unwrap_or(0)),
     ]
     .join("\n");
