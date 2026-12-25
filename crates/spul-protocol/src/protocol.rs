@@ -745,6 +745,12 @@ pub enum ServiceProbeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The probe refused a connection to another machine that did not go
+    /// through Spul's proxy.
+    Blocked {
+        host: String,
+        port: u16,
+    },
     Log {
         level: LogLevel,
         text: String,
