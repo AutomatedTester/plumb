@@ -678,6 +678,14 @@ impl Live {
                 continue;
             }
             self.reports.drain();
+            if let Ok(log) = std::env::var("TRY_LOG") {
+                use std::io::Write;
+                let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+                let (busy, calls) = self.under_way(turn);
+                let held = calls.iter().map(|c| format!("{}{}", c.url, if c.held.is_some() { " held" } else { "" }));
+                let mut f = std::fs::OpenOptions::new().append(true).create(true).open(log).unwrap();
+                writeln!(f, "{ms} settled after {still:?}: calls {:?}, work {:?}", held.collect::<Vec<_>>(), busy.iter().map(|(s, w)| format!("{s} {:?} {}", w.kind, w.id)).collect::<Vec<_>>()).unwrap();
+            }
             if self.gate.release_reordered() {
                 continue;
             }

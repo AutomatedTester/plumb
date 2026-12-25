@@ -30,6 +30,14 @@ use spul_timeline::{Query, Store, TimelineReader};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
+import ctypes
+def mark(what):
+    if "TRY_LOG" not in os.environ: return
+    if sys.platform == "win32":
+        t = ctypes.c_uint64(); ctypes.windll.kernel32.GetSystemTimeAsFileTime(ctypes.byref(t)); ms = t.value // 10000 - 11644473600000
+    else:
+        ms = int(os.popen("date +%s%3N").read())
+    with open(os.environ["TRY_LOG"], "a") as f: f.write("%d %s\n" % (ms, what))
 import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
@@ -162,12 +170,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
         if self.path == "/quick":
+            mark("quick at pricing")
             return self.answer(200, {})
         if self.path == "/work":
             # Real time that no probe reports. Not a child process: on a
             # busy machine one can take seconds to start, and after three
             # Spul takes this for waiting on the clock.
-            threading.Event().wait(0.6)
+            mark("work begins")
+            (os.system("sleep 0.6") if "CHILD" in os.environ else threading.Event().wait(0.6))
+            mark("work ends")
             return self.answer(200, {"done": True})
         if self.path == "/poll":
             # Asked before this answers, so that it is under way by then.
@@ -178,8 +189,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path == "/both":
             got = []
+            mark("both begins")
             def ask(path):
+                mark("ask " + path)
                 self.pricing(path)
+                mark("answered " + path)
                 got.append(path)
             asks = [threading.Thread(target=ask, args=[path]) for path in ("/work", "/healthz", "/quick")]
             for one in asks: one.start()
