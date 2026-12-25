@@ -43,7 +43,11 @@ _real_loop_time = asyncio.base_events.BaseEventLoop.time
 
 #: Libraries whose own timers (keep-alive, timeouts) the service does not
 #: wait on: a timer set from their code is the library's, not the service's.
-LIBRARIES = ("aiohttp", "aiohappyeyeballs")
+LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "httpcore", "httpx")
+
+#: What sets a timer on behalf of the code that called it: who that was
+#: decides whose timer it is.
+_BETWEEN = ("asyncio", "anyio", "contextlib", "spul_probe")
 
 #: How long ``clock.advance`` waits for a loop to run one of its timers.
 RUN_TIMEOUT_S = 10.0
@@ -352,13 +356,13 @@ class _RealInstanceCheck(type):
 
 
 def _set_by_library():
-    """Whether the code that set a timer, the first frame outside asyncio
-    and the probe, is one of the ``LIBRARIES``."""
+    """Whether the code that set a timer, the first frame outside asyncio,
+    anyio and the probe, is one of the ``LIBRARIES``."""
     frame = sys._getframe(2)
     while frame is not None:
-        name = frame.f_globals.get("__name__") or ""
-        if not (name == "asyncio" or name.startswith(("asyncio.", "spul_probe."))):
-            return name.split(".", 1)[0] in LIBRARIES
+        package = (frame.f_globals.get("__name__") or "").split(".", 1)[0]
+        if package not in _BETWEEN:
+            return package in LIBRARIES
         frame = frame.f_back
     return False
 
