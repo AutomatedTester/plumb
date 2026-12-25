@@ -517,6 +517,7 @@ const NEEDS: &str = r#"{"name":"app","type":"module","scripts":{"build":"node -e
 fn build(root: &Path, managers: &Path) -> RunItem {
     let params = BuildRunParams {
         targets: None,
+        filter: None,
         max_bytes: None,
     };
     let mut report = driver(root, managers).build(&params).unwrap();
