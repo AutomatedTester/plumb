@@ -8,20 +8,14 @@ concurrency:
   group: windows-try
   cancel-in-progress: true
 jobs:
-  pg:
+  chrome:
     runs-on: windows-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        machine: [1]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - shell: bash
-        run: npm ci >/dev/null && cd examples/checkout && SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN" node --test --test-force-exit test/postgres.test.ts
-      - if: always()
-        shell: bash
-        run: cd examples/checkout && SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN" node many.mjs
-      - if: always()
-        shell: bash
-        run: cd examples/checkout && cp ../../pg-before.ts scripts/postgres.ts && (SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN" node --test --test-force-exit test/postgres.test.ts || true)
+        env:
+          CR_ARGS: '["--headless=new","--disable-renderer-backgrounding"]'
+        run: |
+          export SPUL_CHROME='C:\Program Files\Google\Chrome\Application\chrome.exe' SPUL_CHROMEDRIVER="$ChromeWebDriver\\chromedriver.exe"
+          node crtry.mjs 240 4 8 16 4
