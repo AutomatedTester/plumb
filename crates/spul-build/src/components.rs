@@ -460,7 +460,7 @@ impl Components {
             .map_err(|e| internal(format!("cannot create {}: {e}", site.display())))?;
         let assets = page_url(name);
         let order = vite::Order {
-            report: &dir.join("vite.json"),
+            scratch: dir,
             root,
             package: &package,
             config: config.as_deref(),
