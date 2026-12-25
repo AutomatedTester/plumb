@@ -17,6 +17,7 @@
 //! how often a page goes quiet on its way varies from run to run.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
@@ -28,7 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     bidi::{Awaited, BidiClient, BidiEvent},
-    browser::{message_type, user_context_of, PROBE_CHANNEL, REALM_CREATED},
+    browser::{message_type, user_context_of, BrowserKind, PROBE_CHANNEL, REALM_CREATED},
 };
 
 const REQUEST: &str = "network.beforeRequestSent";
@@ -36,8 +37,58 @@ const STARTED: &str = "network.responseStarted";
 const COMPLETED: &str = "network.responseCompleted";
 const FAILED: &str = "network.fetchError";
 
+/// Chrome's own event for a request, which its BiDi passes on as it comes.
+///
+/// A way around <https://issues.chromium.org/issues/411437610>: its
+/// [`REQUEST`] waits until Chrome has connected to the server, by when the
+/// page can have said that it is idle. Once that is fixed, this and
+/// [`in_bidi_words`] can go, and [`request_event`] is [`REQUEST`] for both, if
+/// that then tells a worker's requests from the page's: while requests are
+/// intercepted it names the page for both, and a worker's code must not run
+/// in the page. An intercept makes it come at once too, but with one Chrome
+/// now and then stops answering for a frame of another origin.
+const CHROME_REQUEST: &str = "goog:cdp.Network.requestWillBeSent";
+
+/// The event that says that a page asked for something.
+fn request_event(kind: BrowserKind) -> &'static str {
+    match kind {
+        BrowserKind::Chrome => CHROME_REQUEST,
+        BrowserKind::Firefox => REQUEST,
+    }
+}
+
 /// The events that say that a page asked for something, and that it came.
-pub(crate) const EVENTS: [&str; 3] = [REQUEST, COMPLETED, FAILED];
+pub(crate) fn events(kind: BrowserKind) -> [&'static str; 3] {
+    [request_event(kind), COMPLETED, FAILED]
+}
+
+/// What [`CHROME_REQUEST`] says, as far as it is needed here, in the words of
+/// [`REQUEST`]. `None` for one of no page: a worker's.
+fn in_bidi_words(params: &Value) -> Option<Value> {
+    let said = &params["params"];
+    let (request, initiator) = (&said["request"], &said["initiator"]);
+    let destination = match said["type"].as_str() {
+        Some("Script") => "script",
+        Some("Stylesheet") => "style",
+        _ => "",
+    };
+    let headers = request["headers"].as_object().into_iter().flatten();
+    let headers: Vec<_> = headers
+        .map(|(name, value)| json!({"name": name, "value": {"type": "string", "value": value}}))
+        .collect();
+    let fragment = request["urlFragment"].as_str().unwrap_or_default();
+    Some(json!({
+        "context": said["frameId"].as_str()?,
+        "initiator": {"type": initiator["type"], "stackTrace": initiator["stack"]},
+        "request": {
+            "request": said["requestId"],
+            "url": format!("{}{fragment}", request["url"].as_str()?),
+            "destination": destination,
+            "initiatorType": null,
+            "headers": headers,
+        },
+    }))
+}
 
 /// Whether a request is for code of the page, whatever asked for it.
 ///
@@ -167,14 +218,26 @@ pub(crate) struct Imports {
 }
 
 impl Imports {
-    pub(crate) fn of(bidi: &BidiClient, user_context: &str) -> Self {
+    pub(crate) fn of(bidi: &BidiClient, kind: BrowserKind, user_context: &str) -> Self {
         let (tx, news) = mpsc::unbounded_channel();
         let pages = Arc::new(Mutex::new(Pages::default()));
         let hearing = pages.clone();
         let user_context = user_context.to_owned();
         let tap = bidi.events_where(move |event| {
             let mut pages = hearing.lock().expect("pages lock");
-            if let Some(heard) = pages.hear(event, &user_context) {
+            let event = match event.method.as_str() {
+                CHROME_REQUEST => match in_bidi_words(&event.params) {
+                    Some(params) => Cow::Owned(BidiEvent {
+                        method: REQUEST.to_owned(),
+                        params,
+                    }),
+                    None => return false,
+                },
+                // The network gate listens to it, and so hears it here too.
+                REQUEST if request_event(kind) != REQUEST => return false,
+                _ => Cow::Borrowed(event),
+            };
+            if let Some(heard) = pages.hear(&event, &user_context) {
                 let _ = tx.send(heard);
             }
             false
@@ -456,6 +519,26 @@ mod tests {
             method: method.into(),
             params,
         }
+    }
+
+    #[test]
+    fn chromes_own_event_says_what_bidis_does() {
+        let said = json!({"event": "Network.requestWillBeSent", "session": "S", "params": {
+            "requestId": "7.1", "frameId": "tab", "type": "Script",
+            "request": {
+                "url": "http://a.test/x.js", "urlFragment": "#y",
+                "headers": {"Origin": "http://a.test"},
+            },
+            "initiator": {"type": "script", "stack": {"callFrames": []}},
+        }});
+        let asked = in_bidi_words(&said).unwrap();
+        assert!(is_code(&asked) && is_called(&asked, false));
+        assert_eq!(asked["context"], "tab");
+        assert_eq!(asked["request"]["request"], "7.1");
+        assert_eq!(asked["request"]["url"], "http://a.test/x.js#y");
+        let mut workers = said;
+        workers["params"]["frameId"] = Value::Null;
+        assert_eq!(in_bidi_words(&workers), None);
     }
 
     #[test]
