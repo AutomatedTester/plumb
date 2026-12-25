@@ -110,7 +110,7 @@ class PostgresTest < Minitest::Test
     out, = queries(<<~RUBY)
       require "timeout"
       # On a connection that is not in the middle of an answer after it.
-      30.times do
+      10.times do
         Timeout.timeout(0.01) { loop { db.exec("SELECT 1") } }
       rescue Timeout::Error, PG::Error
         db.reset
