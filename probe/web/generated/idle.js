@@ -369,6 +369,8 @@ var __spulIdle = (() => {
     const doc = win.document;
     const asked = /* @__PURE__ */ new Set();
     const again = /* @__PURE__ */ new Set();
+    const told = /* @__PURE__ */ new Map();
+    const timings = win.performance?.getEntriesByType?.bind(win.performance);
     const named = /* @__PURE__ */ new Set();
     let inline = false;
     const ran = /* @__PURE__ */ new WeakSet();
@@ -403,6 +405,17 @@ var __spulIdle = (() => {
     const after = (frames, then) => {
       if (frames === 0) then();
       else later(() => after(frames - 1, then));
+    };
+    const isBehind = () => {
+      const fetched = (timings?.("resource") ?? []).filter((one) => one.initiatorType === "script").map((one) => ({ file: bare(one.name), at: one.startTime }));
+      return [...asked].some(({ url, called }) => {
+        const own = called && fetched.find((one) => one.file === bare(url));
+        if (!own) return false;
+        const since = new Set(fetched.filter((one) => one.at >= own.at).map((one) => one.file));
+        return [...since].some(
+          (file) => fetched.filter((one) => one.file === file).length > (told.get(file) ?? 0) && !named.has(file) && elements("script, link", file).length === 0
+        );
+      });
     };
     const letGo = (code, frames) => {
       let quiet = 0;
@@ -439,12 +452,18 @@ var __spulIdle = (() => {
     const settle = () => {
       if (settling) return;
       settling = true;
-      after(RUN_FRAMES, () => {
-        settling = false;
+      let frames = AWAIT_FRAMES;
+      const look = () => {
         const all = [...asked];
-        if (all.some((code) => !code.there)) return;
-        for (const code of all) finish(code);
-      });
+        const there = all.every((code) => code.there);
+        if (there && frames-- > 0 && isBehind()) {
+          later(look);
+          return;
+        }
+        settling = false;
+        if (there) for (const code of all) finish(code);
+      };
+      after(RUN_FRAMES, look);
     };
     const heard = (e) => {
       const script = e?.target;
@@ -470,6 +489,8 @@ var __spulIdle = (() => {
     }
     return {
       started(url, called) {
+        const file = bare(url);
+        told.set(file, (told.get(file) ?? 0) + 1);
         called &&= !(inline && isGecko(win));
         const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
         asked.add({ url, called, there: false, broken: false, finishing: false, end });

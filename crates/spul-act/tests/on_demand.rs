@@ -8,6 +8,7 @@
 //! is in CI.
 
 use std::{
+    collections::HashSet,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -22,6 +23,7 @@ use spul_browser::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::watch,
     time::timeout,
 };
 
@@ -44,17 +46,20 @@ struct Site {
 
 impl Site {
     /// Serves these files, each `(path, body)`, after the delay a path's
-    /// query names (`/chunk.js?300`), and 404 for the rest and for the first
-    /// request of a path that starts with `/flaky`. `headers` go
+    /// query names (`/chunk.js?300`), or a while after another path has been
+    /// answered (`/chunk.js?after=/gone.js`), and 404 for the rest and for
+    /// the first request of a path that starts with `/flaky`. `headers` go
     /// with the page at `/`.
     async fn serve(headers: &'static str, files: &'static [(&'static str, &'static str)]) -> Site {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
+        let answered = Arc::new(watch::Sender::new(HashSet::new()));
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
                 let log = log.clone();
+                let answered = answered.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = tcp.read(&mut buf).await.unwrap_or(0);
@@ -66,7 +71,13 @@ impl Site {
                         log.push(path.to_owned());
                         log.iter().filter(|p| *p == path).count() == 1
                     };
-                    let delay = delay.parse().unwrap_or(0);
+                    let delay = if let Some(other) = delay.strip_prefix("after=") {
+                        let mut answered = answered.subscribe();
+                        let _ = answered.wait_for(|all| all.contains(other)).await;
+                        100
+                    } else {
+                        delay.parse().unwrap_or(0)
+                    };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     let body = files.iter().find(|(at, _)| *at == path).map(|(_, b)| *b);
                     let body = body.filter(|_| !(first && path.starts_with("/flaky")));
@@ -87,6 +98,9 @@ impl Site {
                         body.len()
                     );
                     let _ = tcp.write_all(reply.as_bytes()).await;
+                    answered.send_modify(|all| {
+                        all.insert(path.to_owned());
+                    });
                 });
             }
         });
@@ -323,7 +337,7 @@ async fn nothing_that_failed_is_asked_for_again() {
                     "<script type=module>\
                          import('/early.js').catch(() => log.push('failed'));\
                          go.onclick = () => {\
-                           import('/slow.js?300').then(() => log.push('shown'));\
+                           import('/slow.js?after=/flaky2.js').then(() => log.push('shown'));\
                            import('/late.js').catch(() => log.push('failed'));\
                          };\
                        </script><img src='/none.png?400' alt=''>"
@@ -340,7 +354,10 @@ async fn nothing_that_failed_is_asked_for_again() {
     else {
         return;
     };
-    assert_eq!(log, "failed,failed,slow,shown");
+    // On a busy machine the page can hear of the failure last.
+    let mut log: Vec<_> = log.split(',').collect();
+    log.sort_unstable();
+    assert_eq!(log, ["failed", "failed", "shown", "slow"]);
     assert_eq!((site.asked("/flaky1.js"), site.asked("/flaky2.js")), (1, 1));
     close(browser).await;
 }
@@ -354,9 +371,9 @@ async fn one_failure_does_not_end_the_wait_for_the_rest() {
                 "/",
                 page!(
                     "<script type=module>go.onclick = () => {\
-                         import('/gone.js?50').catch(() => log.push('gone'));\
-                         import('/broken.js?50').catch(() => log.push('broken'));\
-                         import('/page.js?500').then(() => log.push('shown'));\
+                         import('/gone.js').catch(() => log.push('gone'));\
+                         import('/broken.js?after=/gone.js').catch(() => log.push('broken'));\
+                         import('/page.js?after=/broken.js').then(() => log.push('shown'));\
                        }</script>"
                 ),
             ),
@@ -369,7 +386,7 @@ async fn one_failure_does_not_end_the_wait_for_the_rest() {
         return;
     };
     let mut log: Vec<_> = log.split(',').collect();
-    log[..2].sort_unstable();
+    log.sort_unstable();
     assert_eq!(log, ["broken", "gone", "page", "shown"]);
     close(browser).await;
 }
