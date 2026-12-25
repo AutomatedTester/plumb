@@ -571,6 +571,14 @@ pub enum ProbeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The server's markup is one this framework will hydrate, and the
+    /// probe cannot tell when it has. Settling does not wait for it.
+    #[serde(rename = "hydration.unknown")]
+    HydrationUnknown {
+        framework: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 /// The BiDi channel the in-page probe sends [`ProbeMessage`]s on: the
@@ -599,6 +607,10 @@ pub const BUSY_CLOCK: &str = "clock";
 /// The busy reason that marks a lifecycle event: each `app.lifecycle`
 /// produces exactly one busy with only this reason.
 pub const BUSY_LIFECYCLE: &str = "lifecycle";
+
+/// The busy reason while markup the server sent is not live yet, because
+/// the framework that will take it over has not.
+pub const BUSY_HYDRATION: &str = "hydration";
 
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]

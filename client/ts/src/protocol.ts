@@ -170,10 +170,11 @@ export const PROBE_GLOBAL = "__spulProbe";
 
 /**
  * Busy reasons with a fixed meaning: a fresh page before its load event,
- * unhandled input, a timer due at or before the clock's position, and the
- * virtual clock's move (one per `clock.advance`).
+ * unhandled input, a timer due at or before the clock's position, the
+ * virtual clock's move (one per `clock.advance`), a lifecycle event, and a
+ * server's markup that no framework has made live yet.
  */
-export const BUSY_REASONS = ["load", "input", "timer", "clock", "lifecycle"] as const;
+export const BUSY_REASONS = ["load", "input", "timer", "clock", "lifecycle", "hydration"] as const;
 
 export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 
@@ -185,7 +186,9 @@ export type ProbeMessage =
   | { type: "version"; version: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   /** A timer or time source the clock probe could not take over. */
-  | { type: "clock.escaped"; api: string; detail?: string };
+  | { type: "clock.escaped"; api: string; detail?: string }
+  /** Markup this framework will hydrate, where the probe cannot tell when it has. */
+  | { type: "hydration.unknown"; framework: string; detail?: string };
 
 /** Sent by the daemon to the in-page probe through globalThis.__spulProbe.call. */
 export type ProbeCommand =
