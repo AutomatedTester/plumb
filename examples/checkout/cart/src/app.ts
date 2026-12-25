@@ -241,7 +241,7 @@ function readDelivery(given: unknown): Delivery {
   // Postgres keeps no NUL and no half of a surrogate pair, and no address has one.
   const text = (field: string) => {
     const value = of[field];
-    return typeof value === "string" && value.isWellFormed() && !value.includes("\0") ? value.trim() : "";
+    return typeof value === "string" && !/[\0\p{Surrogate}]/u.test(value) ? value.trim() : "";
   };
   const delivery: Delivery = { name: text("name"), address: text("address"), town: text("town"), postcode: text("postcode").toUpperCase() };
   const postcode = /^([A-Z]{1,2}[0-9][A-Z0-9]?)\s*([0-9][A-Z]{2})$/.exec(delivery.postcode);
