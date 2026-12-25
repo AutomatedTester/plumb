@@ -23,6 +23,7 @@ var __spulIdle = (() => {
   var idle_exports = {};
   __export(idle_exports, {
     AWAIT_FRAMES: () => AWAIT_FRAMES,
+    FRAME_ANSWER_MS: () => FRAME_ANSWER_MS,
     FRAME_LOAD_MS: () => FRAME_LOAD_MS,
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
@@ -295,6 +296,8 @@ var __spulIdle = (() => {
       virtual: false,
       reasons: () => [],
       soonDue: () => void 0,
+      carry: () => () => {
+      },
       changed: () => {
       },
       mark: () => {
@@ -733,6 +736,10 @@ var __spulIdle = (() => {
     };
   }
   var REPORT_CHECKS = 3;
+  var ASK = { spulAsk: true };
+  var ANSWER = { spulAnswer: true };
+  var ANSWER_CHECKS = 3;
+  var FRAME_ANSWER_MS = 500;
   var FRAME_LOAD_MS = 2e3;
   var LOADING = /* @__PURE__ */ new Set([LOAD, "navigation"]);
   var BRINGS_A_FRAME = /^(https?|blob|data|about|javascript):/i;
@@ -746,6 +753,25 @@ var __spulIdle = (() => {
       { capture: true }
     );
   }
+  function ownProbe(frame) {
+    try {
+      return frame.__spulProbe;
+    } catch {
+      return void 0;
+    }
+  }
+  function onMessage(win, kind, heard) {
+    win.addEventListener(
+      "message",
+      (e) => {
+        const event = e;
+        if (event?.data?.[kind] !== true) return;
+        event.stopImmediatePropagation?.();
+        if (event.source) heard(event.source);
+      },
+      { capture: true }
+    );
+  }
   function trackAddedFrames(win, tracker, later, setTimeout, gaveUp) {
     const seen2 = /* @__PURE__ */ new WeakSet();
     const started = /* @__PURE__ */ new WeakSet();
@@ -755,7 +781,19 @@ var __spulIdle = (() => {
       started.add(frame);
       tracker.recheck();
     };
-    const loaded = (frame) => tracker.after(REPORT_CHECKS, () => start(frame));
+    const loaded = (frame) => {
+      if (started.has(frame)) return;
+      const iframe = added().find((one) => one.contentWindow === frame);
+      if (iframe?.hasAttribute?.("sandbox") && !iframe.sandbox?.contains("allow-scripts")) {
+        tracker.after(REPORT_CHECKS, () => start(frame));
+        return;
+      }
+      const ask = ownProbe(frame)?.ask;
+      if (ask) ask(() => tracker.after(1, () => start(frame)));
+      else frame.postMessage?.(ASK, "*");
+      setTimeout(() => start(frame), FRAME_ANSWER_MS);
+    };
+    onMessage(win, "spulAnswer", start);
     if (doc?.readyState === "complete") {
       for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
     }
@@ -959,14 +997,18 @@ var __spulIdle = (() => {
       win.fetch = function(input, init) {
         const what = describeRequest(input, init);
         const end = tracker.begin(`fetch ${what}`);
+        const joinChain = clock.carry();
+        const signal = init?.signal ?? input?.signal;
         try {
           return fetch.call(win, input, init).then(
             (r) => {
-              trackBody(r, what, tracker);
+              joinChain();
+              trackBody(r, what, signal, tracker, clock);
               end();
               return r;
             },
             (e) => {
+              if (!signal?.aborted) joinChain();
               end();
               throw e;
             }
@@ -981,14 +1023,30 @@ var __spulIdle = (() => {
     if (xhr) {
       const open = xhr.open;
       const send = xhr.send;
+      const abort = xhr.abort;
       const what = /* @__PURE__ */ new WeakMap();
+      const joins = /* @__PURE__ */ new WeakMap();
+      const heard = /* @__PURE__ */ new WeakSet();
+      const answered = function() {
+        if (this.readyState !== 4) return;
+        joins.get(this)?.();
+        joins.delete(this);
+      };
       xhr.open = function(...args) {
         what.set(this, `${String(args[0]).toUpperCase()} ${String(args[1])}`);
+        joins.delete(this);
+        if (!heard.has(this)) this.addEventListener("readystatechange", answered);
+        heard.add(this);
         return open.apply(this, args);
+      };
+      xhr.abort = function() {
+        joins.delete(this);
+        return abort.call(this);
       };
       xhr.send = function(body) {
         const end = tracker.begin(`xhr ${what.get(this) ?? "request"}`);
         this.addEventListener("loadend", end, { once: true });
+        joins.set(this, clock.carry());
         try {
           return send.call(this, body);
         } catch (e) {
@@ -1186,6 +1244,12 @@ var __spulIdle = (() => {
       trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
       trackLeaving(win, tracker, setTimeout);
     } else {
+      const ask = (answered) => tracker.after(ANSWER_CHECKS, () => {
+        tracker.report();
+        answered();
+      });
+      probeGlobal(win).ask = ask;
+      onMessage(win, "spulAsk", (page) => ask(() => page.postMessage?.(ANSWER, "*")));
       trackAddedFrames(win, tracker, later, setTimeout, () => {
       });
     }
@@ -1344,7 +1408,7 @@ var __spulIdle = (() => {
     return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
-  function trackBody(response, what, tracker) {
+  function trackBody(response, what, signal, tracker, clock) {
     if (typeof response !== "object" || response === null) return;
     const r = response;
     for (const name of BODY_READERS) {
@@ -1352,9 +1416,14 @@ var __spulIdle = (() => {
       if (typeof read !== "function") continue;
       r[name] = (...args) => {
         const end = tracker.begin(`read ${what}`);
+        const joinChain = clock.carry();
+        const isRead = () => {
+          if (!signal?.aborted) joinChain();
+          end();
+        };
         try {
           const reading = read.apply(response, args);
-          reading.then(end, end);
+          reading.then(isRead, isRead);
           return reading;
         } catch (e) {
           end();
