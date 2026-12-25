@@ -38,6 +38,7 @@ if __name__ == "__main__":
 
 SHOP = """
 import datetime, json, os
+from asgiref.sync import async_to_sync
 from django.db import connection, transaction
 from django.db.backends.signals import connection_created
 from django.http import HttpResponse
@@ -59,13 +60,33 @@ def send_receipt(order, attempt=1):
     if order == "retried" and attempt == 1:
         later = timezone.now() + datetime.timedelta(minutes=10)
         send_receipt.using(run_after=later).enqueue(order, attempt=2)
+    if order == "unspeakable":
+        raise Unspeakable()
     if order == "fails":
         raise RuntimeError("the mail provider is down")
 
+class Unspeakable(Exception):
+    def __str__(self):
+        raise RuntimeError("it cannot say")
+
 def order(request, name):
-    with transaction.atomic():
+    if name == "by-hand":
+        # The application commits by itself.
+        transaction.set_autocommit(False)
         send_receipt.enqueue(name)
-        if name == "rolled-back":
+        transaction.commit()
+        transaction.set_autocommit(True)
+        return HttpResponse("ordered")
+    with transaction.atomic():
+        if name == "rolled-back-async":
+            async_to_sync(send_receipt.aenqueue)(name)
+        else:
+            result = send_receipt.enqueue(name)
+        if name == "gone":
+            # Not a task any more, by the time it is run.
+            from django_tasks_db.models import DBTaskResult
+            DBTaskResult.objects.filter(id=result.id).update(task_path="shop.order")
+        if name.startswith("rolled-back"):
             transaction.set_rollback(True)
     return HttpResponse("ordered")
 
@@ -149,8 +170,9 @@ def test_a_task_is_a_job_in_the_trace_of_the_request_that_queued_it(tmp_path):
             assert ran == {"kind": "job", "id": "default " + id, "detail": "send_receipt", "trace_id": TRACE_ID}
             await until(lambda: worker.work() == [], "the worker to be idle")
             # Looking for tasks is the worker's own, on time of its own.
-            looked = [sql for own, sql in shop.noted("queries") if not own and "SELECT" in sql and "READY" in sql]
-            assert looked == []
+            queries = shop.noted("queries")
+            assert any("SELECT" in sql for _, sql in queries)
+            assert [sql for own, sql in queries if not own] == []
             assert not [m for p in (web, worker) for m in p.messages if m["type"] == "escaped"]
 
     asyncio.run(main())
@@ -181,12 +203,31 @@ def test_a_task_that_fails_says_why_and_one_rolled_back_was_never_queued(tmp_pat
     async def main():
         async with Shop(tmp_path) as shop:
             await shop.order("rolled-back")
+            await shop.order("rolled-back-async")
             await shop.order("fails")
             await until(lambda: len(shop.jobs()) == 3, "the records")
             assert [j[:4] for j in shop.jobs()] == [
                 ("web", "queued", "send_receipt", None),
                 ("worker", "started", "send_receipt", None),
                 ("worker", "failed", "send_receipt", "the mail provider is down"),
+            ]
+
+    asyncio.run(main())
+
+
+def test_the_worker_goes_on_after_a_task_the_probe_cannot_name_or_quote(tmp_path):
+    async def main():
+        async with Shop(tmp_path) as shop:
+            for count, name in enumerate(["gone", "unspeakable", "by-hand"], 1):
+                await shop.order(name)
+                await until(lambda: len(shop.jobs()) == 3 * count, "the records of " + name)
+            assert [j[1:3] for j in shop.jobs() if j[0] == "worker"] == [
+                ("started", "order"),
+                ("failed", "order"),
+                ("started", "send_receipt"),
+                ("failed", "send_receipt"),
+                ("started", "send_receipt"),
+                ("finished", "send_receipt"),
             ]
 
     asyncio.run(main())
