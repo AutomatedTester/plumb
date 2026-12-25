@@ -162,8 +162,9 @@ Then the code has to run:
   the probe gives the page two more real frames.
 
 Code that is there and awaits something that nothing pending will bring, such
-as a timer of the virtual clock, is not waited for: once only that is left,
-two more frames end the wait.
+as a timer of the virtual clock, does not hold the page for ever: once only that
+is left, the wait ends after thirty real frames, about half a second. Two
+would not do, as a large module can take longer to compile on a busy machine.
 
 An answer can wait for the clock to move (a delay in the world, a service's
 own timer), and settling does not wait for that answer. So neither
