@@ -104,8 +104,9 @@ const PROBE_GRACE: Duration = Duration::from_secs(5);
 /// ready, so it may only just have been started.
 const WORKER_GRACE: Duration = READY_TIMEOUT;
 
-/// How often a worker that is awaited is looked at, to see if it exited.
-const WORKER_EVERY: Duration = Duration::from_millis(50);
+/// How often what a session starts is looked at, to see if it exited, while
+/// a probe is awaited.
+const RUNS_EVERY: Duration = Duration::from_millis(50);
 
 /// How long a service whose probe has gone has to exit.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -2209,33 +2210,19 @@ impl Live {
     /// Waits until every probe is connected and the services have settled
     /// from starting: from here on, what they do is the test's.
     async fn ready(&self) -> EngineResult<()> {
-        let mut changes = self.hub.changes();
         let began = Instant::now();
+        // Those whose probe has connected, if only for a while: one that
+        // runs `exec` connects again.
+        let mut seen = BTreeSet::new();
         loop {
-            let connected = self.hub.connected(&self.session);
-            // Services come before their workers, and have less time.
-            let mut missing: Vec<_> = self.probes.difference(&connected).collect();
-            missing.sort_by_key(|member| member.worker);
-            let Some(member) = missing.first() else {
+            self.all_in(began, &mut seen).await?;
+            self.settle().await?;
+            self.see_exits().await;
+            self.all_run().await?;
+            if self.missing().is_empty() {
                 break;
-            };
-            let (grace, state) = match member.worker {
-                Some(_) => (WORKER_GRACE, "started"),
-                None => (PROBE_GRACE, "is ready"),
-            };
-            if began.elapsed() > grace {
-                return Err(internal(format!(
-                    "{member} {state} but its probe never connected: see its output, or run the \
-                     service without one (probe = false in [services.{}])",
-                    member.service
-                ))
-                .into());
             }
-            let _ = tokio::time::timeout(WORKER_EVERY, changes.changed()).await;
-            self.workers_run().await?;
         }
-        self.settle().await?;
-        self.workers_run().await?;
         self.scribe.ready.store(true, Ordering::SeqCst);
         self.gate.begin_faults();
         Ok(())
@@ -2243,20 +2230,76 @@ impl Live {
 }
 
 impl Live {
-    /// Fails if a worker has exited, with what it wrote.
-    async fn workers_run(&self) -> EngineResult<()> {
+    /// The services and workers whose probe is not connected, though each
+    /// loads one, services first.
+    fn missing(&self) -> Vec<&Member> {
+        let connected = self.hub.connected(&self.session);
+        let missing = self.probes.iter().filter(|m| !connected.contains(m));
+        let mut missing: Vec<_> = missing.collect();
+        missing.sort_by_key(|member| member.worker);
+        missing
+    }
+
+    /// Waits until every probe is connected, or one has had its time.
+    async fn all_in(&self, began: Instant, seen: &mut BTreeSet<Member>) -> EngineResult<()> {
+        let mut changes = self.hub.changes();
+        loop {
+            changes.borrow_and_update();
+            seen.extend(self.hub.connected(&self.session));
+            self.all_run().await?;
+            let missing = self.missing();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for member in missing {
+                let new = !seen.contains(member);
+                let (grace, state) = match member.worker {
+                    Some(_) => (WORKER_GRACE, "started"),
+                    None if new => (PROBE_GRACE, "is ready"),
+                    None => (WORKER_GRACE, "is ready"),
+                };
+                if began.elapsed() > grace {
+                    let what = match new {
+                        true => "its probe never connected",
+                        false => "its probe did not connect again",
+                    };
+                    return Err(internal(format!(
+                        "{member} {state} but {what}: run the service without one (probe = \
+                         false in [services.{}]), or see its output:\n{}",
+                        member.service,
+                        self.output(member)
+                    ))
+                    .into());
+                }
+            }
+            let _ = tokio::time::timeout(RUNS_EVERY, changes.changed()).await;
+        }
+    }
+
+    /// What one of them has written, or that it wrote nothing.
+    fn output(&self, member: &Member) -> String {
+        let running = self.running.lock().expect("running lock");
+        let its = running.iter().find(|r| r.member == *member);
+        let lines = its.map(Running::output).unwrap_or_default();
+        match lines.is_empty() {
+            true => "(no output)".to_owned(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// Fails if a service or a worker has exited, with what it wrote.
+    async fn all_run(&self) -> EngineResult<()> {
         let exited = {
             let mut running = self.running.lock().expect("running lock");
-            let mut workers = running.iter_mut();
-            let exited = workers.position(|r| r.member.worker.is_some() && r.exited().is_some());
+            let exited = running.iter_mut().position(|r| r.exited().is_some());
             exited.map(|at| running.remove(at))
         };
-        let Some(mut worker) = exited else {
+        let Some(mut gone) = exited else {
             return Ok(());
         };
-        let why = worker.why_exited("as the session started").await;
+        let why = gone.why_exited("as the session started").await;
         // Whatever it started may still run.
-        let _ = worker.stop().await;
+        let _ = gone.stop().await;
         why.map_or(Ok(()), |why| Err(why.into()))
     }
 }

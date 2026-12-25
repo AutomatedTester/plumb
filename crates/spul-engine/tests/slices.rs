@@ -719,17 +719,23 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
     }
 }
 
-/// What pricing's worker does: asks the shop something a second from now, on
-/// its own clock, then ends if it is told to.
+/// What pricing's worker does: tells the shop that it is up, then asks it
+/// something a second later on its own clock, or ends if it is told to.
 const WORKER: &str = r#"
 import asyncio, os, sys, urllib.request
 
+def ask(path):
+    urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + path).close()
+
 async def work():
-    await asyncio.sleep(1)
+    later = asyncio.create_task(asyncio.sleep(1))
+    await asyncio.sleep(0)
+    ask("/count")
+    await later
     if "ENDS" in os.environ:
         print("no such queue", flush=True)
         os._exit(4)
-    urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + "/up").close()
+    ask("/up")
     await asyncio.Event().wait()
 
 if "PORT" in os.environ or "FAILS" in os.environ:
@@ -748,15 +754,39 @@ fn with_worker(pricing: &str) -> tempfile::TempDir {
     dir
 }
 
+/// Waits until the services and workers have made this many calls that were
+/// answered. A session does not wait for a worker's own code to run.
+async fn answered(api: &Api, calls: usize) {
+    let done = || {
+        let events = api.events(Stream::Network).into_iter();
+        events.filter(|e| e.body["phase"] == "response").count()
+    };
+    let all = async {
+        while done() < calls {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let all = tokio::time::timeout(Duration::from_secs(30), all);
+    all.await.expect("the calls are answered");
+}
+
 #[tokio::test]
 async fn a_worker_runs_beside_its_service_on_the_worlds_clock() {
     let dir = with_worker("");
     let api = start(dir.path()).await.unwrap();
-    assert!(service_events(&api).is_empty());
+    answered(&api, 1).await;
     let params = json!({"ms": 1000});
     api.call(Method::ClockAdvance, params).await.unwrap();
-    let shops = ["service:shop received /up", "service:shop answered /up"];
-    assert_eq!(service_events(&api), shops);
+    let shops = [
+        "received /count",
+        "answered /count",
+        "received /up",
+        "answered /up",
+    ];
+    assert_eq!(
+        service_events(&api),
+        shops.map(|e| format!("service:shop {e}"))
+    );
     let calls = api.events(Stream::Network);
     assert_eq!(calls[0].origin.as_ref().unwrap().process, "service:pricing");
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
@@ -785,18 +815,35 @@ async fn a_worker_that_does_not_start_is_a_tool_error_with_its_output() {
 }
 
 #[tokio::test]
+async fn a_service_that_exits_while_its_worker_is_awaited_says_why() {
+    // The worker's program loads its probe only a while after it started.
+    let slow = "import subprocess, sys, time\ntime.sleep(20)\n\
+                subprocess.call([sys.executable, 'worker.py'])\n";
+    let dir = with_worker("env = { FADES = \"1\" }");
+    std::fs::write(dir.path().join("slow.py"), slow).unwrap();
+    rewrite(dir.path(), "spul.toml", "\"worker.py", "\"-S\", \"slow.py");
+    let fades = "if \"FADES\" in os.environ:\n    def fade():\n        \
+                 threading.Event().wait(0.5)\n        print('lost the database', flush=True)\n        \
+                 os._exit(3)\n    threading.Thread(target=fade).start()\n\n\
+                 http.server.ThreadingHTTPServer((";
+    rewrite(
+        dir.path(),
+        "app.py",
+        "http.server.ThreadingHTTPServer((",
+        fades,
+    );
+    let error = start(dir.path()).await.err().unwrap();
+    for part in ["service pricing exited", "3", "lost the database"] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+}
+
+#[tokio::test]
 async fn a_worker_without_a_probe_runs_too() {
     let dir = with_worker("probe = false");
     let api = start(dir.path()).await.unwrap();
     // On real time, which nothing here waits for.
-    let asked = async {
-        while api.events(Stream::Network).is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(30), asked)
-        .await
-        .unwrap();
+    answered(&api, 2).await;
     api.send("shop", "GET", "/up").await;
     let run = api.end().await;
     assert_eq!(run.outcome, RunOutcome::Pass);
@@ -807,6 +854,7 @@ async fn a_worker_without_a_probe_runs_too() {
 async fn a_worker_that_exits_fails_the_test_and_the_run_says_which() {
     let dir = with_worker("env = { ENDS = \"1\" }");
     let api = start(dir.path()).await.unwrap();
+    answered(&api, 1).await;
     let params = json!({"ms": 1000});
     api.call(Method::ClockAdvance, params).await.unwrap();
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
