@@ -582,6 +582,51 @@ async fn a_bundlers_preloads_are_waited_for() {
 }
 
 #[tokio::test]
+async fn a_chunk_vite_preloads_is_waited_for_until_it_has_run() {
+    // The links that Vite's build makes for a chunk and what it needs, just
+    // before it imports the chunk, which takes many frames to run.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>\
+                         const lazy = (...files) => {\
+                           for (const file of files) {\
+                             const l = document.createElement('link');\
+                             l.rel = 'modulepreload'; l.as = 'script'; l.crossOrigin = '';\
+                             l.href = file;\
+                             document.head.appendChild(l);\
+                           }\
+                           return Promise.resolve().then(() => import(files[0]));\
+                         };\
+                         go.onclick = () => lazy('/page.js', '/part.js?100')\
+                           .then(() => log.push('shown'));\
+                       </script>"
+                ),
+            ),
+            (
+                "/page.js",
+                "import '/part.js?100';\
+                 const until = performance.now() + 100;\
+                 while (performance.now() < until)\
+                   await crypto.subtle.digest('SHA-1', new Uint8Array(9));\
+                 log.push('page');",
+            ),
+            ("/part.js", "log.push('part');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "part,page,shown");
+    assert_eq!((site.asked("/page.js"), site.asked("/part.js")), (1, 1));
+    close(browser).await;
+}
+
+#[tokio::test]
 async fn a_chunk_being_preloaded_is_waited_for() {
     let Some((browser, _, log)) = pressed(
         "",

@@ -1136,6 +1136,16 @@ function withCode(...fetched: string[]) {
   const entries = () =>
     fetched.map((name, at) => ({ name, startTime: at, initiatorType: "script" }));
   Object.assign(w.win, { performance: { getEntriesByType: entries } });
+  let added: (changes: unknown[]) => void = () => {};
+  const MutationObserver = class {
+    constructor(tell: typeof added) {
+      added = tell;
+    }
+    observe() {}
+  };
+  Object.assign(w.win, { MutationObserver });
+  /** Adds an element to the page. */
+  const add = (element: object) => added([{ addedNodes: [element] }]);
   Object.assign(w.win.document, { readyState: "complete" });
   const { t, sent } = tracker();
   const imported: string[] = [];
@@ -1150,7 +1160,7 @@ function withCode(...fetched: string[]) {
       await tick();
     }
   };
-  return { win: w.win, fetched, sent, code, imported, runs, frames };
+  return { win: w.win, add, fetched, sent, code, imported, runs, frames };
 }
 
 const QUIET = { type: "idle", version: 1 };
@@ -1229,6 +1239,38 @@ test("a script the daemon never tells of holds an import up only for a while", a
   p.code.ended("/page.js", true);
   await p.frames(AWAIT_FRAMES + RUN_FRAMES);
   assert.deepEqual(p.imported, ["/page.js"]);
+});
+
+/** The link with which Vite's build preloads a chunk that it then imports. */
+const viteLink = (href: string) => ({
+  localName: "link",
+  rel: "modulepreload",
+  as: "script",
+  crossOrigin: "anonymous",
+  href,
+});
+
+test("a chunk that Vite's build preloads is imported again, as it imports it", async () => {
+  const p = withCode();
+  p.add(viteLink("/page.js"));
+  p.code.started("/page.js", false);
+  p.code.ended("/page.js", true);
+  await p.frames(RUN_FRAMES + 2);
+  assert.deepEqual(p.imported, ["/page.js"]);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  p.runs.get("/page.js")!();
+  await p.frames(1);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("a module that a page only preloads is not imported", async () => {
+  const p = withCode();
+  p.add({ ...viteLink("/next.js"), as: "", crossOrigin: null });
+  p.code.started("/next.js", false);
+  p.code.ended("/next.js", true);
+  await p.frames(AWAIT_FRAMES);
+  assert.deepEqual(p.imported, []);
+  assert.deepEqual(p.sent.at(-1), QUIET);
 });
 
 test("one that failed does not end the wait for the others", async () => {
