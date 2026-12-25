@@ -144,7 +144,7 @@ impl Environment {
 
     /// This directory, then those a variable lists.
     fn with_directory(&self, name: &str, dir: &Path) -> String {
-        let dir = dir.to_string_lossy().into_owned();
+        let dir = whole(dir).to_string_lossy().into_owned();
         match self.inherited.get(name).filter(|v| !v.is_empty()) {
             Some(existing) => format!("{dir}{}{existing}", path_separator()),
             None => dir,
@@ -156,15 +156,21 @@ impl Environment {
 /// relative. Node.js imports a path that holds a `#`, or any on Windows,
 /// only so. It has no space or quote, which `NODE_OPTIONS` would split at.
 fn file_url(path: &Path) -> String {
-    let path = match std::path::absolute(path) {
-        Ok(whole) if !path.has_root() => whole,
-        _ => path.to_path_buf(),
-    };
+    let path = whole(path);
     let path = path.to_string_lossy();
     if cfg!(windows) {
         windows_url(&path)
     } else {
         format!("file://{}", percent_encoded(&path))
+    }
+}
+
+/// A path that is relative to Spul's own directory, in full: a service has
+/// another. One with a root is as it was given.
+fn whole(path: &Path) -> PathBuf {
+    match std::path::absolute(path) {
+        Ok(whole) if !path.has_root() => whole,
+        _ => path.to_path_buf(),
     }
 }
 
