@@ -112,6 +112,31 @@ paragraph ""
 "##,
     },
     Fixture {
+        name: "lines that a page keeps apart stay apart",
+        html: "<pre>Paid\n<!-- -->Shipped <!-- -->today</pre>",
+        tree: r##"
+text "Paid"
+text "Shipped today"
+"##,
+    },
+    Fixture {
+        name: "texts shown in different slots stay apart",
+        html: r##"<div id="host">One<!-- -->Two<!-- -->Three</div><script>
+          const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+          root.innerHTML = "<p><slot></slot></p><h2><slot></slot></h2>";
+          const [one, two, three] = [...host.childNodes].filter((n) => n.nodeType === 3);
+          const [p, h2] = root.querySelectorAll("slot");
+          p.assign(one, three);
+          h2.assign(two);
+        </script>"##,
+        tree: r##"
+paragraph ""
+  text "One"
+  text "Three"
+heading "Two"
+"##,
+    },
+    Fixture {
         name: "an anchor without href is just text",
         html: r##"<a href="/a">Home</a><a>Not a link</a>"##,
         tree: r##"
