@@ -314,8 +314,6 @@ response = { dir = "examples/shop-react/dist", fallback = "index.html", except =
 [[world.overrides]]
 tests = "@spul/shop-next::*"
 slice = "shop-next"
-# React waits 300 ms between one part of a page that it streams in and the next.
-clock = { soon_ms = 300 }
 
 [world.overrides.fixtures.shop-next-mail]
 match = { method = "POST", url = "https://api.resend.com/emails" }

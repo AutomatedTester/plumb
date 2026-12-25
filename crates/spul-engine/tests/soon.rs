@@ -149,7 +149,7 @@ fn settle(from: f64, to: f64) -> (f64, f64, String) {
 
 const CHAIN: &str = r#"<button onclick="
   setTimeout(() => { say('Checked'); setTimeout(() => say('Sent'), 20); }, 5);
-  setTimeout(() => say('Reminded'), 51);
+  setTimeout(() => say('Reminded'), 301);
 ">Pay</button>"#;
 
 #[tokio::test]
@@ -170,13 +170,13 @@ async fn a_tap_runs_the_timers_it_set_that_fall_due_soon_and_says_so_once() {
     assert!(moved["body"]["fired"].as_u64().unwrap() >= 2, "{moved}");
 
     // The last waits for the clock, which goes just as far as it is asked.
-    let params = json!({"ms": 25});
+    let params = json!({"ms": 275});
     app.call(Method::ClockAdvance, params).await.unwrap();
     assert_eq!(app.says().await.len(), 2);
     app.call(Method::ClockAdvance, json!({"ms": 1}))
         .await
         .unwrap();
-    assert_eq!(app.says().await.last().unwrap(), "Reminded at 51");
+    assert_eq!(app.says().await.last().unwrap(), "Reminded at 301");
     app.end().await;
 }
 
@@ -197,7 +197,7 @@ async fn a_page_that_loads_runs_its_soon_timers_also_in_a_frame() {
     // The frame says its own time: its clock moves before the page's does.
     let page = r#"<iframe srcdoc="<script>
       setTimeout(() => parent.say('Framed ' + Date.now() % 1000), 20);
-      setTimeout(() => parent.say('Late'), 60);
+      setTimeout(() => parent.say('Late'), 400);
     </script>"></iframe><script>setTimeout(() => say('Loaded'), 30)</script>"#;
     let Some(app) = app("", &[("/", page)]).await else {
         return;
@@ -217,14 +217,14 @@ async fn an_animation_that_never_ends_moves_the_clock_for_no_tap_after_it_began(
     let Some(app) = app("", &[("/", page)]).await else {
         return;
     };
-    assert_eq!(app.at().await, 50.0);
+    assert_eq!(app.at().await, 300.0);
     for _ in 0..3 {
         app.tap("Tap").await;
     }
-    assert_eq!(app.at().await, 50.0);
+    assert_eq!(app.at().await, 300.0);
     // A tap that asks for a frame of its own gets it.
     app.tap("Draw").await;
-    assert_eq!(app.says().await, ["Tapped at 50", "Drawn at 66"]);
+    assert_eq!(app.says().await, ["Tapped at 300", "Drawn at 316"]);
     assert_eq!(app.moves().await.len(), 2);
     app.end().await;
 }
@@ -233,14 +233,13 @@ async fn an_animation_that_never_ends_moves_the_clock_for_no_tap_after_it_began(
 async fn a_page_a_soon_timer_opens_starts_where_the_clock_is() {
     let first = r#"<button onclick="setTimeout(() => location.href = '/next', 30)">Go</button>"#;
     let next = r#"<h1>Next</h1><script>say('Opened'); setTimeout(() => say('Ready'), 10);
-      setTimeout(() => say('Later'), 40);</script>"#;
+      setTimeout(() => say('Later'), 400);</script>"#;
     let Some(app) = app("", &[("/", first), ("/next", next)]).await else {
         return;
     };
     let done = app.tap("Go").await;
     // The reply is the new page, whole.
     assert_eq!(done["diff"]["ops"][0]["op"], "root", "{done}");
-    // The second is due at 70: soon for its page, but not for this tap.
     assert_eq!(app.says().await, ["Opened at 30", "Ready at 40"]);
     assert_eq!(app.moves().await.len(), 1);
     assert_eq!(app.at().await, 40.0);
@@ -252,19 +251,19 @@ async fn typing_waits_out_a_short_debounce_and_leaves_a_long_one_to_the_clock() 
     let page = r#"<label>Name <input oninput="
         clearTimeout(window.short); clearTimeout(window.long);
         window.short = setTimeout(() => say('Checked ' + this.value), 30);
-        window.long = setTimeout(() => say('Searched ' + this.value), 300);
+        window.long = setTimeout(() => say('Searched ' + this.value), 400);
       "></label>"#;
     let Some(app) = app("", &[("/", page)]).await else {
         return;
     };
     app.act("type", "textbox", "Name", Some("Sam")).await;
     assert_eq!(app.says().await, ["Checked Sam at 30"]);
-    app.call(Method::ClockAdvance, json!({"ms": 270}))
+    app.call(Method::ClockAdvance, json!({"ms": 370}))
         .await
         .unwrap();
     assert_eq!(
         app.says().await,
-        ["Checked Sam at 30", "Searched Sam at 300"]
+        ["Checked Sam at 30", "Searched Sam at 400"]
     );
     app.end().await;
 }
@@ -273,10 +272,10 @@ async fn typing_waits_out_a_short_debounce_and_leaves_a_long_one_to_the_clock() 
 async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
     let page = r#"<button onclick="again()">Go</button><script>
       let n = 0;
-      // Each is set by an answer, and so has an end of its own.
+      // Each is set by an answer, and so begins a chain of its own.
       const again = () => fetch('/').then((r) => r.text()).then(() => {
         say('Asked ' + ++n);
-        setTimeout(again, 20);
+        setTimeout(again, 250);
       });
       </script>"#;
     let Some(app) = app("", &[("/", page)]).await else {
@@ -285,8 +284,14 @@ async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
     app.tap("Go").await;
     assert_eq!(
         app.says().await,
-        ["Asked 1 at 0", "Asked 2 at 20", "Asked 3 at 40"]
+        [
+            "Asked 1 at 0",
+            "Asked 2 at 250",
+            "Asked 3 at 500",
+            "Asked 4 at 750",
+            "Asked 5 at 1000"
+        ]
     );
-    assert_eq!(app.at().await, 40.0);
+    assert_eq!(app.at().await, 1000.0);
     app.end().await;
 }

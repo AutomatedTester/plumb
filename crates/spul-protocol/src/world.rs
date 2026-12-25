@@ -278,8 +278,9 @@ pub struct ClockDecl {
 }
 
 /// The default of [`ClockDecl::soon_ms`]: long enough for the timers that
-/// libraries use to gather work, too short for a person to see.
-pub const SOON_MS: u32 = 50;
+/// libraries use to gather work and for the 300 ms that React leaves between
+/// two parts of a page.
+pub const SOON_MS: u32 = 300;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

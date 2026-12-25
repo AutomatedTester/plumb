@@ -235,7 +235,7 @@ the animations the page drives, `Math.random` and
 - **Starting.** The daemon writes a `ProbeClockConfig`,
   `{ now_ms, seed, soon_ms }`, into the clock probe's preload function
   text, such as
-  `(send) => installClock(send, {"now_ms": 946684800000, "seed": 0, "soon_ms": 50})`.
+  `(send) => installClock(send, {"now_ms": 946684800000, "seed": 0, "soon_ms": 300})`.
   `now_ms` is the clock's current position as a `Date.now` value, so a
   document loaded after the clock moved starts where the clock is. The
   daemon replaces this preload script each time the clock moves.
@@ -246,25 +246,33 @@ the animations the page drives, `Math.random` and
   clock to move, and the probe reports busy with `timer` until it has
   finished. `requestIdleCallback` callbacks are timers due now. A timer due
   later waits for the clock to move, and does not keep the page busy.
-- **Due soon.** Libraries put off work by a few milliseconds to gather it
-  up, as form validation does, and nobody would see the wait. So whatever
-  waits for the page to settle, other than `clock.advance`, also runs the
-  page's soon timers and moves the clock to them.
-  - A timer or animation frame is *soon* when it falls due at most
-    `clock.soon_ms` (50 by default) after it was set. One set by a timer's
-    callback, or by the promise reactions that follow it, has the same end
-    as that timer: it is soon only if it falls due by then. So an animation
-    that asks for a frame in each frame stops being soon after 50 ms and is
-    never sought out again. `setInterval` is not soon.
+- **Due soon.** Libraries put off work for a moment: form validation by a few
+  milliseconds to gather it up, a search box until the typing stops, React by
+  300 ms between showing one part of a page and the next. Nobody takes the
+  page for done before that. So whatever waits for the page to settle, other
+  than `clock.advance`, also runs the page's soon timers and moves the clock
+  to them.
+  - A timer is *soon* when it was set to fall due at most `clock.soon_ms`
+    (300 by default) later. Those set by a soon timer's callback, or by the
+    promise reactions that follow it, make a chain with it, as when React
+    shows one part of a page after another. A timer in a chain is soon only
+    if it also falls due within a second of when the chain's first was set.
+  - An animation frame is soon in the same way, but a chain of frames ends
+    `soon_ms` after its first. So most transitions finish, and an animation
+    that asks for a frame in each frame is not sought out again after that.
+  - `setInterval` is not soon.
   - The probe gets `soon_ms` in its `ProbeClockConfig` and reports when the
     earliest pending soon timer falls due as `soon_due_ms`, on `idle` and
     on `busy`, and sends the message again when that changes. The marks
     (`busy` with only `input`, `clock` or `lifecycle`, and a fresh probe's
     `load`) never carry it and are never repeated. A frame posts its own
     with its reasons; the top-level document reports the earliest of all.
+    A page is busy from when an iframe is added until the frame's `load`
+    event or its first report, so a new frame's timers are not missed.
   - The daemon notes the clock's position when it starts to wait. Once the
-    page is idle, or waits only for services that themselves wait on the
-    clock, and `soon_due_ms` is at most `soon_ms` after that position, it
+    page is idle, or waits only for its hydration or for services that
+    themselves wait on the clock, and `soon_due_ms` is at most a second after
+    that position, it
     moves every clock of the session to it as `clock.advance` does, and
     waits on. Otherwise the page has settled. The limit does not move while
     it waits, so a page whose answers set new timers cannot keep it going.

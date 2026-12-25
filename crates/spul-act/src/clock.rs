@@ -32,7 +32,7 @@ use spul_protocol::{
 };
 use spul_timeline::TimelineWriter;
 
-use crate::{settle_recording, ActResult, SettleFrom, Settled};
+use crate::{settle::settle_or_soon, ActResult, SettleFrom, Settled};
 
 /// One session's virtual clock: where it started, where it is, and the
 /// seed for random numbers.
@@ -72,12 +72,16 @@ pub trait NewDocuments: Send + Sync {
 /// How whatever waits for a page to settle runs the page's soon timers
 /// ("Due soon" in `spec/probe.md`): once the page is idle it moves the
 /// clock to the next one, waits on, and has settled when none is left that
-/// falls due by `soon_ms` after the wait began.
+/// falls due by [`SOON_LIMIT_MS`] after the wait began.
 pub struct Soon<'a> {
     pub clock: &'a VirtualClock,
     pub beside: Option<&'a dyn Beside>,
     pub documents: &'a dyn NewDocuments,
 }
+
+/// How far past where it began a wait moves the clock, at most, in ms. A
+/// page whose answers set new timers cannot keep it going.
+const SOON_LIMIT_MS: f64 = 1000.0;
 
 /// How long an advance beside something else may take, on real time, and
 /// how many timers it stops at, at most. A stop costs a few of the page's
@@ -242,6 +246,7 @@ impl VirtualClock {
         let along = Along {
             beside,
             documents: None,
+            limit: None,
         };
         let ran = self.move_to(browser, timeline, to_ms, ceiling, along, &mut moved);
         let state = match ran.await {
@@ -284,7 +289,11 @@ impl VirtualClock {
         timeline: &dyn TimelineWriter,
         to_ms: f64,
         ceiling: Duration,
-        Along { beside, documents }: Along<'_>,
+        Along {
+            beside,
+            documents,
+            limit,
+        }: Along<'_>,
         moved: &mut Moved,
     ) -> ActResult<ProbeClockState> {
         let begun = std::time::Instant::now();
@@ -314,7 +323,9 @@ impl VirtualClock {
             moved.at_all = true;
             moved.lost.extend(gone);
             moved.fired += state.fired;
-            let settled = settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await?;
+            let within = limit.map(|limit| (stop, limit));
+            let from = SettleFrom::Clock;
+            let settled = settle_or_soon(browser, from, ceiling, timeline, within).await?;
             moved.settled.follow(settled);
             let Some(beside) = beside else {
                 return Ok(state);
@@ -350,12 +361,14 @@ impl VirtualClock {
         browser: &dyn BrowserSession,
         timeline: &dyn TimelineWriter,
         ceiling: Duration,
+        limit: f64,
     ) -> ActResult<Settled> {
         let _moving = self.moving.lock().await;
         drain(browser, timeline).await?;
         let command = json!({"type": "clock.advance", "to_ms": self.now_ms()});
         probe_clock(browser, command).await?;
-        settle_recording(browser, SettleFrom::Clock, ceiling, timeline).await
+        let within = Some((self.now_ms(), limit));
+        settle_or_soon(browser, SettleFrom::Clock, ceiling, timeline, within).await
     }
 
     /// When the next soon timer of a page that has `settled` falls due, if
@@ -383,7 +396,7 @@ impl VirtualClock {
 }
 
 impl Soon<'_> {
-    /// Like [`settle_recording`], and runs the soon timers. A wait that
+    /// Like [`settle_recording`](crate::settle_recording), and runs the soon timers. A wait that
     /// moved the clock records that as one move, which `cause` led to,
     /// also when the page then does not settle.
     pub async fn settle(
@@ -395,7 +408,8 @@ impl Soon<'_> {
         cause: Option<&str>,
     ) -> ActResult<Settled> {
         let limit = self.limit();
-        let settled = settle_recording(browser, from, ceiling, timeline).await?;
+        let within = Some((self.clock.now_ms(), limit));
+        let settled = settle_or_soon(browser, from, ceiling, timeline, within).await?;
         self.settle_on(browser, timeline, settled, limit, ceiling, cause)
             .await
     }
@@ -410,7 +424,10 @@ impl Soon<'_> {
         ceiling: Duration,
     ) -> ActResult<()> {
         let limit = self.limit();
-        let settled = self.clock.settle_page(browser, timeline, ceiling).await?;
+        let settled = self
+            .clock
+            .settle_page(browser, timeline, ceiling, limit)
+            .await?;
         let settled = self.settle_on(browser, timeline, settled, limit, ceiling, None);
         for (level, text) in settled.await?.logs {
             let log = json!({"level": level, "text": text});
@@ -421,7 +438,7 @@ impl Soon<'_> {
 
     /// The last time whose timers a wait that begins now runs.
     fn limit(&self) -> f64 {
-        self.clock.now_ms() + f64::from(self.clock.soon_ms)
+        self.clock.now_ms() + SOON_LIMIT_MS
     }
 
     /// Runs the soon timers of a page that has `settled`, up to `limit`.
@@ -447,7 +464,7 @@ impl Soon<'_> {
         let mut result = Ok(());
         while let (Ok(()), Some(to_ms)) = (&result, clock.due_by(&moved.settled, limit)) {
             result = self
-                .step(browser, timeline, to_ms, ceiling, &mut moved)
+                .step(browser, timeline, (to_ms, limit), ceiling, &mut moved)
                 .await;
         }
         if moved.at_all {
@@ -481,12 +498,13 @@ impl Soon<'_> {
         result.map(|()| moved.settled)
     }
 
-    /// Moves everything to `to_ms` and settles there.
+    /// Moves everything to `to_ms` and settles there, in a wait that ends
+    /// by `limit`.
     async fn step(
         &self,
         browser: &dyn BrowserSession,
         timeline: &dyn TimelineWriter,
-        to_ms: f64,
+        (to_ms, limit): (f64, f64),
         ceiling: Duration,
         moved: &mut Moved,
     ) -> ActResult<()> {
@@ -496,6 +514,7 @@ impl Soon<'_> {
         let along = Along {
             beside: self.beside,
             documents: Some(self.documents),
+            limit: Some(limit),
         };
         self.clock
             .move_to(browser, timeline, to_ms, ceiling, along, moved)
@@ -534,6 +553,9 @@ struct Along<'a> {
     beside: Option<&'a dyn Beside>,
     /// Told of every stop, unless the caller does that after the move.
     documents: Option<&'a dyn NewDocuments>,
+    /// When the wait that moves it stops looking for soon timers, if one
+    /// does.
+    limit: Option<f64>,
 }
 
 /// What an advance did on its way.
@@ -1277,7 +1299,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wait_moves_everything_to_each_soon_timer_and_records_one_move() {
-        let p = page_with_soon(&[5.0, 20.0, 30.0, 40.0, 60.0], &[5.0, 40.0, 60.0]);
+        let p = page_with_soon(&[5.0, 20.0, 30.0, 40.0, 1030.0], &[5.0, 40.0, 1030.0]);
         let t = FakeTimeline::default();
         let clock = VirtualClock::new(START, 0).with_soon_ms(50);
         let services = services(&[25.0, 45.0]);
@@ -1288,8 +1310,8 @@ mod tests {
             documents: &documents,
         };
         let settled = soon.settle(&p, &t, TAP, SHORT, Some("7")).await.unwrap();
-        // The one due at 60 is past where this wait ends.
-        assert_eq!(settled.soon_due_ms, Some(START + 60.0));
+        // The one due at 1030 is past where this wait ends.
+        assert_eq!(settled.soon_due_ms, Some(START + 1030.0));
         assert_eq!(clock.now_ms(), START + 40.0);
         // What else falls due by then runs when it is due, whoever set it.
         let steps = services.steps.lock().unwrap().clone();
@@ -1318,12 +1340,12 @@ mod tests {
 
         // The next wait has a limit of its own.
         soon.settle_page(&p, &t, SHORT).await.unwrap();
-        assert_eq!(clock.now_ms(), START + 60.0);
+        assert_eq!(clock.now_ms(), START + 1030.0);
     }
 
     #[tokio::test]
     async fn a_wait_that_meets_no_soon_timer_leaves_the_clock_and_the_preload_alone() {
-        for soon_due in [None, Some(0.0), Some(50.5)] {
+        for soon_due in [None, Some(0.0), Some(1000.5)] {
             let p = page_with_soon(&[10.0], soon_due.as_slice());
             let t = FakeTimeline::default();
             let clock = VirtualClock::new(START, 0).with_soon_ms(50);
@@ -1367,6 +1389,35 @@ mod tests {
             "{:?}",
             clock_events(&t)
         );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_waits_for_its_hydration_runs_its_soon_timers_too() {
+        let p = page_with_soon(&[5.0], &[5.0]);
+        let busy = |reason: &str, due: f64| ProbeMessage::Busy {
+            reasons: vec![reason.into()],
+            soon_due_ms: Some(START + due),
+        };
+        {
+            let mut s = p.state.lock().unwrap();
+            s.messages.pop_back();
+            // Not for anything else, nor one past where the wait ends.
+            s.messages.push_back(busy("fetch GET /a", 5.0));
+            s.messages.push_back(busy("hydration", 1001.0));
+            s.messages.push_back(busy("frame hydration", 5.0));
+        }
+        let t = FakeTimeline::default();
+        let clock = VirtualClock::new(START, 0).with_soon_ms(50);
+        let documents = Documents(&p, Mutex::default());
+        let soon = Soon {
+            clock: &clock,
+            beside: None,
+            documents: &documents,
+        };
+        let settled = soon.settle(&p, &t, TAP, SHORT, None).await.unwrap();
+        assert_eq!(settled.soon_due_ms, None);
+        assert_eq!(clock.now_ms(), START + 5.0);
+        assert!(p.state.lock().unwrap().messages.is_empty());
     }
 
     #[tokio::test]
