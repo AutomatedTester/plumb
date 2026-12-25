@@ -288,15 +288,8 @@ impl Driver {
             .filter(|t| owner.contains_key(t))
             .collect();
         let mut items = Vec::new();
-        for (i, adapter) in self.adapters.iter().enumerate() {
-            let mine: Vec<String> = targets
-                .iter()
-                .filter(|t| owner[t.as_str()] == i)
-                .cloned()
-                .collect();
-            if mine.is_empty() {
-                continue;
-            }
+        for ((_, i), mine) in in_turns(&graph, &owner, &targets) {
+            let adapter = &self.adapters[i];
             let hashes: Vec<&str> = mine
                 .iter()
                 .map(|t| graph.node_of(t).map_or("", |n| n.hash.as_str()))
@@ -958,6 +951,37 @@ impl NodeResult {
     fn failed(&self) -> bool {
         self.items.iter().any(|i| i.outcome == ItemOutcome::Fail)
     }
+}
+
+/// The targets in the order their adapters are to build them: each adapter's
+/// all at once, in the adapters' order, but for those that need what an
+/// adapter after it builds, which wait for its next turn. Keyed by the round
+/// and the adapter whose turn it is.
+fn in_turns(
+    graph: &Graph,
+    owner: &BTreeMap<String, usize>,
+    targets: &[String],
+) -> BTreeMap<(usize, usize), Vec<String>> {
+    // The first turn at which all a node needs is built.
+    let mut ready: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut turns: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for node in graph.nodes() {
+        let needs = node.deps.iter().filter_map(|d| ready.get(d.as_str()));
+        let after = needs.max().copied().unwrap_or_default();
+        let mut built = after;
+        for member in node.members.iter().filter(|m| targets.contains(m)) {
+            let adapter = owner[member];
+            let round = after.0 + usize::from(adapter < after.1);
+            turns.insert(member.clone(), (round, adapter));
+            built = built.max((round, adapter));
+        }
+        ready.insert(&node.id, built);
+    }
+    let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    for target in targets {
+        out.entry(turns[target]).or_default().push(target.clone());
+    }
+    out
 }
 
 fn tool_error(name: &str, e: &ToolError) -> RunItem {
