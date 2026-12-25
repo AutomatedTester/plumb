@@ -38,5 +38,8 @@ module Shop
 
     # Don't generate system test files.
     config.generators.system_tests = nil
+
+    # A page that is not there is drawn by the application, as the others are.
+    config.exceptions_app = routes
   end
 end
