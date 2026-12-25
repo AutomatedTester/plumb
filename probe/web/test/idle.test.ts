@@ -91,6 +91,7 @@ test("declared periodic work is ignored, one-off registered work is not", async 
 function fakeWindow() {
   const listeners = new Map<string, Array<(e?: unknown) => void>>();
   const timers = new Map<number, () => void>();
+  const delays = new Map<number, number | undefined>();
   const frames = new Map<number, () => void>();
   let nextId = 1;
   let resolveFetch: (r: unknown) => void = () => {};
@@ -108,9 +109,10 @@ function fakeWindow() {
       new Promise((resolve) => {
         resolveFetch = resolve;
       }),
-    setTimeout: (cb: () => void, _ms?: number) => {
+    setTimeout: (cb: () => void, ms?: number) => {
       const id = nextId++;
       timers.set(id, cb);
+      delays.set(id, ms);
       return id;
     },
     clearTimeout: (id: number) => {
@@ -136,6 +138,12 @@ function fakeWindow() {
       const cb = timers.get(id);
       timers.delete(id);
       cb?.();
+    },
+    /** Runs the timers set for so long that still wait. */
+    runTimersOf: (ms: number) => {
+      for (const [id, cb] of [...timers]) {
+        if (delays.get(id) === ms && timers.delete(id)) cb();
+      }
     },
     runFrames: () => {
       const due = [...frames.values()];
@@ -1064,8 +1072,60 @@ test("a frame that was just added is busy until it has loaded, named by its URL"
   await tick();
   assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe http://app.test/pay"] });
   top.loaded(frame);
+  top.fire("message", { data: { spulAnswer: true }, source: frame.contentWindow });
   await tick();
   assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a frame that has loaded is asked how it stands, however long its answer takes", async () => {
+  const asked: unknown[] = [];
+  const contentWindow = { closed: false, postMessage: (data: unknown) => void asked.push(data) };
+  const top = withFrames([{ contentWindow }]);
+  top.t.recheck();
+  await tick();
+  top.loaded({ contentWindow });
+  assert.deepEqual(asked, [{ spulAsk: true }]);
+  for (let i = 0; i < 20; i++) await frames(top, 1);
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe about:blank"] });
+  const says = (data: unknown) => top.fire("message", { data, source: contentWindow });
+  says({ spulFrame: [], soon_due_ms: 20 });
+  says({ spulAnswer: true });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1, soon_due_ms: 20 });
+});
+
+test("a frame with no probe, which cannot answer, is waited for only so long", async () => {
+  const frame = { contentWindow: { closed: false } };
+  const top = withFrames([frame]);
+  top.t.recheck();
+  await tick();
+  top.loaded(frame);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe about:blank"] });
+  top.runTimersOf(500);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a frame that is asked says how it stands, then answers", async () => {
+  const frame = installedFrame();
+  await tick();
+  frame.posted.length = 0;
+  frame.win.setTimeout(() => {}, 10);
+  const answers: unknown[] = [];
+  let stopped = false;
+  frame.fire("message", {
+    data: { spulAsk: true },
+    source: {
+      postMessage: (data: unknown) => {
+        assert.deepEqual(frame.data(), [{ spulFrame: ["timer 10ms"] }]);
+        answers.push(data);
+      },
+    },
+    stopImmediatePropagation: () => (stopped = true),
+  });
+  assert.deepEqual(answers, [{ spulAnswer: true }]);
+  assert.ok(stopped, "the page's own message listeners do not see the question");
 });
 
 test("what a frame reports as it loads is heard before the page is idle", async () => {
@@ -1081,6 +1141,9 @@ test("what a frame reports as it loads is heard before the page is idle", async 
       data: { spulFrame: [], soon_due_ms: 20 },
       source: frame.contentWindow,
     }),
+  );
+  queueMicrotask(() =>
+    top.fire("message", { data: { spulAnswer: true }, source: frame.contentWindow }),
   );
   await tick();
   const idle = top.sent.slice(before).filter((m) => m.type === "idle");
