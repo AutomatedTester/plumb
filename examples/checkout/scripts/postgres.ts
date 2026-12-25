@@ -70,10 +70,67 @@ function start(bin: string, data: string, log: string, options: string): void {
   if (status !== 0) throw new Error(`Postgres did not start; its log:\n${existsSync(log) ? readFileSync(log, "utf8") : "(none)"}`);
 }
 
+/** The process id of the server of the cluster in `data`, while it runs. */
+function serverId(data: string): number | undefined {
+  const lock = join(data, "postmaster.pid");
+  return existsSync(lock) ? Number(readFileSync(lock, "utf8").split("\n")[0]) || undefined : undefined;
+}
+
+/** Whether process `pid` is a Postgres that still runs; the id can be another
+ * process's by now. Where nothing can name it, any process with it counts. */
+function runs(pid: number): boolean {
+  const { error, stdout, stderr } = windows
+    ? spawnSync("tasklist", ["/NH", "/FI", `PID eq ${pid}`, "/FI", "IMAGENAME eq postgres.exe"], { encoding: "utf8" })
+    : spawnSync("ps", ["-o", "stat=", "-o", "comm=", "-p", String(pid)], { encoding: "utf8" });
+  if (error || stderr !== "") {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  }
+  // One in state Z has ended, and waits for its parent to notice.
+  return /postgres/.test(stdout) && !stdout.trim().startsWith("Z");
+}
+
+/** Stops the server `pid` of the cluster in `data`. `pg_ctl` can fail to, as
+ * on a very slow machine, and then the server is ended without it: left
+ * running, it would keep its directory from being deleted. */
+function end(bin: string, data: string, pid: number | undefined): void {
+  const args = ["--pgdata", data, "--mode", "immediate", "--wait", "stop"];
+  const { error, status, stderr } = spawnSync(join(bin, "pg_ctl"), args, { encoding: "utf8" });
+  if (status === 0 || pid === undefined || !runs(pid)) return;
+  const why = error?.message ?? stderr.trim();
+  console.warn(`ending the Postgres server ${pid}, as pg_ctl did not stop it: ${why}`);
+  if (windows) {
+    spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)]);
+  } else {
+    try {
+      // What pg_ctl sends. Killed, it would leave its shared memory behind.
+      process.kill(pid, "SIGQUIT");
+    } catch {
+      // It has just ended, or `runs` finds that it has not.
+    }
+  }
+  const deadline = Date.now() + 10_000;
+  while (runs(pid)) {
+    if (Date.now() > deadline) throw new Error(`the Postgres server ${pid} still runs; pg_ctl did not stop it: ${why}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+}
+
 /** Deletes a server's directory. On Windows its last processes can hold files
- * there for a moment after it has stopped. */
+ * there for a moment after it has stopped, and so can programs that are not
+ * ours, such as a virus scanner. Those say nothing about what was tested, so
+ * what they still hold after a few seconds is left in the system's temporary
+ * directory. */
 function remove(dir: string): void {
-  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (!windows) throw error;
+    console.warn(`left ${dir} behind, as a program holds it: ${(error as Error).message}`);
+  }
 }
 
 /** Starts a fresh server. Stop it when done; it is deleted with its data. */
@@ -89,10 +146,15 @@ export async function startPostgres(bin: string): Promise<Postgres> {
     start(bin, data, join(dir, "log"), options);
   } catch (error) {
     // A server that started but did not answer in time is stopped too.
-    spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
-    remove(dir);
+    try {
+      end(bin, data, serverId(data));
+      remove(dir);
+    } catch (cleanup) {
+      console.warn(`could not clean up after it: ${(cleanup as Error).message}`);
+    }
     throw error;
   }
+  const pid = serverId(data);
   const url = (database: string) => `postgres://postgres@127.0.0.1:${port}/${database}`;
   const psql = (database: string, args: string[]) =>
     run(join(bin, "psql"), ["--no-psqlrc", "--quiet", "--set", "ON_ERROR_STOP=1", "--dbname", url(database), ...args]);
@@ -110,7 +172,7 @@ export async function startPostgres(bin: string): Promise<Postgres> {
       if (stopped) return;
       stopped = true;
       try {
-        run(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
+        end(bin, data, pid);
       } finally {
         remove(dir);
       }
