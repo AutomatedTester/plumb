@@ -8,7 +8,43 @@ concurrency:
   group: windows-try
   cancel-in-progress: true
 jobs:
-  try:
-    uses: ./.github/workflows/windows.yml
-    with:
-      browser: chrome
+  slow:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        work: [child process, wait]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTFLAGS: -D warnings
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: spul-windows, save-if: false }
+      - uses: taiki-e/install-action@nextest
+      - name: Put the child process back
+        if: matrix.work == 'child process'
+        run: |
+          sed -i 's/threading.Event().wait(0.6)/os.system("sleep 0.6")/' crates/spul-engine/tests/slices.rs
+          grep -c 'os.system("sleep 0.6")' crates/spul-engine/tests/slices.rs
+      - run: cargo test -p spul-engine --no-run
+      - name: Under load
+        run: |
+          python - <<'P' &
+          import os, time, threading
+          took = []
+          end = time.time() + 420
+          def go():
+              while time.time() < end:
+                  t = time.time(); os.system("sleep 0.6"); took.append(time.time() - t); time.sleep(1)
+          go()
+          took.sort(); n = len(took)
+          print("STARTS", n, "median %.2f p90 %.2f max %.2f" % (took[n//2], took[n*9//10], took[-1]), "over 3s:", sum(x > 3 for x in took), flush=True)
+          P
+          for i in 1 2 3 4; do cargo nextest run -p spul-engine --test slices --no-fail-fast 2>&1 | grep -E "FAIL|Summary|left:|right:|reorders_come" || true; done
+          wait

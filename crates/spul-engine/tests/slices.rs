@@ -164,7 +164,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/quick":
             return self.answer(200, {})
         if self.path == "/work":
-            os.system("sleep 0.6")
+            # Real time that no probe reports. Not a child process: on a
+            # busy machine one can take seconds to start, and after three
+            # Spul takes this for waiting on the clock.
+            threading.Event().wait(0.6)
             return self.answer(200, {"done": True})
         if self.path == "/poll":
             # Asked before this answers, so that it is under way by then.
