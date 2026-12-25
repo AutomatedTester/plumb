@@ -134,13 +134,20 @@ struct Session {
     /// The steps recorded of each job, by its service and the id it has as
     /// work.
     jobs: BTreeMap<(String, String), Steps>,
+    /// The waiting jobs of processes that have gone, by service: a worker
+    /// still has them to run.
+    left: Vec<(String, ServiceWork)>,
 }
 
-/// How often a job was recorded as queued and as started, in any process.
+/// What the records so far say of a job, in any process.
 #[derive(Default)]
 struct Steps {
-    queued: u64,
-    started: u64,
+    /// How often it was queued and has not started since. Below zero when a
+    /// start was heard of before its queueing. Never less than -1, as a job
+    /// that also runs unqueued (a nightly one) would then hide each later
+    /// queueing.
+    waits: i64,
+    started: bool,
 }
 
 impl Session {
@@ -151,7 +158,23 @@ impl Session {
             return false;
         }
         let steps = self.jobs.get(&(service.to_owned(), work.id.clone()));
-        steps.is_some_and(|s| s.started > 0 && s.started >= s.queued)
+        steps.is_some_and(|s| s.started && s.waits <= 0)
+    }
+
+    /// Keeps the jobs that wait after the process that queued them went, when
+    /// `service` has workers to run them. Another queue may live in the
+    /// process and go with it.
+    fn keep_waiting(&mut self, service: &str, work: Option<Vec<ServiceWork>>) {
+        if self.services.get(service).map_or(true, |s| s.workers == 0) {
+            return;
+        }
+        for work in work.into_iter().flatten() {
+            let waits = work.kind == WorkKind::Job && work.queued == Some(true);
+            let known = |(of, w): &(String, ServiceWork)| of == service && w.id == work.id;
+            if waits && !self.has_started(service, &work) && !self.left.iter().any(known) {
+                self.left.push((service.to_owned(), work));
+            }
+        }
     }
 }
 
@@ -233,6 +256,7 @@ impl Hub {
                 services,
                 processes: BTreeMap::new(),
                 jobs: BTreeMap::new(),
+                left: Vec::new(),
             },
         );
         self.notify();
@@ -304,6 +328,11 @@ impl Hub {
                 ),
             }
         }
+        let left = s.left.iter();
+        busy.extend(
+            left.filter(|(service, w)| !s.has_started(service, w))
+                .cloned(),
+        );
         busy
     }
 
@@ -323,8 +352,8 @@ impl Hub {
     }
 
     /// Whether a worker of `service` has set a timer, which may be what
-    /// starts the jobs that wait. A library's worker looks for them on real
-    /// time and sets none.
+    /// starts the jobs that wait, or a heartbeat that has nothing to do with
+    /// them.
     pub fn worker_has_timer(&self, session: &str, service: &str) -> bool {
         let state = self.lock();
         let Some(s) = state.sessions.get(session) else {
@@ -529,6 +558,7 @@ impl Hub {
                     let _ = reply.send(Err(REPLACED.into()));
                 }
                 let _ = earlier.commands.send(refuse(REPLACED));
+                s.keep_waiting(&service, earlier.work);
             }
             conn
         };
@@ -572,7 +602,8 @@ impl Hub {
             let key = (service.clone(), pid);
             match state.sessions.get_mut(&session) {
                 Some(s) if s.processes.get(&key).is_some_and(|p| p.conn == conn) => {
-                    s.processes.remove(&key);
+                    let gone = s.processes.remove(&key).expect("found above");
+                    s.keep_waiting(&service, gone.work);
                     true
                 }
                 _ => false,
@@ -623,7 +654,7 @@ impl Hub {
             session: session.clone(),
             clock: s.clock.clock,
             now_ms: s.clock.now_ms,
-            seed: s.clock.seed,
+            seed: seed_for(s.clock.seed, member.worker),
             periodic: s.services[&service].periodic.clone(),
         };
         Ok((
@@ -650,10 +681,16 @@ impl Hub {
             let job = (service.to_owned(), format!("{queue} {id}"));
             let steps = s.jobs.entry(job).or_default();
             match phase {
-                JobPhase::Queued => steps.queued += 1,
-                JobPhase::Started => steps.started += 1,
+                JobPhase::Queued => steps.waits += 1,
+                JobPhase::Started => {
+                    steps.started = true;
+                    steps.waits = (steps.waits - 1).max(-1);
+                }
                 JobPhase::Finished | JobPhase::Failed => return,
             }
+            let mut left = std::mem::take(&mut s.left);
+            left.retain(|(service, work)| !s.has_started(service, work));
+            s.left = left;
         }
         self.notify();
     }
@@ -753,6 +790,16 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+/// The seed one process of a service draws its random numbers from. Its
+/// workers each have their own: with the same one, a worker would make the
+/// ids that the service's start makes.
+fn seed_for(world: u32, worker: Option<usize>) -> u32 {
+    // An odd number, so that no two workers share a seed.
+    const APART: u32 = 0x9E37_79B9;
+    let nth = worker.map_or(0, |worker| worker as u32 + 1);
+    world.wrapping_add(nth.wrapping_mul(APART))
 }
 
 async fn next_text<S>(source: &mut S) -> Option<String>

@@ -634,3 +634,71 @@ async fn only_a_workers_own_timer_can_start_a_job_later() {
     until(&hub, || hub.worker_has_timer("s1", "cart")).await;
     assert!(!hub.worker_has_timer("s1", "pricing"));
 }
+
+#[tokio::test]
+async fn each_worker_draws_random_numbers_of_its_own() {
+    let (hub, _events, url) = hub().await;
+    let (_web, web) = connect(&url, &hub, "cart", 1).await;
+    let (_first, first) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    let (_second, second) = connect_as(&url, &hub, Member::worker("cart", 1), 3).await;
+    // The service's start keeps the world's seed. Were a worker's the same,
+    // both would make the same ids, and a row of one refuse the other's.
+    assert_eq!(web["seed"], 7);
+    assert_ne!(first["seed"], web["seed"]);
+    assert_ne!(second["seed"], web["seed"]);
+    assert_ne!(first["seed"], second["seed"]);
+    // The same in each run.
+    let (_again, again) = connect_as(&url, &hub, Member::worker("cart", 0), 4).await;
+    assert_eq!(again["seed"], first["seed"]);
+}
+
+#[tokio::test]
+async fn a_waiting_job_outlives_the_process_that_queued_it() {
+    let (hub, mut events, url) = hub().await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 1).await;
+    send(&mut worker, job_work(&[], true)).await;
+    // A child of the web process, as gunicorn makes and replaces, queues one
+    // job that starts before it goes and one that does not.
+    let (mut child, _) = connect(&url, &hub, "cart", 2).await;
+    send(&mut child, job_work(&["1", "2"], true)).await;
+    send(&mut child, job_step("cart", "queued", "1")).await;
+    send(&mut child, job_step("cart", "queued", "2")).await;
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    jobs(&hub, &mut events, &mut [&mut child, &mut worker]).await;
+    child.close(None).await.unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        HubEvent::Disconnected { pid: 2, .. }
+    ) {}
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut worker]).await,
+        ["mail 2"]
+    );
+    send(&mut worker, job_step("cart", "started", "2")).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut worker]).await.is_empty());
+
+    // Without workers, a queue may live in the process and go with it.
+    let (mut pricing, _) = connect(&url, &hub, "pricing", 3).await;
+    send(&mut pricing, job_work(&["1"], true)).await;
+    jobs(&hub, &mut events, &mut [&mut pricing]).await;
+    pricing.close(None).await.unwrap();
+    until(&hub, || hub.idle("s1")).await;
+}
+
+#[tokio::test]
+async fn a_job_run_again_unqueued_does_not_hide_that_it_is_queued_later() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+    // A nightly job the scheduler starts three times and nobody queues.
+    for _ in 0..3 {
+        send(&mut worker, job_step("cart", "started", "1")).await;
+    }
+    jobs(&hub, &mut events, &mut [&mut worker]).await;
+    send(&mut web, job_work(&["1"], true)).await;
+    // The first may be the queueing of the last start, heard of late.
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
+}

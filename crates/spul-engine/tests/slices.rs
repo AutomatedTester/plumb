@@ -719,41 +719,54 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
     }
 }
 
-/// The shop queues a job in a file for each order, and its worker looks for
-/// one over and over on real time, as a queue's library does. The job asks
-/// pricing something.
+/// The shop queues a job in a file for each `/order/<id>`, and its worker
+/// looks for one over and over on real time, as a queue's library does. The
+/// job asks pricing something. `BEATS` gives the shop's processes timers of
+/// their own: a heartbeat in the worker, a reminder for each order.
 const QUEUE: &str = r#"
-import http.server, os, pathlib, sys, threading, urllib.request
+import asyncio, http.server, os, pathlib, sys, threading, urllib.request
 from spul_probe import job
 
 QUEUE = pathlib.Path("queue")
 QUEUE.mkdir(exist_ok=True)
+loop = asyncio.new_event_loop()
+threading.Thread(target=loop.run_forever, daemon=True).start()
+
+def beat():
+    if "BEATS" in os.environ:
+        loop.call_soon_threadsafe(loop.call_later, 30, print, "beat")
 
 class Web(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def do_GET(self):
-        if self.path == "/order":
-            (QUEUE / "1.new").touch()
-            (QUEUE / "1.new").rename(QUEUE / "1")
-            job("mail", "receipt", "1").queued()
+        if self.path.startswith("/order/"):
+            id = self.path.split("/")[2]
+            beat()
+            (QUEUE / (id + ".new")).touch()
+            (QUEUE / (id + ".new")).rename(QUEUE / id)
+            job("mail", "receipt", id).queued()
         self.send_response(200)
         self.send_header("content-length", "0")
         self.end_headers()
 
 def work():
     while True:
-        threading.Event().wait(0.4)
-        for file in QUEUE.glob("1"):
+        threading.Event().wait(float(os.environ.get("EVERY", "0.4")))
+        for file in sorted(QUEUE.glob("[0-9]")):
             if "LOSES" in os.environ:
                 print("lost the queue", flush=True)
                 os._exit(5)
             file.unlink()
             with job("mail", "receipt", file.name).run():
-                threading.Event().wait(0.3)
-                urllib.request.urlopen(os.environ["SPUL_SERVICE_PRICING_URL"] + "/up").close()
+                # Work no probe sees; beside timers it looks like waiting.
+                if "BEATS" not in os.environ:
+                    threading.Event().wait(0.3)
+                path = os.environ.get("ASKS", "/up")
+                urllib.request.urlopen(os.environ["SPUL_SERVICE_PRICING_URL"] + path).close()
 
 if "PORT" in os.environ:
     http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Web).serve_forever()
+beat()
 threading.Thread(target=work).start()
 "#;
 
@@ -776,6 +789,15 @@ fn queueing(shop: &str) -> tempfile::TempDir {
     dir
 }
 
+/// The phases recorded of the shop's jobs.
+fn job_steps(api: &Api) -> Vec<String> {
+    let events = api.events(Stream::Service).into_iter();
+    let steps = events.filter(|e| e.body["kind"] == "job");
+    steps
+        .map(|e| e.body["phase"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 #[tokio::test]
 async fn a_request_settles_once_the_job_it_queued_has_run_in_a_worker() {
     let dir = queueing("");
@@ -783,13 +805,39 @@ async fn a_request_settles_once_the_job_it_queued_has_run_in_a_worker() {
     // A timer somewhere in the slice does not make the job look as if it
     // waits for the clock.
     api.send("pricing", "GET", "/remind").await;
-    api.send("shop", "GET", "/order").await;
-    let steps: Vec<_> = api.events(Stream::Service).into_iter().collect();
-    let steps = steps.iter().filter(|e| e.body["kind"] == "job");
-    let steps: Vec<_> = steps.map(|e| e.body["phase"].as_str().unwrap()).collect();
-    assert_eq!(steps, ["queued", "started", "finished"]);
+    api.send("shop", "GET", "/order/1").await;
+    assert_eq!(job_steps(&api), ["queued", "started", "finished"]);
     let asked = json!({"stream": "service", "process": "service:pricing", "path": "/up", "phase": "answered"});
     assert_eq!(api.once(asked).await["outcome"], "pass");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn timers_of_the_worker_do_not_say_that_a_job_waits_for_the_clock() {
+    let dir = queueing("env = { BEATS = \"1\", EVERY = \"1.5\" }");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/order/1").await;
+    assert_eq!(job_steps(&api), ["queued", "started", "finished"]);
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_job_behind_one_that_waits_for_the_clock_waits_for_it_too() {
+    let dir = queueing("env = { ASKS = \"/slow\" }");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/order/1").await;
+    api.send("shop", "GET", "/order/2").await;
+    assert_eq!(job_steps(&api), ["queued", "started", "queued"]);
+    // The second job then asks for a second of its own.
+    for _ in 0..2 {
+        api.call(Method::ClockAdvance, json!({"ms": 1000}))
+            .await
+            .unwrap();
+    }
+    let all = [
+        "queued", "started", "queued", "finished", "started", "finished",
+    ];
+    assert_eq!(job_steps(&api), all);
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
 
@@ -798,7 +846,7 @@ async fn a_job_whose_worker_has_gone_is_not_waited_for() {
     let dir = queueing("env = { LOSES = \"1\" }");
     let api = start(dir.path()).await.unwrap();
     let asked = std::time::Instant::now();
-    let params = json!({"service": "shop", "method": "GET", "path": "/order"});
+    let params = json!({"service": "shop", "method": "GET", "path": "/order/1"});
     let error = api.call(Method::HttpSend, params).await.unwrap_err();
     assert_eq!(error.data.kind, ErrorKind::NotIdle);
     for part in [
