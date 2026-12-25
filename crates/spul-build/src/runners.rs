@@ -16,39 +16,80 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
-/// Adds the flags, each run's report being a file of its own in `DIR`. A
-/// command line that already says where to write a report is left alone, as
-/// both take one place only: its package then passes or fails as a whole.
+/// Adds the flags, each run's report being a file of its own in `DIR`.
+///
+/// What the project set up is not to be lost for it. Vitest's flags take the
+/// place of the reporters its configuration names, so those are found out,
+/// as Vitest itself does, and given too. A reporter with options, or one that
+/// is code, cannot be given on a command line, and where a report goes can be
+/// said only once: such a run is left alone, and its package then passes or
+/// fails as a whole.
+///
+/// A run started by another's tests is one of their fixtures, whose failures
+/// can be what they want.
 pub(crate) const ASK: &str = r#"import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isMainThread } from "node:worker_threads";
 const DIR = __DIR__;
 
 const file = () => join(DIR, `${process.pid}-${randomUUID()}.json`);
 const has = (args, ...flags) => args.some((a) => flags.some((f) => a === f || a.startsWith(`${f}=`) || a.startsWith(`${f}.`)));
 
-const vitest = (args) => {
-  const command = args.find((a) => !a.startsWith("-"));
-  if (["bench", "init", "list"].includes(command) || has(args, "--outputFile", "--output-file")) return [];
-  const own = has(args, "--reporter") ? [] : ["--reporter=default"];
-  return [...own, "--reporter=json", `--outputFile.json=${file()}`];
+// The names of the reporters the project has, or null when they cannot be
+// given as flags.
+const reporters = async (args, program) => {
+  let config;
+  try {
+    const { parseCLI, resolveConfig } = await import(pathToFileURL(join(dirname(program), "dist", "node.js")).href);
+    const resolved = await resolveConfig(parseCLI(["vitest", ...args]).options);
+    config = resolved.vitestConfig ?? resolved.test;
+  } catch {}
+  if (!config) {
+    // An older Vitest does not say, so any word of one is too much.
+    const files = readdirSync(".").filter((f) => /^vite(st)?\.config\./.test(f));
+    return files.some((f) => /reporter|outputFile/i.test(readFileSync(f, "utf8"))) ? null : ["default"];
+  }
+  if (config.outputFile && Object.keys(config.outputFile).length > 0) return null;
+  const names = [];
+  for (const reporter of config.reporters ?? []) {
+    const [name, options] = Array.isArray(reporter) ? reporter : [reporter];
+    if (typeof name !== "string" || name === "json" || Object.keys(options ?? {}).length > 0) return null;
+    names.push(name);
+  }
+  return names;
 };
 
+const vitest = async (args, program) => {
+  const command = args.find((a) => !a.startsWith("-"));
+  if (["bench", "init", "list"].includes(command) || has(args, "--outputFile", "--output-file")) return [];
+  const own = await reporters(args, program);
+  if (!own) return [];
+  const flags = has(args, "--reporter") ? [] : own.map((name) => `--reporter=${name}`);
+  return [...flags, "--reporter=json", `--outputFile.json=${file()}`];
+};
+
+// `--json` takes no other reporter's place.
 const jest = (args) => {
   if (has(args, "--json", "--outputFile", "--listTests", "--showConfig", "--init")) return [];
   return ["--json", `--outputFile=${file()}`];
 };
 
-// Several projects would write to one file, and Karma has no such reporter.
 const angular = (args) => {
-  if (!["test", "t"].includes(args[0]) || has(args, "--reporters", "--output-file", "--outputFile")) return [];
+  if (!["test", "t"].includes(args[0]) || has(args, "--reporters", "--output-file", "--outputFile", "--runner-config")) return [];
   const { projects } = JSON.parse(readFileSync("angular.json", "utf8"));
   const tests = Object.values(projects).map((p) => (p.architect ?? p.targets)?.test).filter(Boolean);
+  // Several projects would write to one file, and Karma has no such reporter.
   const [test] = tests;
   if (tests.length !== 1 || !test.builder.endsWith(":unit-test")) return [];
   const options = [test.options, ...Object.values(test.configurations ?? {})];
-  if (options.some((o) => o?.runner === "karma" || o?.outputFile)) return [];
+  if (options.some((o) => o?.runner === "karma" || o?.outputFile || o?.reporters || o?.runnerConfig)) return [];
+  // Angular 20 has no such option.
+  const build = dirname(createRequire(join(process.cwd(), "x.js")).resolve("@angular/build/package.json"));
+  const schema = JSON.parse(readFileSync(join(build, "src/builders/unit-test/schema.json"), "utf8"));
+  if (!schema.properties.outputFile || !schema.properties.reporters) return [];
   return ["--reporters=default", "--reporters=json", `--output-file=${file()}`];
 };
 
@@ -58,14 +99,17 @@ const RUNNERS = [
   [/[\\/]@angular[\\/]cli[\\/]bin[\\/]ng\.js$/, angular],
 ];
 
-if (isMainThread && process.argv[1]) {
+const inATest = process.env.SPUL_IN_A_RUNNER || process.env.NODE_TEST_CONTEXT;
+if (isMainThread && process.argv[1] && !inATest) {
   try {
     const program = realpathSync(process.argv[1]);
     const runner = RUNNERS.find(([is]) => is.test(program));
     if (runner) {
       const args = process.argv.slice(2);
+      const flags = await runner[1](args, program);
       const end = args.indexOf("--");
-      process.argv.splice(end < 0 ? process.argv.length : end + 2, 0, ...runner[1](args));
+      process.argv.splice(end < 0 ? process.argv.length : end + 2, 0, ...flags);
+      process.env.SPUL_IN_A_RUNNER = "1";
     }
   } catch {
     // Not one of them, or not set up as they are: it runs as it would.
