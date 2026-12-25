@@ -51,8 +51,10 @@ probes"; `probe/conformance` checks it.
   `threading.Timer` waits for the clock as well. The clock wakes them and the
   loops' timers one at a time, in due order, and lets each go as far as it
   can: a thread until it sleeps again, ends, or has waited 10 ms for
-  something else, such as a query. An event loop whose thread sleeps runs its
-  timers once it wakes. The sleeps of the standard library, of the servers
+  something else, such as a query, and so for the threads it hands work to. An
+  event loop whose thread sleeps runs its timers once it wakes. A service that
+  sleeps while it starts, or at its exit joins a thread that sleeps, waits for
+  the clock there too. The sleeps of the standard library, of the servers
   and of the libraries above keep real time, and so do those of a
   service patched by gevent or eventlet, which are theirs. The standard
   library's timed waits (`queue`, `threading.Event`, `subprocess`,
