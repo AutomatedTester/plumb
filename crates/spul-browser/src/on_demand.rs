@@ -9,7 +9,8 @@
 //!
 //! The browser is slower to say that a page asked for a script than the
 //! page is to say that it is idle: by a millisecond, or by ten on a busy
-//! machine. So the word of a page that has loaded any script is kept
+//! machine. (Chrome would wait until it has connected to the server, but for
+//! the intercept that `browser.rs` adds.) So the word of a page that has loaded any script is kept
 //! ([`Imports::hold`]) until the page has answered a call that asks nothing,
 //! then the browser's cookie store, which is where requests go too, and then
 //! the page once more if any was told something in the meantime. It has said
@@ -43,7 +44,8 @@ pub(crate) const EVENTS: [&str; 3] = [REQUEST, COMPLETED, FAILED];
 ///
 /// What the document's own HTML named keeps it from its `load` event, which
 /// its probe waits for. Only Chrome tells those apart. A worker's requests
-/// name no page in Chrome, and no initiator in Firefox.
+/// name no page in Chrome, or are told apart by [`Pages::whose`], and name no
+/// initiator in Firefox.
 fn is_code(params: &Value) -> bool {
     let request = &params["request"];
     let kind = request["initiatorType"].as_str();
@@ -79,6 +81,30 @@ fn is_called(params: &Value, quiet: bool) -> bool {
         Some("script") => quiet && header(request, "sec-fetch-mode") != Some("no-cors"),
         Some(_) => false,
     }
+}
+
+/// A URL without its fragment.
+fn bare(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+/// Whether a request is for the script a page starts a worker with. Chrome
+/// fetches that itself, and numbers only what a page does `process.number`.
+/// Firefox names an initiator of all that a page asks for.
+fn starts_worker(params: &Value) -> bool {
+    let request = &params["request"];
+    let id = request["request"].as_str().unwrap_or_default();
+    request["destination"] == "script"
+        && params["initiator"]["type"] == "other"
+        && request["initiatorType"].is_null()
+        && !id.contains('.')
+}
+
+/// The code that made a request, where Chrome says.
+fn asker(params: &Value) -> Option<&str> {
+    let called = &params["initiator"]["stackTrace"]["callFrames"][0]["url"];
+    let needed = &params["request"]["goog:resourceInitiator"]["url"];
+    called.as_str().or_else(|| needed.as_str()).map(bare)
 }
 
 /// Whether an event is a page's word that it is idle.
@@ -279,9 +305,56 @@ struct Pages {
     /// The windows that have said that they are idle since they last asked
     /// for code, or it came.
     quiet: HashSet<String>,
+    /// The scripts that each window has asked for, and those its workers
+    /// have: Chrome can name the page for both.
+    scripts: HashMap<String, Scripts>,
+}
+
+/// The URLs of scripts, by who runs them.
+#[derive(Debug, Default)]
+struct Scripts {
+    page: HashSet<String>,
+    workers: HashSet<String>,
+}
+
+/// Who made a request, as far as the browser tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Page,
+    Worker,
+    /// One of them: both run the code that did.
+    Either,
 }
 
 impl Pages {
+    /// Who made a request, noting what it is for.
+    fn whose(&mut self, realm: &str, params: &Value) -> Whose {
+        let scripts = self.scripts.entry(realm.to_owned()).or_default();
+        let by = asker(params).unwrap_or_default();
+        let whose = if starts_worker(params) {
+            Whose::Worker
+        } else if !scripts.workers.contains(by) {
+            Whose::Page
+        } else if scripts.page.contains(by) {
+            Whose::Either
+        } else {
+            Whose::Worker
+        };
+        let request = &params["request"];
+        if let Some(url) = request["url"]
+            .as_str()
+            .filter(|_| request["destination"] == "script")
+        {
+            if whose != Whose::Worker {
+                scripts.page.insert(bare(url).to_owned());
+            }
+            if whose != Whose::Page {
+                scripts.workers.insert(bare(url).to_owned());
+            }
+        }
+        whose
+    }
+
     fn hear(&mut self, event: &BidiEvent, user_context: &str) -> Option<News> {
         let params = &event.params;
         if is_idle(event) {
@@ -298,7 +371,10 @@ impl Pages {
             if params["sandbox"].is_null() && user_context_of(params) == user_context {
                 let realm = params["realm"].as_str()?;
                 let before = self.realms.insert(context.to_owned(), realm.to_owned());
-                self.quiet.retain(|quiet| Some(quiet) != before.as_ref());
+                if let Some(before) = before {
+                    self.quiet.remove(&before);
+                    self.scripts.remove(&before);
+                }
             }
             return None;
         }
@@ -312,11 +388,13 @@ impl Pages {
             let realm = self.realms.get(context)?.clone();
             let url = request["url"].as_str()?.to_owned();
             self.load_code |= request["destination"] == "script";
-            if !is_code(params) {
+            let whose = self.whose(&realm, params);
+            if whose == Whose::Worker || !is_code(params) {
                 return None;
             }
             let quiet = self.quiet.remove(&realm);
-            let called = is_called(params, quiet);
+            // What a worker called for must not run in the page.
+            let called = whose == Whose::Page && is_called(params, quiet);
             let asked = (realm.clone(), url.clone());
             self.asked.insert(id.to_owned(), asked);
             return Some(News {
@@ -456,6 +534,34 @@ mod tests {
             method: method.into(),
             params,
         }
+    }
+
+    #[test]
+    fn what_a_worker_asks_for_is_not_the_pages() {
+        let mut pages = Pages::default();
+        let page = json!({"context": "tab", "realm": "one", "userContext": "default"});
+        pages.hear(&event(REALM_CREATED, page), "default");
+        let mut heard = |id: &str, url: &str, initiator: &str, by: Option<&str>| {
+            let frames = by.map(|url| json!({"callFrames": [{"url": url}]}));
+            let params = json!({
+                "context": "tab",
+                "initiator": {"type": initiator, "stackTrace": frames},
+                "request": {
+                    "request": id, "url": url, "destination": "script", "initiatorType": null,
+                    "headers": [{"name": "Origin", "value": {"value": "http://a.test"}}],
+                },
+            });
+            let news = pages.hear(&event(REQUEST, params), "default")?;
+            news.command["called"].as_bool()
+        };
+        assert_eq!(heard("1.1", "/app.js", "parser", None), None);
+        assert_eq!(heard("AB", "/worker.js", "other", None), None);
+        assert_eq!(heard("1.2", "/a.js", "script", Some("/app.js")), Some(true));
+        assert_eq!(heard("1.3", "/b.js", "script", Some("/worker.js")), None);
+        assert_eq!(heard("1.4", "/c.js", "script", Some("/b.js")), None);
+        // Code that both run: it is waited for, but not asked for again.
+        assert_eq!(heard("1.5", "/b.js", "script", Some("/app.js")), Some(true));
+        assert_eq!(heard("1.6", "/d.js", "script", Some("/b.js")), Some(false));
     }
 
     #[test]
