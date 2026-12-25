@@ -1,10 +1,11 @@
 //! Code a page loads on demand.
 //!
 //! A page cannot watch its own `import()`, so its idle probe has to be told
-//! that one is on its way (`import.started` in `spec/probe.md`). The browser
-//! says so in its network events, and [`Imports`] picks those out, with the
-//! document each is of: by the time that one is told it may be gone, and the
-//! page after it has nothing to do with the module.
+//! when it asks for code and when that has come (`import.started` and
+//! `import.ended` in `spec/probe.md`). The browser says so in its network
+//! events, and [`Imports`] picks those out, with the document each is of: by
+//! the time that one is told it may be gone, and the page after it has
+//! nothing to do with the code.
 //!
 //! The browser is slower to say that a page asked for a script than the
 //! page is to say that it is idle: by a millisecond, or by ten on a busy
@@ -16,66 +17,114 @@
 //! how often a page goes quiet on its way varies from run to run.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
 use futures_util::{stream::FuturesUnordered, StreamExt as _};
-use serde_json::Value;
+use serde_json::{json, Value};
+use spul_protocol::protocol::ProbeCommand;
 use tokio::sync::mpsc;
 
 use crate::{
     bidi::{Awaited, BidiClient, BidiEvent},
-    browser::{user_context_of, REALM_CREATED},
+    browser::{message_type, user_context_of, PROBE_CHANNEL, REALM_CREATED},
 };
 
-/// The event that says that a page asked for something.
-pub(crate) const REQUEST: &str = "network.beforeRequestSent";
+const REQUEST: &str = "network.beforeRequestSent";
+const STARTED: &str = "network.responseStarted";
+const COMPLETED: &str = "network.responseCompleted";
+const FAILED: &str = "network.fetchError";
 
-/// Whether a request is for a script that the page may have asked for with
-/// `import()`.
+/// The events that say that a page asked for something, and that it came.
+pub(crate) const EVENTS: [&str; 3] = [REQUEST, COMPLETED, FAILED];
+
+/// Whether a request is for code of the page, whatever asked for it.
 ///
-/// Chrome names the element that a script came from, and gives an `import()`
-/// the stack of its caller, which what a module needs has not. So does a
-/// script element that a script made, which the page's probe knows of.
-/// Firefox says "script" of them all, but not of what a worker asks for.
-fn may_be_import(params: &Value) -> bool {
+/// What the document's own HTML named keeps it from its `load` event, which
+/// its probe waits for. Only Chrome tells those apart. A worker's requests
+/// name no page in Chrome, and no initiator in Firefox.
+fn is_code(params: &Value) -> bool {
     let request = &params["request"];
-    if request["destination"] != "script" || !params["context"].is_string() {
+    let kind = request["initiatorType"].as_str();
+    let initiator = params["initiator"]["type"].as_str();
+    matches!(
+        request["destination"].as_str(),
+        Some("script" | "style" | "json")
+    ) && initiator != Some("parser")
+        && (kind.is_some() || initiator == Some("script"))
+}
+
+/// Whether a page called `import()` for a request. `quiet` says that all the
+/// code it asked for before has run.
+///
+/// Chrome gives an `import()` the stack of its caller, which what a module
+/// needs has not. An element that a script made has one as well: a module
+/// names its origin, a classic script does not, and the probe knows the
+/// elements of its page.
+///
+/// Firefox says the same of both. But a module's needs are asked for as it
+/// comes, so what is asked for once all is quiet was called for. The one
+/// exception is the first need of an inline module that a script added, which
+/// runs before all the others in any case.
+fn is_called(params: &Value, quiet: bool) -> bool {
+    let request = &params["request"];
+    let header = |name: &str| {
+        let mut headers = request["headers"].as_array().into_iter().flatten();
+        headers.find_map(|h| {
+            let named = h["name"].as_str()?.eq_ignore_ascii_case(name);
+            named.then(|| h["value"]["value"].as_str())?
+        })
+    };
+    if request["destination"] != "script" {
         return false;
     }
-    if params["redirectCount"].as_u64().unwrap_or(0) > 0 {
-        return false;
-    }
-    let initiator = &params["initiator"];
     match request["initiatorType"].as_str() {
-        Some("script") => initiator["type"] != "parser",
+        None => params["initiator"]["stackTrace"].is_object() && header("origin").is_some(),
+        Some("script") => quiet && header("sec-fetch-mode") != Some("no-cors"),
         Some(_) => false,
-        None => initiator["type"] == "script" && initiator["stackTrace"].is_object(),
     }
 }
 
-/// Who is asked next, while the page's word that it is idle is kept.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Round {
-    /// The browser's cookie store.
-    Store,
-    /// The page that Spul drives.
-    Page,
+/// Whether an event is a page's word that it is idle.
+fn is_idle(event: &BidiEvent) -> bool {
+    event.method == "script.message"
+        && event.params["channel"] == PROBE_CHANNEL
+        && message_type(&event.params["data"]) == Some("idle")
 }
 
-/// A document to tell that a script it asked for is on its way.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Started {
+/// Whether a response is all there as it starts.
+///
+/// One that Spul's gate gives is. While the gate also holds responses, as it
+/// does to record them, Chrome never says that such a one completed.
+fn has_ended(params: &Value) -> bool {
+    let ended = params["request"]["timings"]["responseEnd"].as_f64();
+    params["isBlocked"] == true && ended.is_some_and(|at| at > 0.0)
+}
+
+/// Whether a response brought code. A page that answers for one that is not
+/// there, say, is none.
+fn is_loaded(response: &Value) -> bool {
+    let status = response["status"].as_u64().unwrap_or(0);
+    let kind = response["mimeType"].as_str().unwrap_or_default();
+    let kind = kind.to_ascii_lowercase();
+    let code = ["javascript", "ecmascript", "json", "css", "wasm"];
+    matches!(status, 200..=299 | 304) && code.iter().any(|c| kind.contains(c))
+}
+
+/// Something to tell a document of the code it asked for.
+#[derive(Debug, PartialEq)]
+pub(crate) struct News {
     /// The document's window.
     pub(crate) realm: String,
-    pub(crate) url: String,
+    /// The probe's command.
+    pub(crate) command: Value,
 }
 
-/// The scripts asked for by the pages of a user context.
+/// The code asked for by the pages of a user context.
 #[derive(Debug)]
 pub(crate) struct Imports {
-    started: mpsc::UnboundedReceiver<Started>,
+    news: mpsc::UnboundedReceiver<News>,
     pages: Arc<Mutex<Pages>>,
     /// The connection's side of it, which goes with this.
     _tap: mpsc::UnboundedReceiver<BidiEvent>,
@@ -92,19 +141,19 @@ pub(crate) struct Imports {
 
 impl Imports {
     pub(crate) fn of(bidi: &BidiClient, user_context: &str) -> Self {
-        let (tx, started) = mpsc::unbounded_channel();
+        let (tx, news) = mpsc::unbounded_channel();
         let pages = Arc::new(Mutex::new(Pages::default()));
         let hearing = pages.clone();
         let user_context = user_context.to_owned();
         let tap = bidi.events_where(move |event| {
             let mut pages = hearing.lock().expect("pages lock");
-            if let Some(started) = pages.hear(event, &user_context) {
-                let _ = tx.send(started);
+            if let Some(heard) = pages.hear(event, &user_context) {
+                let _ = tx.send(heard);
             }
             false
         });
         Imports {
-            started,
+            news,
             pages,
             _tap: tap,
             telling: FuturesUnordered::new(),
@@ -114,17 +163,16 @@ impl Imports {
         }
     }
 
-    /// The scripts asked for since the last time.
-    pub(crate) fn started(&mut self) -> Option<Started> {
-        self.started.try_recv().ok()
+    /// What there is to tell since the last time.
+    pub(crate) fn news(&mut self) -> Option<News> {
+        self.news.try_recv().ok()
     }
 
     /// Whether any page so far has loaded a script. One that has not may
     /// still import something, in a script of its own text: the first time,
     /// Spul can take it for idle too soon.
     pub(crate) fn load_code(&self) -> bool {
-        let pages = self.pages.lock().expect("pages lock");
-        pages.load_code
+        self.pages.lock().expect("pages lock").load_code
     }
 
     /// Notes that a page is being told, until it has replied.
@@ -143,10 +191,10 @@ impl Imports {
         self.telling.is_empty()
     }
 
-    /// Waits for a page's reply, or for a script asked for. Cancel-safe.
-    pub(crate) async fn progress(&mut self) -> Option<Started> {
+    /// Waits for a page's reply, or for news. Cancel-safe.
+    pub(crate) async fn progress(&mut self) -> Option<News> {
         tokio::select! {
-            Some(started) = self.started.recv() => Some(started),
+            Some(news) = self.news.recv() => Some(news),
             // One that failed told a page that is gone, or has no probe.
             Some(_) = self.telling.next() => None,
             else => std::future::pending().await,
@@ -181,6 +229,15 @@ impl Imports {
     }
 }
 
+/// Who is asked next, while the page's word that it is idle is kept.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Round {
+    /// The browser's cookie store.
+    Store,
+    /// The page that Spul drives.
+    Page,
+}
+
 /// The pages of a user context.
 #[derive(Debug, Default)]
 struct Pages {
@@ -189,29 +246,74 @@ struct Pages {
     /// Whether any has asked for a script. Not kept for each: a browser can
     /// ask for a page's first ones before it says that there is a new page.
     load_code: bool,
+    /// The requests under way, by their ids: the window that asked, and for
+    /// what.
+    asked: HashMap<String, (String, String)>,
+    /// The windows that have said that they are idle since they last asked
+    /// for code, or it came.
+    quiet: HashSet<String>,
 }
 
 impl Pages {
-    fn hear(&mut self, event: &BidiEvent, user_context: &str) -> Option<Started> {
+    fn hear(&mut self, event: &BidiEvent, user_context: &str) -> Option<News> {
         let params = &event.params;
+        if is_idle(event) {
+            let realm = params["source"]["realm"].as_str()?;
+            if !self.asked.values().any(|(of, _)| of == realm) {
+                self.quiet.insert(realm.to_owned());
+            }
+            return None;
+        }
         let context = params["context"].as_str()?;
         if event.method == REALM_CREATED {
             // A sandbox shares the page, not its globals.
             if params["sandbox"].is_null() && user_context_of(params) == user_context {
                 let realm = params["realm"].as_str()?;
-                self.realms.insert(context.to_owned(), realm.to_owned());
+                let before = self.realms.insert(context.to_owned(), realm.to_owned());
+                self.quiet.retain(|quiet| Some(quiet) != before.as_ref());
             }
             return None;
         }
-        if event.method != REQUEST || params["request"]["destination"] != "script" {
+        let request = &params["request"];
+        let id = request["request"].as_str()?;
+        if event.method == REQUEST {
+            // A redirect goes on as what the page asked for.
+            if self.asked.contains_key(id) {
+                return None;
+            }
+            let realm = self.realms.get(context)?.clone();
+            let url = request["url"].as_str()?.to_owned();
+            self.load_code |= request["destination"] == "script";
+            if !is_code(params) {
+                return None;
+            }
+            let quiet = self.quiet.remove(&realm);
+            let called = is_called(params, quiet);
+            let asked = (realm.clone(), url.clone());
+            self.asked.insert(id.to_owned(), asked);
+            return Some(News {
+                realm,
+                command: json!(ProbeCommand::ImportStarted { url, called }),
+            });
+        }
+        let response = &params["response"];
+        let redirects = matches!(
+            response["status"].as_u64(),
+            Some(301 | 302 | 303 | 307 | 308)
+        );
+        let came = match event.method.as_str() {
+            COMPLETED => true,
+            STARTED => has_ended(params),
+            _ => false,
+        };
+        if came && redirects || !came && event.method != FAILED {
             return None;
         }
-        let realm = self.realms.get(context)?;
-        self.load_code = true;
-        may_be_import(params).then_some(())?;
-        Some(Started {
-            realm: realm.clone(),
-            url: params["request"]["url"].as_str()?.to_owned(),
+        let (realm, url) = self.asked.remove(id)?;
+        let loaded = came && is_loaded(response);
+        Some(News {
+            realm,
+            command: json!(ProbeCommand::ImportEnded { url, loaded }),
         })
     }
 }
@@ -219,81 +321,141 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn request(destination: &str, initiator_type: Value, initiator: Value) -> Value {
-        json!({
+    /// A request as Chrome reports it (`stack`) or Firefox (`kind`).
+    fn request(destination: &str, kind: Value, initiator: &str, stack: bool) -> Value {
+        let mut params = json!({
             "context": "tab",
             "redirectCount": 0,
-            "initiator": initiator,
+            "initiator": {"type": initiator},
             "request": {
+                "request": "1",
                 "url": "http://a.test/page.js",
                 "destination": destination,
-                "initiatorType": initiator_type,
+                "initiatorType": kind,
+                "headers": [{"name": "Origin", "value": {"type": "string", "value": "http://a.test"}}],
             },
-        })
+        });
+        if stack {
+            params["initiator"]["stackTrace"] = json!({"callFrames": []});
+        }
+        params
     }
 
     #[test]
-    fn only_what_may_be_an_import_is_told() {
-        let stack = json!({"type": "script", "stackTrace": {"callFrames": []}});
-        let firefox = json!({"type": "other"});
-        for (destination, kind, initiator) in [
-            ("script", Value::Null, &stack),
-            ("script", json!("script"), &firefox),
+    fn code_is_told_but_for_what_the_html_names_and_a_worker_s() {
+        let (none, script, link) = (Value::Null, json!("script"), json!("link"));
+        // Called for, needed by a module, and of an element, a link or JSON.
+        for (params, called) in [
+            (request("script", none.clone(), "script", true), true),
+            (request("script", none.clone(), "script", false), false),
+            (request("style", none.clone(), "script", true), false),
+            (request("script", script.clone(), "other", false), false),
+            (request("script", link, "other", false), false),
+            (request("json", script.clone(), "other", false), false),
         ] {
-            let params = request(destination, kind, initiator.clone());
-            assert!(may_be_import(&params), "{params}");
+            assert!(is_code(&params), "{params}");
+            assert_eq!(is_called(&params, false), called, "{params}");
         }
-        let tag = json!({"type": "parser", "lineNumber": 0});
-        let needed = json!({"type": "script", "lineNumber": 0});
-        for (destination, kind, initiator) in [
-            ("script", json!("script"), &tag),
-            ("script", Value::Null, &needed),
-            ("script", Value::Null, &firefox),
-            ("script", json!("link"), &firefox),
-            ("style", json!("link"), &stack),
-            ("worker", Value::Null, &firefox),
+        for params in [
+            request("script", script.clone(), "parser", false),
+            request("script", none.clone(), "other", false),
+            request("image", script, "other", false),
         ] {
-            let params = request(destination, kind, initiator.clone());
-            assert!(!may_be_import(&params), "{params}");
+            assert!(!is_code(&params), "{params}");
         }
-        // One a worker made names no page.
-        let mut params = request("script", Value::Null, stack);
-        params["context"] = Value::Null;
-        assert!(!may_be_import(&params));
+        // A classic script's element.
+        let mut classic = request("script", none, "script", true);
+        classic["request"]["headers"] = json!([]);
+        assert!(is_code(&classic) && !is_called(&classic, false));
     }
 
     #[test]
-    fn a_script_is_of_the_document_that_was_there_when_it_was_asked_for() {
+    fn in_firefox_what_is_asked_for_once_all_is_quiet_was_called_for() {
+        let mut params = request("script", json!("script"), "other", false);
+        for (mode, quiet, called) in [
+            ("cors", true, true),
+            ("cors", false, false),
+            ("no-cors", true, false),
+        ] {
+            let mode = json!({"type": "string", "value": mode});
+            params["request"]["headers"] = json!([{"name": "Sec-Fetch-Mode", "value": mode}]);
+            assert_eq!(is_called(&params, quiet), called, "{mode} {quiet}");
+        }
+    }
+
+    #[test]
+    fn a_held_response_that_is_all_there_has_ended() {
+        let mut params = json!({"isBlocked": true, "request": {"timings": {"responseEnd": 4.5}}});
+        assert!(has_ended(&params));
+        params["request"]["timings"]["responseEnd"] = json!(0);
+        assert!(!has_ended(&params));
+    }
+
+    #[test]
+    fn code_is_what_came_whole_and_is_no_page() {
+        let of = |status: u64, kind: &str| is_loaded(&json!({"status": status, "mimeType": kind}));
+        assert!(of(200, "text/javascript") && of(304, "application/x-javascript"));
+        assert!(of(200, "text/css") && of(200, "application/json"));
+        assert!(!of(404, "text/javascript") && !of(200, "text/html") && !of(204, ""));
+    }
+
+    fn event(method: &str, params: Value) -> BidiEvent {
+        BidiEvent {
+            method: method.into(),
+            params,
+        }
+    }
+
+    #[test]
+    fn code_is_of_the_document_that_was_there_when_it_was_asked_for() {
         let mut pages = Pages::default();
-        let realm = |context: &str, realm: &str, user: &str, sandbox: Value| BidiEvent {
-            method: REALM_CREATED.into(),
-            params: json!({
+        let realm = |context: &str, realm: &str, user: &str, sandbox: Value| {
+            let params = json!({
                 "context": context, "realm": realm, "userContext": user, "sandbox": sandbox,
-            }),
+            });
+            event(REALM_CREATED, params)
         };
-        let asked = BidiEvent {
-            method: REQUEST.into(),
-            params: request("script", json!("script"), json!({"type": "other"})),
-        };
+        let asked = event(REQUEST, request("script", Value::Null, "script", true));
+        let mut come = request("script", Value::Null, "script", true);
+        come["response"] = json!({"status": 200, "mimeType": "text/javascript"});
+        let mut moved = come.clone();
+        moved["response"]["status"] = json!(302);
+        let (come, moved) = (event(COMPLETED, come), event(COMPLETED, moved));
         let mut hear = |event: &BidiEvent| {
-            let started = pages.hear(event, "mine");
-            (started.map(|s| s.realm), pages.load_code)
+            let news = pages.hear(event, "mine");
+            news.map(|n| (n.realm, n.command["type"].as_str().unwrap().to_owned()))
         };
-        let told = |realm: &str| (Some(realm.to_owned()), true);
+        let news = |realm: &str, what: &str| Some((realm.to_owned(), what.to_owned()));
         // Another user context's tab is not ours to tell.
-        assert_eq!(
-            hear(&realm("tab", "0", "other", Value::Null)),
-            (None, false)
-        );
-        assert_eq!(hear(&asked), (None, false));
-        assert_eq!(hear(&realm("tab", "1", "mine", Value::Null)), (None, false));
-        assert_eq!(hear(&asked), told("1"));
+        assert_eq!(hear(&realm("tab", "0", "other", Value::Null)), None);
+        assert_eq!(hear(&asked), None);
+        assert_eq!(hear(&realm("tab", "1", "mine", Value::Null)), None);
+        assert_eq!(hear(&asked), news("1", "import.started"));
         hear(&realm("tab", "2", "mine", json!("tools")));
         hear(&realm("frame", "3", "mine", Value::Null));
-        assert_eq!(hear(&asked), told("1"));
+        // A redirect goes on, and a page that has gone hears of its own.
+        assert_eq!(hear(&moved), None);
+        assert_eq!(hear(&asked), None);
         hear(&realm("tab", "4", "mine", Value::Null));
-        assert_eq!(hear(&asked), told("4"));
+        assert_eq!(hear(&come), news("1", "import.ended"));
+        assert_eq!(hear(&come), None);
+        assert_eq!(hear(&asked), news("4", "import.started"));
+        assert!(pages.load_code);
+        // Quiet is what a page says once nothing it asked for is on its way.
+        let idle = |realm: &str| {
+            let data =
+                json!({"type": "object", "value": [["type", {"type": "string", "value": "idle"}]]});
+            let params =
+                json!({"channel": PROBE_CHANNEL, "data": data, "source": {"realm": realm}});
+            event("script.message", params)
+        };
+        pages.hear(&idle("4"), "mine");
+        assert!(pages.quiet.is_empty());
+        pages.hear(&come, "mine");
+        pages.hear(&idle("4"), "mine");
+        assert!(pages.quiet.contains("4"));
+        pages.hear(&asked, "mine");
+        assert!(pages.quiet.is_empty());
     }
 }
