@@ -524,8 +524,12 @@ fn job_work(ids: &[&str], queued: bool) -> Value {
 }
 
 fn job_step(service: &str, phase: &str, id: &str) -> Value {
-    json!({"type": "record", "origin": {"process": format!("service:{service}")},
-           "body": {"kind": "job", "phase": phase, "queue": "mail", "job": "receipt", "id": id}})
+    let mut body =
+        json!({"kind": "job", "phase": phase, "queue": "mail", "job": "receipt", "id": id});
+    if phase == "failed" {
+        body["error"] = json!("boom");
+    }
+    json!({"type": "record", "origin": {"process": format!("service:{service}")}, "body": body})
 }
 
 /// The jobs the hub counts as work, once it has all `probes` sent.
@@ -701,4 +705,106 @@ async fn a_job_run_again_unqueued_does_not_hide_that_it_is_queued_later() {
     send(&mut web, job_step("cart", "queued", "1")).await;
     send(&mut web, job_step("cart", "queued", "1")).await;
     assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
+}
+
+/// A job queued to run ten minutes after the start.
+fn queued_for_later(id: &str) -> Value {
+    let mut record = job_step("cart", "queued", id);
+    record["body"]["due_ms"] = json!(START + 600_000.0);
+    record
+}
+
+/// Moves the clock to `to_ms`, each of `probes` answering at once.
+async fn advance(hub: &Hub, to_ms: f64, probes: &mut [&mut Probe]) {
+    let answers = async {
+        for probe in probes.iter_mut() {
+            let asked = next(probe).await.unwrap();
+            let state = json!({"now_ms": to_ms, "fired": 0, "pending": 0, "next_due_ms": null});
+            let reply = json!({"type": "reply", "id": asked["id"], "result": state});
+            send(probe, reply).await;
+        }
+    };
+    let (moved, ()) = tokio::join!(hub.advance("s1", to_ms), answers);
+    moved.unwrap();
+}
+
+#[tokio::test]
+async fn a_job_to_be_tried_again_later_is_no_work_until_it_is_due() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+    send(&mut web, job_work(&["1"], true)).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    // It fails, and is queued again for later, while the web process still
+    // lists it.
+    send(&mut worker, job_step("cart", "failed", "1")).await;
+    send(&mut worker, queued_for_later("1")).await;
+    let all = &mut [&mut web, &mut worker];
+    assert!(jobs(&hub, &mut events, all).await.is_empty());
+    assert_eq!(hub.next_due("s1"), Some(START + 600_000.0));
+    assert_eq!(hub.jobs_for_later("s1"), 1);
+    advance(&hub, START + 599_999.0, &mut [&mut web, &mut worker]).await;
+    assert!(hub.idle("s1"));
+
+    // Due, it waits like any other, once, though the worker lists nothing.
+    advance(&hub, START + 600_000.0, &mut [&mut web, &mut worker]).await;
+    let all = &mut [&mut web, &mut worker];
+    assert_eq!(jobs(&hub, &mut events, all).await, ["mail 1"]);
+    assert_eq!(hub.next_due("s1"), None);
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut worker]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_job_for_later_may_start_as_the_clock_gets_there() {
+    let (hub, mut events, url) = hub().await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+    send(&mut worker, queued_for_later("1")).await;
+    // Its database is at the new time before its clock is.
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    jobs(&hub, &mut events, &mut [&mut worker]).await;
+    assert_eq!(hub.next_due("s1"), None);
+    advance(&hub, START + 600_000.0, &mut [&mut worker]).await;
+    assert!(hub.idle("s1"));
+
+    // A service with no workers says itself what it has to run.
+    let (mut pricing, _) = connect(&url, &hub, "pricing", 3).await;
+    send(&mut pricing, job_work(&[], true)).await;
+    let mut record = queued_for_later("2");
+    record["origin"]["process"] = json!("service:pricing");
+    record["body"]["due_ms"] = json!(START + 600_001.0);
+    send(&mut pricing, record).await;
+    jobs(&hub, &mut events, &mut [&mut pricing]).await;
+    assert_eq!(hub.next_due("s1"), Some(START + 600_001.0));
+    advance(&hub, START + 700_000.0, &mut [&mut worker, &mut pricing]).await;
+    assert!(hub.idle("s1"));
+}
+
+#[tokio::test]
+async fn a_cancelled_job_is_waited_for_no_more() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut other, _) = connect(&url, &hub, "cart", 2).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 3).await;
+    send(&mut other, job_work(&[], true)).await;
+    send(&mut worker, job_work(&[], true)).await;
+    // One due, which its queuer goes on listing, and one for later.
+    send(&mut web, job_work(&["1"], true)).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    send(&mut web, queued_for_later("2")).await;
+    assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
+    send(&mut other, job_step("cart", "cancelled", "1")).await;
+    send(&mut other, job_step("cart", "cancelled", "2")).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut other]).await.is_empty());
+    assert_eq!(hub.next_due("s1"), None);
+
+    // Queued twice and cancelled once, it still waits.
+    send(&mut web, queued_for_later("3")).await;
+    send(&mut web, queued_for_later("3")).await;
+    send(&mut web, job_step("cart", "cancelled", "3")).await;
+    jobs(&hub, &mut events, &mut [&mut web]).await;
+    assert_eq!(hub.next_due("s1"), Some(START + 600_000.0));
 }

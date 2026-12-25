@@ -311,8 +311,9 @@ export type ServiceBody =
   | { kind: "request"; phase: "received"; method: string; path: string; status?: never; duration_ms?: number }
   | { kind: "request"; phase: "answered"; method: string; path: string; status: number; duration_ms?: number }
   | { kind: "query"; database: string; statement: string; rows: number; result?: string; duration_ms?: number }
-  | { kind: "job"; phase: "queued" | "started" | "finished"; queue: string; job: string; id: string; error?: never }
-  | { kind: "job"; phase: "failed"; queue: string; job: string; id: string; error: string };
+  | { kind: "job"; phase: "queued"; queue: string; job: string; id: string; error?: never; due_ms?: number }
+  | { kind: "job"; phase: "started" | "finished" | "cancelled"; queue: string; job: string; id: string; error?: never; due_ms?: never }
+  | { kind: "job"; phase: "failed"; queue: string; job: string; id: string; error: string; due_ms?: never };
 
 /**
  * The variables Spul sets in a service that carries a probe: the daemon's
@@ -490,7 +491,7 @@ export interface EventMatcher {
   /** The event's origin process, such as service:pricing. */
   process?: string;
   kind?: "request" | "query" | "job";
-  phase?: "received" | "answered" | "queued" | "started" | "finished" | "failed";
+  phase?: "received" | "answered" | "queued" | "started" | "finished" | "failed" | "cancelled";
   path?: string;
   job?: string;
   database?: string;

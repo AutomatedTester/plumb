@@ -262,8 +262,23 @@ without a probe.
   waited for. If a queue drops one in silence, settling waits for a job that
   never starts, and `not_idle` names it.
 - Where the queue has room for it, the probe sends the trace along with the
-  job, so the job runs in the trace it was queued in. A job scheduled for
-  later is not work until it is due: `next_due_ms` counts it instead.
+  job, so the job runs in the trace it was queued in. A job queued for
+  later, such as one that is tried again in ten minutes, is not work until it
+  is due. Its `queued` record has `due_ms`, when that is on the clock, as a
+  `Date.now` value, and the daemon counts the record only once the clock has
+  reached it. So a job that failed and waits for its next try is not work,
+  though the process that queued it first may report its item still. From
+  then on the job waits to run like any other, and while the service has
+  workers it needs no item to do so. Until then the daemon takes `due_ms` for a timer of the service's: `clock.advance` to the
+  next timer goes there, and a longer advance stops there. The probe leaves
+  it out of `next_due_ms`, as only the daemon knows when another process has
+  taken the job.
+- A job taken off its queue before it started, as when a shop calls off a
+  reminder, is recorded as `cancelled`. It ends the oldest `queued` record of
+  that job that has neither started nor been cancelled, as `started` does,
+  whether that one was due yet or not, and no run follows it. A probe records
+  it only once the queue says that it removed the job, and for each job by
+  id: one cancelled while it runs ends as `finished` or `failed`.
 - A queue library that looks for work over and over does so on real time, a
   different number of times in each run. The statements it runs to look for
   jobs, to claim them and to say it is alive are not recorded as queries:

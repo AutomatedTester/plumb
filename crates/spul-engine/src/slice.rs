@@ -828,8 +828,10 @@ impl Live {
     fn combined(&self, states: &[(String, u64, ProbeClockState)]) -> (u64, u64, Option<f64>) {
         let fired = states.iter().map(|(_, _, s)| s.fired).sum();
         let pending: u64 = states.iter().map(|(_, _, s)| s.pending).sum();
-        // An answer a fault holds is a timer of the world's own.
-        (fired, pending + self.gate.held() as u64, self.next_due())
+        // An answer a fault holds is a timer of the world's own, and a job
+        // queued for later one of its service's.
+        let ours = self.gate.held() + self.hub.jobs_for_later(&self.session);
+        (fired, pending + ours as u64, self.next_due())
     }
 
     async fn clock_now(&self) -> EngineResult<ClockState> {
