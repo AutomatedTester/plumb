@@ -430,7 +430,7 @@ The call answers once the whole slice has settled (`HttpSendResult`):
   or left out behind a handle when it is binary or too large;
 - `pending`: the slice settled before the service answered, because it
   waits on the virtual clock. The response is recorded on the network
-  stream when it comes, after `clock.advance`;
+  stream when it comes, once the clock has moved;
 - `failed`: the connection was refused or reset, which is the service's
   failure.
 
