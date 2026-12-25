@@ -1522,16 +1522,25 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_project_without_uv_is_a_tool_error_that_says_what_to_install() {
+    fn without_uv_only_a_locked_project_is_a_tool_error_that_says_what_to_install() {
         let t = tempfile::tempdir().unwrap();
-        write(t.path(), "pyproject.toml", LOCKED);
-        write(t.path(), "uv.lock", "");
+        write(t.path(), "shop/pyproject.toml", LOCKED);
+        write(t.path(), "shop/uv.lock", "");
+        write(
+            t.path(),
+            "lib/pyproject.toml",
+            "[project]\nname = \"lib\"\nversion = \"1\"\n",
+        );
         let mut py = Python::new(t.path());
         py.uv = t.path().join("no-uv").into();
-        for e in [
-            py.targets().unwrap_err(),
-            py.build(&["py:app".into()]).unwrap_err(),
-        ] {
+        // The rest of the repository is there to build and test.
+        let targets = py.targets().unwrap();
+        let app = targets.iter().find(|t| t.id == "py:app").unwrap();
+        assert_eq!(app.stamps, ["no uv"]);
+        let built = py.build(&["py:lib".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::Pass);
+        let app = ["py:app".to_string()];
+        for e in [py.build(&app).unwrap_err(), py.test(&app).unwrap_err()] {
             let e = e.to_string();
             assert!(e.contains("no-uv") && e.contains("uv.lock"), "{e}");
         }
