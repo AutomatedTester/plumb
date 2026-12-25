@@ -71,7 +71,8 @@ class ConnectionTest < Minitest::Test
                elsif length < 65_536 then [0x81, 126, length].pack("CCn")
                else [0x81, 127, length].pack("CCQ>")
                end
-        writing = Thread.new { peer.write(head, "x" * length) }
+        # In one string: on Windows, Ruby sends nothing until later when the last of several is empty.
+        writing = Thread.new { peer.write(head + "x" * length) }
         received = begin
           connection.receive
         rescue Connection::Closed => e
