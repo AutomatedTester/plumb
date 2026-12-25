@@ -1128,6 +1128,15 @@ fn failure(out: &Output) -> String {
 /// Only what this driver can build so far: a harness of the project's,
 /// compiled by the repository's esbuild or none.
 fn supported(c: &Component) -> ToolResult<()> {
+    if c.wrapper.is_some() && matches!(c.harness(), HarnessKind::Module(_)) {
+        return Err(internal(format!(
+            "spul.toml: a component mounted by {} cannot have a wrapper: its harness can wrap it",
+            c.harness
+        )));
+    }
+    if c.config.is_some() {
+        return Err(ToolError::NotImplemented("a bundler's configuration file"));
+    }
     if matches!(c.harness(), HarnessKind::Named(_)) {
         return Err(ToolError::NotImplemented("a framework's own harness"));
     }

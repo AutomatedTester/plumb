@@ -45,8 +45,10 @@ wrapper = "src/test/Providers.tsx"
 ```
 
 It mounts the component as the framework's own client entry point does
-(`createRoot`, `createApp`, `mount`, `bootstrapApplication`), taking the
-framework from the project's own packages, and unmounts it the same way.
+(`createRoot`, `createApp`, `mount`), and an Angular one in an application
+that `createApplication` makes, with `props` as its inputs before its first
+render. It takes the framework from the project's own packages, and unmounts
+the component the same way.
 Mounted again with new props in the same session, the component starts
 afresh.
 
@@ -83,7 +85,8 @@ the app builds it:
   build options in `angular.json`.
 - `esbuild`: the repository's esbuild. TypeScript is compiled as the
   package's `tsconfig.json` says, with bare imports (`react`), JSX and CSS
-  imports where the build supports them.
+  imports where the build supports them. It reads no configuration, so
+  `config` with it is a tool error.
 
 Without `bundler`, Spul takes `angular` when the component's package has an
 `angular.json`, else `vite` when the package depends on Vite or has a Vite
