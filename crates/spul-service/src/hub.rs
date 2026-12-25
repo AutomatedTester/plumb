@@ -8,7 +8,8 @@
 //! same process, which ran `exec` after a launcher loaded the probe, takes
 //! the place of the earlier. Anyone holding a service's token can so take
 //! the place of one of its processes' probes; the token is in the
-//! service's environment only. A service is idle when every
+//! service's environment only. Each of a service's workers has a token of its
+//! own, and its processes are the service's. A service is idle when every
 //! one of its connected processes is idle, leaving out periodic work; its
 //! clock has moved when every process's has.
 
@@ -34,6 +35,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::plan::Member;
 use crate::token::TokenKey;
 
 /// How long a probe has to say `hello` once connected.
@@ -50,6 +52,15 @@ pub struct SessionClock {
     /// The clock's position, a `Date.now` value.
     pub now_ms: f64,
     pub seed: u32,
+}
+
+/// What a session admits the probes of one service with.
+#[derive(Debug, Clone, Default)]
+pub struct Admits {
+    /// Its declared periodic work.
+    pub periodic: Vec<PeriodicWork>,
+    /// How many workers it runs, each with a token of its own.
+    pub workers: usize,
 }
 
 /// What the hub passes on from the probes.
@@ -101,6 +112,8 @@ type States = ToolResult<Vec<(String, u64, ProbeClockState)>>;
 
 /// One connected process.
 struct Process {
+    /// The worker that is this process, or started it, by its token.
+    worker: Option<usize>,
     /// Tells this connection from a later one with the same service and
     /// pid, in a session closed and opened again.
     conn: u64,
@@ -114,8 +127,8 @@ struct Process {
 
 struct Session {
     clock: SessionClock,
-    /// Each service the session runs, with its periodic work.
-    services: BTreeMap<String, Vec<PeriodicWork>>,
+    /// Each service the session runs.
+    services: BTreeMap<String, Admits>,
     processes: BTreeMap<(String, u64), Process>,
 }
 
@@ -188,13 +201,8 @@ impl Hub {
         self.state.lock().expect("hub state")
     }
 
-    /// Opens `session`, running `services` (each with its periodic work).
-    pub fn open(
-        &self,
-        session: &str,
-        clock: SessionClock,
-        services: BTreeMap<String, Vec<PeriodicWork>>,
-    ) {
+    /// Opens `session`, running `services`.
+    pub fn open(&self, session: &str, clock: SessionClock, services: BTreeMap<String, Admits>) {
         self.lock().sessions.insert(
             session.to_string(),
             Session {
@@ -226,17 +234,19 @@ impl Hub {
         self.changed.send_modify(|n| *n += 1);
     }
 
-    /// The services with a probe connected in `session`.
-    pub fn connected(&self, session: &str) -> BTreeSet<String> {
+    /// The services and workers with a probe connected in `session`.
+    pub fn connected(&self, session: &str) -> BTreeSet<Member> {
         let state = self.lock();
         state
             .sessions
             .get(session)
             .map(|s| {
-                s.processes
-                    .keys()
-                    .map(|(service, _)| service.clone())
-                    .collect()
+                let processes = s.processes.iter();
+                let member = |((service, _), p): (&(String, u64), &Process)| Member {
+                    service: service.clone(),
+                    worker: p.worker,
+                };
+                processes.map(member).collect()
             })
             .unwrap_or_default()
     }
@@ -443,7 +453,7 @@ impl Hub {
                 return;
             }
         };
-        let (session, service, pid, welcome) = match self.admit(&hello) {
+        let (session, member, pid, welcome) = match self.admit(&hello) {
             Ok(admitted) => admitted,
             Err(reason) => {
                 let _ = sink.send(refuse(reason)).await;
@@ -451,6 +461,7 @@ impl Hub {
                 return;
             }
         };
+        let Member { service, worker } = member;
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let conn = {
             let mut state = self.lock();
@@ -465,6 +476,7 @@ impl Hub {
             let earlier = s.processes.insert(
                 (service.clone(), pid),
                 Process {
+                    worker,
                     conn,
                     work: None,
                     next_due_ms: None,
@@ -541,9 +553,9 @@ impl Hub {
         self.notify();
     }
 
-    /// Checks `hello`; returns the session, service, pid and the `welcome`
-    /// to send, or why the probe is refused.
-    fn admit(&self, hello: &str) -> Result<(String, String, u64, String), String> {
+    /// Checks `hello`; returns the session, what of the service it is in, the
+    /// pid and the `welcome` to send, or why the probe is refused.
+    fn admit(&self, hello: &str) -> Result<(String, Member, u64, String), String> {
         let Ok(ServiceProbeMessage::Hello {
             protocol,
             service,
@@ -560,14 +572,14 @@ impl Hub {
             ));
         }
         let mut state = self.lock();
-        let found = state
-            .sessions
-            .iter()
-            .find(|(id, s)| {
-                s.services.contains_key(&service) && self.key.verify(&token, id, &service)
-            })
-            .map(|(id, _)| id.clone());
-        let Some(session) = found else {
+        let found = state.sessions.iter().find_map(|(id, s)| {
+            let workers = 0..s.services.get(&service)?.workers;
+            let workers = workers.map(|worker| Member::worker(&service, worker));
+            let mut members = std::iter::once(Member::start(&service)).chain(workers);
+            let member = members.find(|member| self.key.verify(&token, id, member))?;
+            Some((id.clone(), member))
+        });
+        let Some((session, member)) = found else {
             return Err(format!("the token is not one for service {service}"));
         };
         let s = state.sessions.get_mut(&session).expect("found above");
@@ -576,11 +588,11 @@ impl Hub {
             clock: s.clock.clock,
             now_ms: s.clock.now_ms,
             seed: s.clock.seed,
-            periodic: s.services[&service].clone(),
+            periodic: s.services[&service].periodic.clone(),
         };
         Ok((
             session,
-            service,
+            member,
             pid,
             serde_json::to_string(&welcome).expect("welcome"),
         ))

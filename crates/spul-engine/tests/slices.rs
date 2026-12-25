@@ -726,9 +726,10 @@ import asyncio, os, sys, urllib.request
 
 async def work():
     await asyncio.sleep(1)
-    urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + "/up").close()
     if "ENDS" in os.environ:
-        sys.exit(4)
+        print("no such queue", flush=True)
+        os._exit(4)
+    urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + "/up").close()
     await asyncio.Event().wait()
 
 if "PORT" in os.environ or "FAILS" in os.environ:
@@ -763,18 +764,43 @@ async fn a_worker_runs_beside_its_service_on_the_worlds_clock() {
 
 #[tokio::test]
 async fn a_worker_that_does_not_start_is_a_tool_error_with_its_output() {
-    for probe in ["", "probe = false\n"] {
-        let dir = with_worker(&format!("{probe}env = {{ FAILS = \"1\" }}"));
-        let error = start(dir.path()).await.err().unwrap();
-        assert_eq!(error.data.kind, ErrorKind::ToolError);
-        for part in ["worker 1 of service pricing", "the queue is not there"] {
-            assert!(error.message.contains(part), "{}", error.message);
-        }
-        // Its service stopped too.
-        std::fs::write(dir.path().join("worker.py"), WORKER.replace("FAILS", "NO")).unwrap();
-        let api = start(dir.path()).await.unwrap();
-        assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    let dir = with_worker("env = { FAILS = \"1\" }");
+    // Python loads no probe with -S, so nothing connects before it exits.
+    rewrite(
+        dir.path(),
+        "spul.toml",
+        "\"worker.py",
+        "\"-S\", \"worker.py",
+    );
+    let error = start(dir.path()).await.err().unwrap();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    for part in ["worker 1 of service pricing", "the queue is not there"] {
+        assert!(error.message.contains(part), "{}", error.message);
     }
+    // Its service stopped too, and left its port free.
+    rewrite(dir.path(), "spul.toml", "\"-S\", ", "");
+    rewrite(dir.path(), "spul.toml", "FAILS", "WORKS");
+    let api = start(dir.path()).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_worker_without_a_probe_runs_too() {
+    let dir = with_worker("probe = false");
+    let api = start(dir.path()).await.unwrap();
+    // On real time, which nothing here waits for.
+    let asked = async {
+        while api.events(Stream::Network).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), asked)
+        .await
+        .unwrap();
+    api.send("shop", "GET", "/up").await;
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    assert_eq!(run.nondeterminism, ["service:pricing has no probe"]);
 }
 
 #[tokio::test]
@@ -787,7 +813,9 @@ async fn a_worker_that_exits_fails_the_test_and_the_run_says_which() {
     let said = api.events(Stream::Log).pop().unwrap();
     assert_eq!(said.origin.unwrap().process, "service:pricing");
     let text = said.body["text"].as_str().unwrap();
-    assert!(text.contains("worker 1") && text.contains('4'), "{text}");
+    for part in ["worker 1", "4", "no such queue"] {
+        assert!(text.contains(part), "{text}");
+    }
 }
 
 #[tokio::test]

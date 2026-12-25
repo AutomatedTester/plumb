@@ -19,6 +19,54 @@ pub struct Planned {
     pub dir: PathBuf,
 }
 
+/// One of the commands a service runs: its `start`, or one of its
+/// `workers`. Each has a probe token of its own.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Member {
+    pub service: String,
+    /// The worker's place in the service's `workers`, or `None` for `start`.
+    pub worker: Option<usize>,
+}
+
+impl Member {
+    pub fn start(service: impl Into<String>) -> Member {
+        Member {
+            service: service.into(),
+            worker: None,
+        }
+    }
+
+    pub fn worker(service: impl Into<String>, worker: usize) -> Member {
+        Member {
+            service: service.into(),
+            worker: Some(worker),
+        }
+    }
+}
+
+impl std::fmt::Display for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(worker) = self.worker {
+            write!(f, "worker {} of ", worker + 1)?;
+        }
+        write!(f, "service {}", self.service)
+    }
+}
+
+impl Planned {
+    /// Its workers, in the order the table has them.
+    pub fn workers(&self) -> &[Vec<String>] {
+        self.service.workers.as_deref().unwrap_or_default()
+    }
+
+    /// Everything it runs: its `start`, then its workers.
+    pub fn members(&self) -> impl Iterator<Item = Member> + '_ {
+        let workers = 0..self.workers().len();
+        let workers = workers.map(|worker| Member::worker(&self.name, worker));
+        std::iter::once(Member::start(&self.name)).chain(workers)
+    }
+}
+
 fn bad(message: String) -> ToolError {
     ToolError::Internal(message)
 }
@@ -53,9 +101,6 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
                         "service {name} names database {db}, which [databases] does not declare"
                     )));
                 }
-            }
-            if service.workers.is_some() {
-                return Err(ToolError::NotImplemented("a service's workers"));
             }
             let dir = match &service.dir {
                 Some(dir) => root.join(dir),
@@ -153,6 +198,11 @@ fn check(config: &ServicesConfig) -> ToolResult<()> {
         }
         if service.start.is_empty() {
             return Err(bad(format!("service {name} has no start command")));
+        }
+        let mut workers = service.workers.iter().flatten();
+        if let Some(empty) = workers.position(|command| command.is_empty()) {
+            let worker = Member::worker(name, empty);
+            return Err(bad(format!("{worker} has no command")));
         }
     }
     for (slice, s) in config.slices.iter().flatten() {
