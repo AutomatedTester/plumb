@@ -223,6 +223,7 @@ interface IdleWindow {
   top?: unknown;
   closed?: boolean;
   location?: { href: string };
+  performance?: { getEntriesByType?: (type: string) => Timing[] };
   MutationObserver?: new (cb: (changes: Array<{ addedNodes: ArrayLike<CodeElement> }>) => void) => {
     observe: (target: unknown, options: unknown) => void;
   };
@@ -339,6 +340,13 @@ export const AWAIT_FRAMES = 30;
 /** What the busy reason of code on demand starts with. */
 const IMPORT = "import ";
 
+/** What the browser says to a page of something it has fetched, whether that came or not. */
+interface Timing {
+  name: string;
+  startTime: number;
+  initiatorType?: string;
+}
+
 /** An element that asks for code. */
 interface CodeElement {
   localName?: string;
@@ -377,7 +385,9 @@ interface Asked {
  * sees. That it has run, a script element says itself. For an `import()` the
  * page's module map does: importing the URL again answers once the module has
  * run. It would fetch what has failed again, though, so that waits until
- * every request is over, and is left when any has failed. It would also run
+ * every request is over, and is left when any has failed. A busy daemon can
+ * say so late, so it waits as well while the page has fetched scripts since
+ * the code that the daemon has not told of. It would also run
  * what the page only had fetched, so it is only for what the page called
  * `import()` for, as far as the browser can tell, and never for the URL of
  * an element there has been or one an import map would change. After anything
@@ -396,6 +406,8 @@ function trackCode(
   const asked = new Set<Asked>();
   /** The URLs imported again. Once is enough: from then on it can only fail. */
   const again = new Set<string>();
+  /** The URLs the daemon has told of. */
+  const told = new Set<string>();
   /** The URLs that scripts and links have had: theirs, not an `import()`'s. */
   const named = new Set<string>();
   /**
@@ -443,6 +455,27 @@ function trackCode(
     else later(() => after(frames - 1, then));
   };
 
+  /**
+   * Whether the browser has fetched a script since some code came that the
+   * daemon has yet to tell of: what the code needs, it may be, and failed.
+   */
+  const isBehind = () => {
+    const fetched = win.performance?.getEntriesByType?.("resource") ?? [];
+    return [...asked].some(({ url, called }) => {
+      const own = called && fetched.find((one) => one.name === bare(url));
+      return (
+        own &&
+        fetched.some(
+          ({ name, startTime, initiatorType }) =>
+            initiatorType === "script" &&
+            startTime >= own.startTime &&
+            !told.has(name) &&
+            !named.has(name) &&
+            elements("script, link", name).length === 0,
+        )
+      );
+    });
+  };
   /** Lets go of code that is there, once it has had `frames` with nothing else going on. */
   const letGo = (code: Asked, frames: number) => {
     let quiet = 0;
@@ -481,12 +514,19 @@ function trackCode(
   const settle = () => {
     if (settling) return;
     settling = true;
-    after(RUN_FRAMES, () => {
-      settling = false;
+    let frames = AWAIT_FRAMES;
+    const look = () => {
       const all = [...asked];
-      if (all.some((code) => !code.there)) return;
-      for (const code of all) finish(code);
-    });
+      const there = all.every((code) => code.there);
+      // Some it is never told of, such as a worker's.
+      if (there && frames-- > 0 && isBehind()) {
+        later(look);
+        return;
+      }
+      settling = false;
+      if (there) for (const code of all) finish(code);
+    };
+    after(RUN_FRAMES, look);
   };
 
   // An element's own word, wherever it is by now. One in a shadow root is
@@ -517,6 +557,7 @@ function trackCode(
 
   return {
     started(url, called) {
+      told.add(bare(url)!);
       called &&= !(inline && isGecko(win));
       const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
       asked.add({ url, called, there: false, broken: false, finishing: false, end });

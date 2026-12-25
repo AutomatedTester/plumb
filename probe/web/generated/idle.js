@@ -259,6 +259,7 @@ var __spulIdle = (() => {
     const doc = win.document;
     const asked = /* @__PURE__ */ new Set();
     const again = /* @__PURE__ */ new Set();
+    const told = /* @__PURE__ */ new Set();
     const named = /* @__PURE__ */ new Set();
     let inline = false;
     const ran = /* @__PURE__ */ new WeakSet();
@@ -293,6 +294,15 @@ var __spulIdle = (() => {
     const after = (frames, then) => {
       if (frames === 0) then();
       else later(() => after(frames - 1, then));
+    };
+    const isBehind = () => {
+      const fetched = win.performance?.getEntriesByType?.("resource") ?? [];
+      return [...asked].some(({ url, called }) => {
+        const own = called && fetched.find((one) => one.name === bare(url));
+        return own && fetched.some(
+          ({ name: name2, startTime, initiatorType }) => initiatorType === "script" && startTime >= own.startTime && !told.has(name2) && !named.has(name2) && elements("script, link", name2).length === 0
+        );
+      });
     };
     const letGo = (code, frames) => {
       let quiet = 0;
@@ -329,12 +339,18 @@ var __spulIdle = (() => {
     const settle = () => {
       if (settling) return;
       settling = true;
-      after(RUN_FRAMES, () => {
-        settling = false;
+      let frames = AWAIT_FRAMES;
+      const look = () => {
         const all = [...asked];
-        if (all.some((code) => !code.there)) return;
-        for (const code of all) finish(code);
-      });
+        const there = all.every((code) => code.there);
+        if (there && frames-- > 0 && isBehind()) {
+          later(look);
+          return;
+        }
+        settling = false;
+        if (there) for (const code of all) finish(code);
+      };
+      after(RUN_FRAMES, look);
     };
     const heard = (e) => {
       const script = e?.target;
@@ -360,6 +376,7 @@ var __spulIdle = (() => {
     }
     return {
       started(url, called) {
+        told.add(bare(url));
         called &&= !(inline && isGecko(win));
         const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
         asked.add({ url, called, there: false, broken: false, finishing: false, end });
