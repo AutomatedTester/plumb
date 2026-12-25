@@ -1,11 +1,22 @@
 <script setup lang="ts">
-import { RouterView } from 'vue-router'
+import { ref } from 'vue'
+import { RouterView, useRouter } from 'vue-router'
 import AppHeader from '@/components/AppHeader.vue'
+import LoadError from '@/components/LoadError.vue'
+
+/** The first page's script could not be had, so there is no page to show. */
+const failed = ref(false)
+useRouter()
+  .isReady()
+  .catch(() => (failed.value = true))
+
+const reload = () => window.location.reload()
 </script>
 
 <template>
   <AppHeader />
   <main class="page" tabindex="-1">
+    <LoadError v-if="failed" :retry="reload" />
     <RouterView v-slot="{ Component, route }">
       <component :is="Component" :key="route.path" />
     </RouterView>

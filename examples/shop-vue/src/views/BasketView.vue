@@ -1,17 +1,16 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import BasketLine from '@/components/BasketLine.vue'
 import DiscountCode from '@/components/DiscountCode.vue'
 import LoadError from '@/components/LoadError.vue'
 import LoadingState from '@/components/LoadingState.vue'
 import OrderSummary from '@/components/OrderSummary.vue'
-import { useBasket, useChangeQuantity, useRemoveLine } from '@/queries/basket'
+import { useBasket, useChangeQuantity } from '@/queries/basket'
+import { useBasketStore } from '@/stores/basket'
 
 const { cart, lines, isPending, error, refetch } = useBasket()
-const change = useChangeQuantity()
-const remove = useRemoveLine()
-const failed = computed(() => change.error.value ?? remove.error.value)
+const store = useBasketStore()
+const { mutate: change, error: changeError } = useChangeQuantity()
 </script>
 
 <template>
@@ -19,18 +18,26 @@ const failed = computed(() => change.error.value ?? remove.error.value)
   <LoadError v-if="error && !cart" :retry="refetch" />
   <LoadingState v-else-if="isPending" />
   <template v-else-if="!cart || lines.length === 0">
+    <p v-if="store.paidElsewhere" class="notice notice-good">
+      <span>
+        What was here has been paid for. It is
+        <RouterLink :to="{ name: 'order', params: { number: store.paidElsewhere } }"
+          >Order {{ store.paidElsewhere }}</RouterLink
+        >.
+      </span>
+    </p>
     <p>Your basket is empty.</p>
     <p><RouterLink :to="{ name: 'catalogue' }">Find something you like</RouterLink></p>
   </template>
   <div v-else class="split">
     <div>
-      <LoadError v-if="failed" />
+      <LoadError v-if="changeError" />
       <BasketLine
         v-for="line in lines"
         :key="line.sku"
         :line="line"
-        @change="(by) => change.mutate({ sku: line.sku, by })"
-        @remove="remove.mutate(line.sku)"
+        @change="(by) => change({ sku: line.sku, to: (quantity) => quantity + by })"
+        @remove="change({ sku: line.sku, to: () => 0 })"
       />
     </div>
     <aside class="panel" aria-label="Your order">

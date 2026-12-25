@@ -75,5 +75,11 @@ export function createShopRouter(
     document.querySelector<HTMLElement>('main')?.focus({ preventScroll: true })
   })
 
+  // The page's script could not be had: the connection is down, or a new version
+  // of the shop has replaced it. Asking the server for the page settles which.
+  router.onError((_error, to, from) => {
+    if (from.matched.length > 0) window.location.assign(router.resolve(to).href)
+  })
+
   return router
 }

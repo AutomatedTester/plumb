@@ -12,8 +12,12 @@ export const useBasketStore = defineStore('basket', () => {
   /** The order just paid for, until its page has said so. */
   const justPlaced = ref<number | null>(null)
 
-  function forget() {
-    cartId.value = ''
+  /** The order the last cart became without this page paying for it. */
+  const paidElsewhere = ref<number | null>(null)
+
+  /** Lets go of a cart, unless another has taken its place meanwhile. */
+  function forget(id: string) {
+    if (cartId.value === id) cartId.value = ''
   }
 
   /** Whether `order` was just paid for. True once. */
@@ -23,5 +27,5 @@ export const useBasketStore = defineStore('basket', () => {
     return confirmed
   }
 
-  return { cartId, justPlaced, forget, takeConfirmation }
+  return { cartId, justPlaced, paidElsewhere, forget, takeConfirmation }
 })

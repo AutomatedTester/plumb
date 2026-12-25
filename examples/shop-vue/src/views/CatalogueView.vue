@@ -40,7 +40,7 @@ function submit() {
     </form>
   </div>
 
-  <LoadError v-if="error" :retry="refetch" />
+  <LoadError v-if="error && !products" :retry="refetch" />
   <LoadingState v-else-if="!products" :rows="4" />
   <p v-else-if="products.length === 0">No products match “{{ search }}”.</p>
   <ul v-else class="products" aria-label="Products">

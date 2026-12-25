@@ -18,7 +18,8 @@ mistake is put right.
 
 ## Working on it
 
-It uses Yarn 4, which Corepack runs at the version `package.json` names. It
+It uses Yarn 4, which Corepack runs at the version `package.json` names.
+Node.js 25 and later come without Corepack: `npm install -g corepack` first. It
 is a project of its own, not one of the repository's npm workspaces. It works
 the same on Linux, macOS and Windows.
 

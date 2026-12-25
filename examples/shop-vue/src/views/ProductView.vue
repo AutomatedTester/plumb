@@ -49,7 +49,7 @@ async function submit() {
 
 <template>
   <NotFoundView v-if="isUnknown" />
-  <LoadError v-else-if="error" :retry="refetch" />
+  <LoadError v-else-if="error && !product" :retry="refetch" />
   <LoadingState v-else-if="!product" />
   <article v-else>
     <ProductArt :slug="product.slug" />

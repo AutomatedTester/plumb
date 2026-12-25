@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onUnmounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { useForm } from 'vee-validate'
 import { isRefusal } from '@/api/client'
@@ -44,6 +44,11 @@ const [town, townAttrs] = defineField('town', lazily)
 const [postcode, postcodeAttrs] = defineField('postcode', lazily)
 const [card] = defineField('card', lazily)
 
+/** From paying until the order's page is there, so that one press pays once. */
+const isPaying = ref(false)
+let isHere = true
+onUnmounted(() => (isHere = false))
+
 const form = ref<HTMLFormElement>()
 async function focusFirstProblem() {
   await nextTick()
@@ -51,19 +56,22 @@ async function focusFirstProblem() {
 }
 
 const submit = handleSubmit(async ({ card, ...typed }) => {
-  if (card === undefined || pay.isLoading.value) return
+  if (card === undefined || isPaying.value) return
   const delivery = {
     name: typed.name.trim(),
     address: typed.address.trim(),
     town: typed.town.trim(),
     postcode: typed.postcode.trim().toUpperCase(),
   }
+  const cart = store.cartId
+  isPaying.value = true
   try {
     const order = await pay.mutateAsync({ card, delivery })
     store.justPlaced = order
-    await router.replace({ name: 'order', params: { number: order } })
+    // Someone who has gone elsewhere meanwhile is left there. Orders has it.
+    if (isHere) await router.replace({ name: 'order', params: { number: order } }).catch(() => {})
     // Only now, so that this page never says the basket is empty on its way out.
-    store.forget()
+    store.forget(cart)
   } catch (error) {
     if (!isRefusal(error, 'bad_delivery')) return
     const fields = error.body.fields as (keyof Delivery)[]
@@ -76,6 +84,8 @@ const submit = handleSubmit(async ({ card, ...typed }) => {
       ),
     )
     await focusFirstProblem()
+  } finally {
+    isPaying.value = false
   }
 }, focusFirstProblem)
 
@@ -88,7 +98,9 @@ const failed = computed(
   () => pay.error.value && !isRefusal(pay.error.value, 'card_expired', 'bad_delivery'),
 )
 
-const loadError = computed(() => (!basket.cart.value && basket.error.value) || cards.error.value)
+const loadError = computed(
+  () => (!basket.cart.value && basket.error.value) || (!cards.data.value && cards.error.value),
+)
 function reload() {
   if (basket.error.value) basket.refetch()
   if (cards.error.value) cards.refetch()
@@ -144,7 +156,7 @@ function reload() {
         <p>{{ declined }}</p>
       </div>
       <LoadError v-else-if="failed" />
-      <button type="submit" class="button" :disabled="pay.isLoading.value">
+      <button type="submit" class="button" :disabled="isPaying">
         Pay {{ formatMoney(basket.cart.value.quote.total_cents) }}
       </button>
     </aside>

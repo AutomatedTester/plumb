@@ -31,9 +31,7 @@ watchEffect(() => {
     </div>
     <div class="split">
       <div>
-        <p>
-          Placed on <time :datetime="order.placed_at">{{ formatDate(order.placed_at) }}</time>
-        </p>
+        <p>Placed on {{ formatDate(order.placed_at) }}.</p>
         <ul aria-label="Items">
           <li v-for="line in order.lines" :key="line.sku">
             <span>{{ line.name }}</span>
