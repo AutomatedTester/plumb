@@ -22,6 +22,7 @@ var __spulClock = (() => {
   // src/clock.ts
   var clock_exports = {};
   __export(clock_exports, {
+    CHAIN_MS: () => CHAIN_MS,
     CLOCK: () => CLOCK,
     FRAME_MS: () => FRAME_MS,
     TIMER: () => TIMER,
@@ -83,6 +84,7 @@ var __spulClock = (() => {
   var FRAME_MS = 1e3 / 60;
   var NESTING_LIMIT = 5;
   var CLAMP_MS = 4;
+  var CHAIN_MS = 1e3;
   var IDLE_MS = 50;
   var MAX_DELAY_MS = 2 ** 31 - 1;
   var VirtualClock = class {
@@ -96,8 +98,8 @@ var __spulClock = (() => {
     #seq = 0;
     /** The nesting level of the timer running now, 0 outside timers. */
     #nesting = 0;
-    /** The end of the timer or frame running now, which what it sets shares. */
-    #end;
+    /** The chain of the timer or frame running now, which what it sets joins. */
+    #chain;
     #running = false;
     #advancing = false;
     #kicked = false;
@@ -124,7 +126,9 @@ var __spulClock = (() => {
       const nesting = this.#nesting + 1;
       const delay = clampDelay(ms, nesting);
       const id = this.#nextId++;
-      const timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, end: this.#newEnd(), idle, run };
+      const chain = this.#chain ?? { start: this.#now };
+      const short = !period && delay <= this.#soonMs;
+      const timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, chain, short, idle, run };
       if (period) timer.period = delay;
       this.#timers.set(id, timer);
       if (timer.due <= this.#now) this.#kick();
@@ -138,9 +142,6 @@ var __spulClock = (() => {
       this.#timers.delete(timer.id);
       if (timer.due <= this.#now || isSoon(timer)) this.#hooks.changed();
     }
-    #newEnd() {
-      return this.#end ?? this.#now + this.#soonMs;
-    }
     /** Asks for the next animation frame. Returns the request's id. */
     requestFrame(cb) {
       const id = this.#nextId++;
@@ -149,8 +150,9 @@ var __spulClock = (() => {
         if (this.#start + index * FRAME_MS <= this.#now) index++;
         this.#frame = { index, seq: this.#seq++, callbacks: /* @__PURE__ */ new Map() };
       }
-      const end = this.#newEnd();
-      this.#frame.callbacks.set(id, { run: cb, end });
+      const { start, frames = this.#now } = this.#chain ?? { start: this.#now };
+      const end = Math.min(frames + this.#soonMs, start + CHAIN_MS);
+      this.#frame.callbacks.set(id, { run: cb, chain: { start, frames }, end });
       if (this.#frameDue(this.#frame) <= end) this.#hooks.changed();
       return id;
     }
@@ -263,7 +265,7 @@ var __spulClock = (() => {
         timer.due += timer.period;
         timer.seq = this.#seq++;
       }
-      this.#call(timer.nesting, timer.end, timer.run);
+      this.#call(timer.nesting, timer.short ? timer.chain : void 0, timer.run);
     }
     /**
      * Runs a frame's callbacks in the order they were asked for, a task
@@ -283,26 +285,26 @@ var __spulClock = (() => {
           const cb = callbacks.get(id);
           if (!cb) continue;
           callbacks.delete(id);
-          this.#call(0, cb.end, () => cb.run(t));
+          this.#call(0, cb.chain, () => cb.run(t));
         }
       } finally {
         this.#runningFrame = void 0;
       }
     }
     /**
-     * Runs a callback at a timer nesting level, with its end. Both hold until
+     * Runs a callback at a timer nesting level, in its chain. Both hold until
      * the next task, as the level does in a browser for the whole task: a
      * timer set from a promise continuation
      * (`await new Promise(r => setTimeout(r, 0))`) is nested too.
      */
-    #call(nesting, end, run) {
+    #call(nesting, chain, run) {
       this.#nesting = nesting;
-      this.#end = end;
+      this.#chain = chain;
       const runs = ++this.#runs;
       this.#hooks.task(() => {
         if (this.#runs !== runs) return;
         this.#nesting = 0;
-        this.#end = void 0;
+        this.#chain = void 0;
       });
       this.#running = true;
       try {
@@ -335,7 +337,7 @@ var __spulClock = (() => {
     }
   };
   function isSoon(timer) {
-    return timer.period === void 0 && timer.due <= timer.end;
+    return timer.short && timer.due <= timer.chain.start + CHAIN_MS;
   }
   function clampDelay(ms, nesting) {
     let delay = Math.trunc(Number(ms));
