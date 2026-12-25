@@ -1004,7 +1004,7 @@ struct Fixtures {
 
 impl Fixtures {
     /// A fixture's response as `network.provideResponse` params.
-    fn response(&self, request: &str, fixture: &Fixture) -> Result<Value, String> {
+    fn response(&self, request: &str, method: &str, fixture: &Fixture) -> Result<Value, String> {
         let r = &fixture.response;
         if let Some(problem) = r.problem() {
             return Err(problem.into());
@@ -1027,6 +1027,9 @@ impl Fixtures {
             let path = self.root.join(file);
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("fixture file {}: {e}", path.display()))?;
+            if method.eq_ignore_ascii_case("HEAD") && !has(&headers, "content-length") {
+                headers.push(("content-length".into(), bytes.len().to_string()));
+            }
             Some((
                 "base64",
                 base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -1034,6 +1037,7 @@ impl Fixtures {
         } else {
             r.body.clone().map(|b| ("string", b))
         };
+        let body = body.filter(|_| !method.eq_ignore_ascii_case("HEAD"));
         Ok(provide(request, r.status.unwrap_or(200), &headers, body))
     }
 }
@@ -1671,7 +1675,7 @@ impl Task {
                 provide(&id, 404, &[], None),
             ),
             Ok(Decision::Fixture { name, fixture }) => {
-                match self.fixtures.response(&id, &fixture) {
+                match self.fixtures.response(&id, &method, &fixture) {
                     Ok(params) => (
                         Verdict::Answered(Some(AnsweredBy::Fixture { name })),
                         "network.provideResponse",

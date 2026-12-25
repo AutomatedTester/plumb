@@ -86,21 +86,27 @@ pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
 }
 
 /// Every file under `dir`, sorted, with nothing skipped: a directory that is
-/// served whole. Follows links to files.
+/// served whole. Follows links, but none back to a directory it is in.
 pub(crate) fn walk_all(dir: &Path) -> ToolResult<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(at) = todo.pop() {
-        for entry in std::fs::read_dir(&at).map_err(|e| io(&at, e))? {
-            let path = entry.map_err(|e| io(&at, e))?.path();
-            // Links to directories could loop.
-            if path.is_dir() && !path.is_symlink() {
-                todo.push(path);
+    fn visit(dir: &Path, inside: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) -> ToolResult<()> {
+        let real = dir.canonicalize().map_err(|e| io(dir, e))?;
+        if inside.contains(&real) {
+            return Ok(());
+        }
+        inside.push(real);
+        for entry in std::fs::read_dir(dir).map_err(|e| io(dir, e))? {
+            let path = entry.map_err(|e| io(dir, e))?.path();
+            if path.is_dir() {
+                visit(&path, inside, out)?;
             } else if path.is_file() {
                 out.push(path);
             }
         }
+        inside.pop();
+        Ok(())
     }
+    let mut out = Vec::new();
+    visit(dir, &mut Vec::new(), &mut out)?;
     out.sort();
     Ok(out)
 }

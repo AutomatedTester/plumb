@@ -365,7 +365,7 @@ async fn a_service_is_never_answered_from_a_built_app() {
         let (gate, steps) = gate(world.clone(), Mode::Replay, None, away).await;
         let url = gate.url(CART, PRICING).unwrap();
         assert_eq!(call(&url, "GET", "/", "", "").await, "");
-        let refused = steps.lock().unwrap()[0].phase == NetworkPhase::Refused;
+        let refused = steps.lock().unwrap()[1].phase == NetworkPhase::Refused;
         assert!(refused, "{:?}", steps.lock().unwrap());
         assert!(gate.stop().await.tool_errors.is_empty());
 

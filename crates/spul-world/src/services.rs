@@ -442,8 +442,8 @@ impl ServiceGate {
     /// can call every other through the world.
     pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
         check_faults(&options)?;
-        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?
-            .in_repository(&options.root);
+        let gate =
+            Gate::new(&options.world, options.mode, options.tape.as_ref())?.between_services();
         let (changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {

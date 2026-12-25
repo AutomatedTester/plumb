@@ -180,13 +180,25 @@ impl Gate {
             && self.like(method, url).next().is_some()
     }
 
-    /// Whether a fixture that serves a directory answers a request, or would
-    /// if its directory were there. It stands in front of everything else on
-    /// its origin, the services of a slice included.
+    /// The same gate for the calls services make to one another, which a
+    /// directory never answers.
+    pub fn between_services(mut self) -> Self {
+        self.fixtures.retain(|(_, f)| f.response.dir.is_none());
+        self
+    }
+
+    /// Whether a request is for a fixture that serves a directory, which
+    /// stands in front of everything else on its origin, the services of a
+    /// slice included. It is too when the fixture cannot answer it, its
+    /// directory being gone or another fixture fitting as well.
     pub fn serves_file(&self, method: &str, url: &str, loads_page: bool) -> bool {
         !self.open
             && match self.fixture(method, url, loads_page) {
                 Ok(found) => found.is_some_and(|(_, _, from_directory)| from_directory),
+                Err(WorldError::FixtureTie { fixtures, .. }) => {
+                    let mut all = self.fixtures.iter();
+                    all.any(|(n, f)| f.response.dir.is_some() && fixtures.contains(n))
+                }
                 Err(e) => matches!(e, WorldError::NoDirectory { .. }),
             }
     }
