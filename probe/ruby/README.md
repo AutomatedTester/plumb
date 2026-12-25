@@ -24,7 +24,8 @@ a `Gemfile.lock` that names another.
   there. `clock.advance` wakes one sleeper at a time, with the clock at that
   sleeper's time, and waits until its thread sleeps again, ends, or has
   waited 10 ms for something else, so a loop that sleeps a second at a time
-  turns once for every second. If the daemon goes away, the clock is handed
+  turns once for every second. A timer is over once its thread is awake: what
+  the thread then waits for is work if it is one of the kinds above. If the daemon goes away, the clock is handed
   to real time.
 - **What keeps real time.** Waits with a deadline (`Timeout.timeout`,
   `Queue#pop`, `ConditionVariable#wait`, `Thread#join`, `IO.select`), so they
@@ -34,10 +35,11 @@ a `Gemfile.lock` that names another.
   others): they measure those waits with it, and nap in the background.
   `Time.now` is virtual for them too. EventMachine, and a
   `Concurrent::ScheduledTask` or `TimerTask` the application sets, are
-  reported as `escaped`.
+  reported as `escaped`, and so is a `Ractor`, whose code reads the runtime's
+  own time and random numbers.
 - **Random numbers.** `Kernel#rand`, `Random`, what shuffles and samples,
   `SecureRandom` and `OpenSSL::Random`, seeded from the world's seed, the
-  program the process runs and which fork of its parent it is. So they repeat
+  service, the program the process runs and which fork of its parent it is. So they repeat
   from run to run, and a web server and its job runner do not make the same
   ids. With several threads drawing at once, which gets which number still
   depends on the threads.

@@ -13,7 +13,7 @@ module SpulProbe
   class Service
     NAME = "spul-probe-ruby 0.1.0"
     # The first Ruby the probe supports.
-    OLDEST_RUBY = "3.3"
+    OLDEST_RUBY = [3, 3].freeze
     # How long the probe waits for the daemon before letting the service
     # run without it.
     CONNECT_TIMEOUT_S = 10.0
@@ -27,6 +27,12 @@ module SpulProbe
         Service.after_fork(nth) if pid.zero?
         pid
       end
+
+      # Forks without calling _fork, and goes on in the child.
+      def daemon(...)
+        nth = Service.count_fork
+        super.tap { Service.after_fork(nth) }
+      end
     end
 
     @forks = 0
@@ -39,8 +45,8 @@ module SpulProbe
       # the variables are missing or the daemon does not welcome the probe.
       def start(env = ENV)
         return unless env["SPUL_PROBE_URL"] && env["SPUL_PROBE_TOKEN"] && env["SPUL_SERVICE"]
-        if Gem::Version.new(RUBY_VERSION) < Gem::Version.new(OLDEST_RUBY)
-          return warn("spul: the service probe needs Ruby #{OLDEST_RUBY} or later, and this is #{RUBY_VERSION}")
+        if (RUBY_VERSION.split(".").first(2).map(&:to_i) <=> OLDEST_RUBY).negative?
+          return warn("spul: the service probe needs Ruby #{OLDEST_RUBY.join(".")} or later, and this is #{RUBY_VERSION}")
         end
 
         probe = connect(env) or return
@@ -58,6 +64,14 @@ module SpulProbe
       # keeps the clock its parent installed.
       def after_fork(nth)
         parent = @current or return
+        # On a thread of its own, since a signal handler, which may take no
+        # lock, can fork too.
+        Thread.new { take_over(parent, nth) }.join
+      end
+
+      private
+
+      def take_over(parent, nth)
         @forks = 0
         parent.connection.drop("forked")
         parent.clock&.after_fork
@@ -74,8 +88,6 @@ module SpulProbe
         parent&.clock&.release
         warn("spul: the service probe did not start in a forked process: #{e.message}")
       end
-
-      private
 
       def connect(env, **inherited)
         connection = Connection.open(env["SPUL_PROBE_URL"], CONNECT_TIMEOUT_S)
@@ -105,13 +117,13 @@ module SpulProbe
       def install(probe)
         if probe.clock
           VirtualTime.install(probe.clock) { |api, detail| current&.escaped(api, detail) }
-          SeededRandom.install(probe.seed)
+          SeededRandom.install(probe.seed, probe.service)
         end
         Process.singleton_class.prepend(Fork)
       end
     end
 
-    attr_reader :connection, :clock, :work, :seed, :escapes
+    attr_reader :connection, :service, :clock, :work, :seed, :escapes
 
     def initialize(connection, welcome, service, clock: nil, escaped: {})
       @connection = connection
@@ -132,11 +144,13 @@ module SpulProbe
     # Reports the work, then answers commands on a thread of its own.
     def run
       flush
-      @reader = Thread.new { serve }
+      serving = Queue.new
+      @reader = Thread.new { serve(serving) }
       @reader.name = "spul-probe"
       @reader.report_on_exception = false
       # Puma warns of threads a fork would lose; this one starts again there.
       @reader.thread_variable_set(:fork_safe, true)
+      serving.pop
       self
     end
 
@@ -172,12 +186,14 @@ module SpulProbe
       @connection.send(Json.generate(message))
     end
 
-    def serve
+    def serve(serving)
+      serving << true
       loop { answer(@connection.receive) }
     rescue Connection::Closed
       nil
     ensure
-      # Nothing else would move the clock now.
+      # Nothing else would answer, or move the clock, now.
+      @connection.drop("the probe stopped")
       @clock&.release
     end
 

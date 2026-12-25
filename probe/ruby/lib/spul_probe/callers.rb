@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "rbconfig"
+
 module SpulProbe
   # Who is asking for the time. A server, a connection pool or a job runner
   # measures its own waits against the monotonic clock while it blocks in

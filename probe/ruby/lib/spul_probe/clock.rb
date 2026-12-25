@@ -42,13 +42,18 @@ module SpulProbe
 
     def self.real_monotonic = REAL_CLOCK.bind_call(Process, Process::CLOCK_MONOTONIC)
 
+    # The shortest sleep, in milliseconds: about what the system's takes. A
+    # shorter one could be too small to move the clock at all.
+    SHORTEST_MS = 0.05
+
     # `changed` is called when what is waiting, or due next, has changed.
-    def initialize(now_ms, &changed)
+    def initialize(now_ms, blocked_s: BLOCKED_S, &changed)
       @start = now_ms
       @now = now_ms
       @changed = changed || -> {}
       @released_at = nil
       @order = 0
+      @blocked_s = blocked_s
       after_fork
     end
 
@@ -82,7 +87,7 @@ module SpulProbe
       sleeper = nil
       begin
         @lock.synchronize do
-          begin_sleep(sleeper = Sleeper.new(@now + (seconds * 1000.0), @order += 1)) unless released?
+          begin_sleep(sleeper = Sleeper.new(@now + [seconds * 1000.0, SHORTEST_MS].max, @order += 1)) unless released?
         end
         return real_sleep(seconds) unless sleeper
 
@@ -107,6 +112,9 @@ module SpulProbe
         sleeper.roused = true
         sleeper.wake.signal
       end
+    rescue ThreadError
+      # A signal handler may not take the lock, but another thread may.
+      Thread.new { rouse(thread) }
     end
 
     # Moves the clock to `to`, waking every sleeper due by then.
@@ -210,7 +218,7 @@ module SpulProbe
           blocked_since = now
           progress = @progress
         end
-        break if now - blocked_since >= BLOCKED_S
+        break if now - blocked_since >= @blocked_s
         raise "a thread woken at #{sleeper.due} was still running after #{RUNNING_S} s" if now - began > RUNNING_S
 
         @turned.wait(@lock, 0.001)

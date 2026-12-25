@@ -14,6 +14,9 @@ module SpulProbe
       end
     end
 
+    # By name, each a list of [namespace, names inside it, block]. A
+    # namespace is compared by identity only: a class of the application's may
+    # have a `hash` or `==` of its own.
     @waiting = {}
 
     module_function
@@ -31,17 +34,19 @@ module SpulProbe
         rest.empty? ? run(block, found) : wait(found, rest, block)
       else
         scope.singleton_class.prepend(Watch) unless scope.singleton_class.include?(Watch)
-        (@waiting[[scope, name]] ||= []) << [rest, block]
+        (@waiting[name] ||= []) << [scope, rest, block]
       end
     end
 
     def added(scope, name)
       # An autoload is only a promise: loading it here would change the order
       # an application loads in.
-      return unless @waiting.key?([scope, name]) && defined_in?(scope, name)
+      ready, others = (@waiting[name] || return).partition { |namespace, *| namespace.equal?(scope) }
+      return if ready.empty? || !defined_in?(scope, name)
 
       found = scope.const_get(name, false)
-      @waiting.delete([scope, name]).each do |rest, block|
+      @waiting[name] = others
+      ready.each do |_, rest, block|
         rest.empty? ? run(block, found) : wait(found, rest, block)
       end
     end

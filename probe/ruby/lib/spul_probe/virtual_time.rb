@@ -12,8 +12,10 @@ module SpulProbe
   # them later still can: ActiveSupport's travel_to and Timecop redefine the
   # same methods.
   module VirtualTime
+    MAIN = Ractor.current
     REAL_AT = Time.method(:at).unbind
-    REAL_NEW = Time.method(:new).unbind
+    # Who defines Time's initialize: a subclass may have one of its own.
+    INITIALIZER = Time.instance_method(:initialize).owner
 
     CLOCKS = %i[
       CLOCK_MONOTONIC CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC_COARSE CLOCK_BOOTTIME CLOCK_UPTIME_RAW
@@ -69,6 +71,13 @@ module SpulProbe
       end
     end
 
+    module Parallel
+      def new(...)
+        VirtualTime.escaped("Ractor", "code in a Ractor reads real time and random numbers")
+        super
+      end
+    end
+
     class << self
       attr_reader :clock
 
@@ -92,6 +101,8 @@ module SpulProbe
         ns = (@clock.now * 1_000_000).round
         REAL_AT.bind_call(time_class, ns / 1_000_000_000, ns % 1_000_000_000, :nsec, **zone)
       end
+
+      def escaped(api, detail) = @escaped.call(api, detail)
 
       def read(id, unit, path)
         kind = CLOCKS[id]
@@ -125,42 +136,66 @@ module SpulProbe
       # library that acts for it, has set.
       def scheduled(timer)
         setter = caller_locations(2).find { |frame| !frame.path&.include?("/concurrent-ruby-") }
-        return if Callers.real_time?(setter&.path)
+        # None when a TimerTask sets its own next turn, long after it was made.
+        return if setter.nil? || Callers.real_time?(setter.path)
 
-        @escaped.call(timer.name, "runs on real time")
+        escaped(timer.name, "runs on real time")
       end
 
       private
 
+      # Each is a `def`, which a Ractor may call, as it may not what a block
+      # defines. In a Ractor of the application's own they stay the runtime's.
       def install_time
-        Time.define_singleton_method(:now) { |**zone| VirtualTime.time(self, **zone) }
-        Time.define_singleton_method(:new) do |*args, **options|
-          if args.empty? && (options.empty? || options.keys == [:in])
-            VirtualTime.time(self, **options)
-          else
-            REAL_NEW.bind_call(self, *args, **options)
+        Time.singleton_class.class_eval do
+          alias_method :spul_real_now, :now
+          alias_method :spul_real_new, :new
+
+          def now(**zone)
+            Ractor.current.equal?(MAIN) ? VirtualTime.time(self, **zone) : spul_real_now(**zone)
+          end
+
+          def new(*args, **options, &block)
+            if args.empty? && (options.empty? || options.keys == [:in]) &&
+               instance_method(:initialize).owner.equal?(INITIALIZER) && Ractor.current.equal?(MAIN)
+              VirtualTime.time(self, **options)
+            else
+              spul_real_new(*args, **options, &block)
+            end
           end
         end
       end
 
       def install_process
-        Process.define_singleton_method(:clock_gettime) do |id, unit = nil|
-          VirtualTime.read(id, unit, caller_locations(1, 1)&.first&.path)
+        Process.singleton_class.class_eval do
+          alias_method :spul_real_clock_gettime, :clock_gettime
+
+          def clock_gettime(id, unit = :float_second)
+            return spul_real_clock_gettime(id, unit) unless Ractor.current.equal?(MAIN)
+
+            VirtualTime.read(id, unit, caller_locations(1, 1)&.first&.path)
+          end
         end
       end
 
       def install_sleep
-        Kernel.define_method(:sleep) do |*args|
-          VirtualTime.sleep(self, args, caller_locations(1, 1)&.first&.path)
+        [Kernel, Kernel.singleton_class].each do |owner|
+          owner.class_eval do
+            alias_method :spul_real_sleep, :sleep
+
+            def sleep(*args)
+              return spul_real_sleep(*args) unless Ractor.current.equal?(MAIN)
+
+              VirtualTime.sleep(self, args, caller_locations(1, 1)&.first&.path)
+            end
+          end
         end
-        Kernel.send(:private, :sleep)
-        Kernel.define_singleton_method(:sleep) do |*args|
-          VirtualTime.sleep(self, args, caller_locations(1, 1)&.first&.path)
-        end
+        Kernel.send(:private, :sleep, :spul_real_sleep)
       end
 
       def report_escapes
-        Constants.on("EventMachine") { @escaped.call("EventMachine", "its timers run on real time") }
+        Constants.on("EventMachine") { escaped("EventMachine", "its timers run on real time") }
+        Ractor.singleton_class.prepend(Parallel)
         Constants.on("Concurrent::ScheduledTask") { |task| task.prepend(Escaping) }
         Constants.on("Concurrent::TimerTask") { |task| task.prepend(Escaping) }
       end
