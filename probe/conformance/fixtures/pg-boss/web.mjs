@@ -22,12 +22,26 @@ const routes = {
   "POST /newsletters": async ({ emails }) => ({
     result: await boss.insert("receipt", emails.map((email) => ({ data: { email } }))),
   }),
+  // Thought better of before it was saved.
+  "POST /reminders/regret": async ({ email }) =>
+    transaction(async (_client, db) => {
+      const job = await boss.send("reminder", { email }, { db });
+      await boss.cancel("reminder", job, { db });
+      return { job };
+    }),
+  "POST /reminders/skip": async ({ job }) => boss.complete("reminder", job, null, { includeQueued: true }),
+  "POST /receipts/retry": async ({ job }) => boss.retry("receipt", job),
   // A route the hosting's own scheduler calls, in place of a worker.
+  "POST /invoices": async ({ email }) => ({ job: await boss.send("invoice", { email }) }),
   "POST /exports": async () => ({ job: await boss.send("export", {}) }),
   "POST /exports/run": async () => {
     const jobs = await boss.fetch("export", { batchSize: 10 });
     for (const job of jobs) await boss.complete("export", job.id);
     return { ran: jobs.length };
+  },
+  "POST /exports/abandon": async () => {
+    const [job] = await boss.fetch("export");
+    return transaction((_client, db) => boss.fail("export", job.id, { message: "too large" }, { db }));
   },
 };
 
