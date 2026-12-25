@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - shell: bash
         env:
-          CR_ARGS: '["--headless=new","--disable-renderer-backgrounding"]'
+          CR_ARGS: '["--headless=new","--disable-renderer-backgrounding","--remote-debugging-pipe"]'
         run: |
           export SPUL_CHROME='C:\Program Files\Google\Chrome\Application\chrome.exe' SPUL_CHROMEDRIVER="$ChromeWebDriver\\chromedriver.exe"
-          node crtry.mjs 240 4 8 16 4
+          node crtry.mjs 200 4 16
