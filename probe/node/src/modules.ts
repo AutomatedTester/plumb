@@ -31,12 +31,31 @@ function library(name: string): string {
   return patches.has(name) ? name : name.replace(/-[0-9a-f]{16}$/, "");
 }
 
+// Loaders that a service runs under (tsx) take over how `require` runs a
+// file, and turn an ES module into a CommonJS one: another copy than the one
+// an import gets. So the probe requires with Node.js's own, taken before.
+type Extensions = Record<string, unknown>;
+const extensions = (Module as unknown as { _extensions: Extensions })._extensions;
+const runtimes: Extensions = { ...extensions };
+
+function requireFrom(from: string, specifier: string): unknown {
+  const theirs = { ...extensions };
+  for (const key of Object.keys(extensions)) if (!(key in runtimes)) delete extensions[key];
+  Object.assign(extensions, runtimes);
+  try {
+    return createRequire(from)(specifier);
+  } finally {
+    for (const key of Object.keys(extensions)) delete extensions[key];
+    Object.assign(extensions, theirs);
+  }
+}
+
 function apply(name: string, exports: unknown, file: () => string): void {
   const patch = patches.get(name);
   if (!patch || exports === null || typeof exports !== "object" || patched.has(exports)) return;
   patched.add(exports);
   try {
-    const load = (path: string) => createRequire(file())(fileURLToPath(new URL(path, file()))) as never;
+    const load = (path: string) => requireFrom(file(), fileURLToPath(new URL(path, file()))) as never;
     patch(exports as never, load);
   } catch (e) {
     process.emitWarning(`the Spul service probe could not instrument ${name}: ${String(e)}`);
@@ -56,7 +75,7 @@ function install(): void {
           resolving = true;
           try {
             const from = context.parentURL ?? pathToFileURL(`${process.cwd()}/`).href;
-            apply(name, createRequire(from)(specifier), () => (resolved as { url: string }).url);
+            apply(name, requireFrom(from, specifier), () => (resolved as { url: string }).url);
           } catch {
             // Not loadable by require (an ES module only): left as it is.
           } finally {
