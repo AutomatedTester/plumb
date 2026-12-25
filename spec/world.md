@@ -154,7 +154,9 @@ Requests made before the first `app.open`, and requests to any other
 origin, are taped as they are, and an entry that names the app's URL as it
 was still answers that URL. Divergence compares URLs the same way. The
 drift job skips `{app}` entries: the app is the code under test, not a
-source that drifts.
+source that drifts. It sends only `GET` and `HEAD` requests again, and says
+which entries it left out: a `POST` to a payment or mail provider would
+charge or write to someone, whether a page or a service recorded it.
 
 A tape (`Tape`) lists its exchanges in the order they were recorded. A body
 is UTF-8 text unless `encoding` is `base64`. A header sent more than once,

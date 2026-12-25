@@ -173,6 +173,7 @@ which `env` cannot set (the schema rejects them there):
 | `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN`, `SPUL_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
 | `NODE_OPTIONS`, `PYTHONPATH`, `RUBYOPT` and `RUBYLIB` | For a service with a probe: the existing value with the probe added, so it loads before the application. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `NODE_USE_ENV_PROXY` | Where its requests to other hosts go (see "Requests to the outside"). The first three in lower case too, which some libraries read. |
+| `SPUL_OUTSIDE` | `open` in an open world; not set otherwise (see "Requests to the outside"). |
 | `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | A file with the certificates the machine trusts and the one Spul made for this. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_` variables below | The run's OTLP receiver and the settings that keep spans flowing to it (see "Spans from OpenTelemetry"). |
 
@@ -190,9 +191,15 @@ the test's tape answers it by its own URL, such as
 `https://api.postmarkapp.com/email`, and any other is refused, which fails
 the test and names it. So a replayed test sends no customer an email. Only a
 `pass_through` host and record mode reach the real network, each with the
-capability it needs ([`agents.md`](agents.md)). The check for drift sends a
-request a service made to the outside again only when it is a `GET` or
-`HEAD`, and says which it left out.
+capability it needs ([`agents.md`](agents.md)).
+
+In an open world (no `[world]`, or `network = "open"`) nothing is refused.
+The proxy records the requests and passes everything on, WebSockets too, and
+`SPUL_OUTSIDE=open`, which is set only then, tells the probes to refuse
+nothing. So a project whose service uses a remote database or mail server
+runs as it does without Spul.
+
+In a gated world:
 
 - Spul runs an HTTP proxy with an address of its own for each service, so it
   knows who called, and tells the service of it through the variables above,
@@ -224,6 +231,10 @@ request a service made to the outside again only when it is a `GET` or
   have a proxy that refuses everything. As their exit code says whether they
   worked, a refusal alone does not fail them, and the error of one that
   failed lists what was refused.
+- A client that does not take the proxy's certificate, or that speaks
+  something else in its tunnel (gRPC, for one), never sends a request that
+  Spul can read. That is recorded as a connection the probe refuses is
+  (below), so the test fails even when the app hides the error.
 - `npm_config_update_notifier=false` and `NO_UPDATE_NOTIFIER=1` are set where
   they are not, so tools do not ask for news of themselves in a test.
 
@@ -237,7 +248,7 @@ past the proxy, does not pass the world. A probe refuses it and sends
 request, with the method `CONNECT` and the URL `tcp://<host>:<port>`: it
 fails the test as any refused request does. `pass_through` does not open
 these. In a service with no probe such a connection is made and nobody sees
-it, which is among what the run's `service:<name> has no probe` declares.
+it, which is part of what the run's `service:<name> has no probe` declares.
 
 ## One causal timeline
 
