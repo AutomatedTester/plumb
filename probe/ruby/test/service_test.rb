@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "bundler"
+require "tmpdir"
 require_relative "fake_daemon"
 
 # The probe loaded into a Ruby program as Spul loads it.
@@ -13,8 +15,47 @@ class ServiceTest < Minitest::Test
   end
 
   def test_loads_no_gem_so_that_bundler_can_choose_each_version
-    plain = IO.popen([RbConfig.ruby, "-e", "p Gem.loaded_specs.keys"], &:read)
-    assert_equal plain, FakeDaemon.run("p Gem.loaded_specs.keys") { nil }
+    # Without the Bundler this test runs in, which has chosen already.
+    Bundler.with_unbundled_env do
+      plain = IO.popen([RbConfig.ruby, "-e", "p Gem.loaded_specs.keys"], &:read)
+      assert_equal plain, FakeDaemon.run("p Gem.loaded_specs.keys") { nil }
+    end
+  end
+
+  def test_starts_without_rubygems
+    assert_equal "2000\n", Bundler.with_unbundled_env { FakeDaemon.run("puts Time.now.utc.year", flags: %w[--disable-gems]) { nil } }
+  end
+
+  def test_a_class_may_have_any_methods_of_its_own
+    assert_equal [12], eval_with_probe(<<~RUBY)
+      class Hasher
+        def self.hash(text) = text
+        def self.==(one, two) = one.eql?(two)
+        COST = 12
+        EventMachine = 1
+      end
+      [Hasher::COST]
+    RUBY
+  end
+
+  def test_a_subclass_may_have_an_initialize_of_its_own
+    assert_equal [1, 2, Random.new(42).rand, true], eval_with_probe(<<~RUBY)
+      class Moment < Time; attr_reader :x; def initialize = (super(2001); @x = 1); end
+      class Dice < Random; attr_reader :x; def initialize(sides: 2) = (super(42); @x = sides); end
+      [Moment.new.x, Dice.new.x, Dice.new(sides: 3).rand, Class.new(Time).new.to_i == #{START / 1000}]
+    RUBY
+  end
+
+  def test_a_ractor_reads_real_time_and_says_so
+    script = <<~RUBY
+      Warning[:experimental] = false
+      r = Ractor.new { sleep 0; srand; [Time.now.year, Time.new.year, Process.clock_gettime(Process::CLOCK_MONOTONIC) > 0, Random.new.rand < 1] }
+      p r.respond_to?(:value) ? r.value : r.take
+    RUBY
+    FakeDaemon.run(script) do |daemon, peer|
+      assert_equal [Time.now.year, Time.now.year, true, true].inspect, daemon.line
+      peer.wait_for("escaped") { |m| m["type"] == "escaped" && m["api"] == "Ractor" }
+    end
   end
 
   def test_without_its_variables_nothing_changes
@@ -120,6 +161,67 @@ class ServiceTest < Minitest::Test
     end
   end
 
+  def test_a_signal_handler_may_wake_a_thread_and_fork
+    skip "Windows has no signal to send" if Gem.win_platform?
+    script = <<~RUBY
+      main = Thread.current
+      trap(:USR1) { main.wakeup }
+      trap(:USR2) { Process.wait(fork { puts "child \#{Time.now.to_i - #{START / 1000}}" }) }
+      sleep 60
+      puts "woken"
+      Process.kill(:USR2, Process.pid)
+      $stdin.gets
+    RUBY
+    FakeDaemon.run(script) do |daemon, peer|
+      peer.wait_until_due(60_000)
+      Process.kill(:USR1, peer.pid)
+      assert_equal "woken", daemon.line
+      daemon.accept
+      assert_equal "child 0", daemon.line
+    end
+  end
+
+  def test_a_program_that_becomes_a_daemon_connects_again
+    skip "no fork here" unless Process.respond_to?(:fork)
+    FakeDaemon.run("Process.daemon(true, true); sleep 1; puts 'woke'; $stdin.read") do |daemon, first|
+      child = daemon.accept
+      refute_equal first.pid, child.pid
+      child.wait_until_due(1000)
+      assert_equal 1, child.advance(1000)["result"]["fired"]
+      assert_equal "woke", daemon.line
+    end
+  end
+
+  def test_the_probes_thread_killed_the_service_runs_on_real_time
+    script = <<~RUBY
+      Thread.list.each { |t| t.kill.join unless t == Thread.current }
+      sleep 0.01
+      p SpulProbe.connected?
+    RUBY
+    FakeDaemon.run(script) { |daemon, _peer| assert_equal "false", daemon.line }
+  end
+
+  def test_each_program_of_a_service_draws_its_own_numbers
+    programs = [
+      %w[/app/bin/rails server], %w[/app/bin/rails jobs], %w[/x/bundle exec puma -C config/puma.rb],
+      %w[/x/bundle exec --keep-file-descriptors sidekiq], ["/app/bin/jobs"]
+    ]
+    first_of = lambda do |(program, *args), service|
+      out = nil
+      Dir.mktmpdir do |dir|
+        path = File.join(dir, File.basename(program))
+        File.write(path, "puts rand")
+        FakeDaemon.run(nil, file: path, args:, env: { "SPUL_SERVICE" => service }) { |daemon, _| out = daemon.line }
+      end
+      out
+    end
+    numbers = programs.map { |program| first_of.call(program, "shop") }
+    assert_equal numbers.size, numbers.uniq.size
+    assert_equal numbers.first, first_of.call(programs.first, "shop"), "wherever it is installed"
+    refute_equal numbers.first, first_of.call(programs.first, "admin")
+    assert_equal first_of.call(["/x/puma"], "a"), first_of.call(%w[/x/bundle exec puma], "a")
+  end
+
   def test_random_numbers_follow_the_seed_and_the_program
     script = <<~RUBY
       begin
@@ -216,7 +318,9 @@ class ServiceTest < Minitest::Test
     script = <<~RUBY
       require "concurrent"
       # As if from the gem's own file.
-      eval("Concurrent::TimerTask.new { }", binding, "/gems/solid_queue-1.0.0/lib/x.rb")
+      turns = Queue.new
+      eval("Concurrent::TimerTask.new(execution_interval: 0.01) { turns << 1 }", binding, "/gems/solid_queue-1.0.0/lib/x.rb").execute
+      3.times { turns.pop }
       puts Concurrent::ScheduledTask.execute(0.01) { 5 }.value
       Concurrent::ScheduledTask.new(1) { }
     RUBY

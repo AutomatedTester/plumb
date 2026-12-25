@@ -54,16 +54,23 @@ class ClockTest < Minitest::Test
   end
 
   def test_a_thread_that_gets_on_with_short_waits_keeps_the_clock_at_its_time
+    # Long enough that a busy machine does not reach it between two steps.
+    @clock = SpulProbe::Clock.new(START, blocked_s: 2)
     asleep do
       @clock.sleep(1)
-      10.times do
-        SpulProbe::Clock::REAL_SLEEP.bind_call(self, 0.004)
+      8.times do
+        SpulProbe::Clock::REAL_SLEEP.bind_call(self, 0.3)
         @clock.progress
       end
       @seen << (@clock.now - START)
     end
     @clock.advance(START + 5000)
     assert_equal [1000], seen
+  end
+
+  def test_the_shortest_sleep_moves_the_clock
+    asleep { loop { @clock.sleep(1e-9) } }
+    assert_equal 2, @clock.advance(START + 0.11)[:fired]
   end
 
   def test_the_clock_does_not_go_back

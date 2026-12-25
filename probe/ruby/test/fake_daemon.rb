@@ -85,11 +85,11 @@ class FakeDaemon
     end
   end
 
-  # Runs `script` with the probe loaded, and yields the daemon and the first
+  # Runs `script`, or the Ruby program in `file`, with the probe loaded, and yields the daemon and the first
   # process's connection, once welcomed.
-  def self.run(script, clock: "virtual", seed: 0, env: {}, args: [])
+  def self.run(script, clock: "virtual", seed: 0, **program)
     daemon = new(clock:, seed:)
-    daemon.start(script, env, args)
+    daemon.start(script, **program)
     yield daemon, daemon.accept if block_given?
     daemon.finish
   ensure
@@ -101,12 +101,12 @@ class FakeDaemon
     @server = TCPServer.new("127.0.0.1", 0)
   end
 
-  def start(script, env, args)
+  def start(script, file: nil, flags: [], env: {}, args: [])
     env = {
       "RUBYLIB" => LIB, "RUBYOPT" => "-rspul_probe", "SPUL_PROBE_URL" => "ws://127.0.0.1:#{@server.addr[1]}/probe",
       "SPUL_PROBE_TOKEN" => "t", "SPUL_SERVICE" => "shop"
     }.merge(env)
-    @stdin, @stdout, @process = Open3.popen2e(env, RbConfig.ruby, "-W", "-e", "$stdout.sync = true\n#{script}", *args)
+    @stdin, @stdout, @process = Open3.popen2e(env, RbConfig.ruby, "-W", *flags, *(file || ["-e", "$stdout.sync = true\n#{script}"]), *args)
   end
 
   # The next process to connect, welcomed.
