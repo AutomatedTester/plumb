@@ -35,12 +35,7 @@ async function Order({ params }: Pick<Props, "params">) {
       <PageHeading>Order {order.number}</PageHeading>
       <div className="grid items-start gap-8 lg:grid-cols-[1fr_20rem]">
         <div className="flex flex-col gap-6 rounded-3xl bg-white p-6">
-          <p>
-            Placed on{" "}
-            <time dateTime={order.placedAt.toISOString()}>
-              {date(order.placedAt)}
-            </time>
-          </p>
+          <p>Placed on {date(order.placedAt)}.</p>
           <ul className="divide-y-2 divide-enamel">
             {order.lines.map((line) => (
               <li key={line.id} className="flex justify-between gap-4 py-3">

@@ -12,6 +12,8 @@ import { text } from "@/lib/text";
 export interface AddState {
   added?: string;
   problem?: string;
+  /** What was typed, when it was refused. */
+  quantity?: string;
 }
 
 const addition = z.object({
@@ -23,8 +25,11 @@ export async function addToBasket(
   _: AddState,
   form: FormData,
 ): Promise<AddState> {
+  const typed = String(form.get("quantity") ?? "");
   const input = addition.safeParse(Object.fromEntries(form));
-  if (!input.success) return { problem: "Choose a quantity from 1 to 99." };
+  if (!input.success) {
+    return { quantity: typed, problem: "Choose a quantity from 1 to 99." };
+  }
   const { slug, quantity } = input.data;
   const product = await getProduct(slug);
   if (!product) return { problem: "That is no longer in the catalogue." };
@@ -35,6 +40,7 @@ export async function addToBasket(
   refresh();
   if (line.added === 0) {
     return {
+      quantity: typed,
       problem: `Your basket has ${basket.MAX_QUANTITY} × ${product.name}, which is as many as it can hold.`,
     };
   }

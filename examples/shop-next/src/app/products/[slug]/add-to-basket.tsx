@@ -8,7 +8,7 @@ import { SubmitButton } from "@/components/submit-button";
 export function AddToBasket({ slug }: { slug: string }) {
   const [state, action] = useActionState(addToBasket, {});
   return (
-    <form action={action}>
+    <form action={action} noValidate>
       <input type="hidden" name="slug" value={slug} />
       <div className="flex items-end gap-4">
         <label className="flex flex-col gap-1 text-sm font-semibold">
@@ -18,9 +18,9 @@ export function AddToBasket({ slug }: { slug: string }) {
             name="quantity"
             min={1}
             max={99}
-            defaultValue={1}
-            required
-            className="w-24 rounded-xl border-2 border-cobalt/30 bg-white px-4 py-3 text-base"
+            defaultValue={state.quantity ?? 1}
+            aria-invalid={state.problem ? true : undefined}
+            className="w-24 rounded-xl border-2 border-cobalt/30 bg-white px-4 py-3 text-base aria-invalid:border-rust"
           />
         </label>
         <SubmitButton pendingLabel="Adding…">Add to basket</SubmitButton>
