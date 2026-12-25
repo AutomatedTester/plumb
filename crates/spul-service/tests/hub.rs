@@ -510,3 +510,20 @@ async fn caught_up_waits_for_the_processes_of_that_service_alone() {
     assert_eq!(cart.len(), 1);
     assert_eq!(cart[0].1.id, "7");
 }
+
+#[tokio::test]
+async fn each_worker_draws_random_numbers_of_its_own() {
+    let (hub, _events, url) = hub().await;
+    let (_web, web) = connect(&url, &hub, "cart", 1).await;
+    let (_first, first) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    let (_second, second) = connect_as(&url, &hub, Member::worker("cart", 1), 3).await;
+    // The service's start keeps the world's seed. Were a worker's the same,
+    // both would make the same ids, and a row of one refuse the other's.
+    assert_eq!(web["seed"], 7);
+    assert_ne!(first["seed"], web["seed"]);
+    assert_ne!(second["seed"], web["seed"]);
+    assert_ne!(first["seed"], second["seed"]);
+    // The same in each run.
+    let (_again, again) = connect_as(&url, &hub, Member::worker("cart", 0), 4).await;
+    assert_eq!(again["seed"], first["seed"]);
+}
