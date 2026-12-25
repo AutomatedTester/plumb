@@ -64,6 +64,8 @@ it lists `.`. Its scripts run with the package manager that `packageManager`
 names, or else the one whose lockfile it has: `build`, then `test` (or
 `test:unit`), and `typecheck` (or `type-check` or `check-types`). Two packages
 of one name are an error.
+A project with a lockfile and nothing installed gets what the lockfile says
+first, with `npm ci` or its like; installing after a later change is yours.
 `node:test`, Vitest, Jest and Angular's `ng test` report each test by name,
 Vitest and Jest as `<package>::<file> > <suite> > <test>`: Spul has them write
 a report beside what they print, whatever the script calls them through, with

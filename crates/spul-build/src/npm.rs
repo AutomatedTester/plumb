@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use spul_protocol::{
     protocol::{ItemOutcome, RunItem},
@@ -58,6 +59,8 @@ pub struct Npm {
     built: Built,
     /// Where the package managers are, when not on the `PATH`.
     managers: Option<PathBuf>,
+    /// Held while a project's packages are installed.
+    installing: Arc<Mutex<()>>,
 }
 
 impl Npm {
@@ -68,6 +71,7 @@ impl Npm {
             root,
             commands: Commands::default(),
             managers: None,
+            installing: Arc::default(),
         }
     }
 
@@ -320,12 +324,9 @@ impl Npm {
         p: &Package,
         test: Option<(&Reports, Option<&str>)>,
     ) -> ToolResult<Output> {
-        let tool = p.manager.name();
-        let mut cmd = Command::new(match &self.managers {
-            Some(dir) => dir.join(p.manager.program()),
-            None => p.manager.program().into(),
-        });
-        cmd.args(["run", name]).stdin(Stdio::null());
+        self.install(p)?;
+        let mut cmd = self.manager(p);
+        cmd.args(["run", name]);
         if p.manager == Manager::Npm && p.dir != p.project {
             cmd.arg(format!("--workspace={}", p.name))
                 .current_dir(&p.project);
@@ -350,7 +351,48 @@ impl Npm {
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
         }
-        crate::timing::output(&self.commands, tool, &mut cmd, None).map_err(|e| {
+        self.run(p, &mut cmd)
+    }
+
+    /// Installs what the lockfile of the project of `p` says, when nothing is
+    /// installed yet: a project fresh from its repository builds as it is.
+    /// Later changes to the lockfile are the person's to install.
+    fn install(&self, p: &Package) -> ToolResult<()> {
+        // Two adapters can ask at once.
+        let _held = self.installing.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(args) = p.install() else {
+            return Ok(());
+        };
+        let mut cmd = self.manager(p);
+        cmd.args(args).current_dir(&p.project);
+        let out = self.run(p, &mut cmd)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // A cut-off install must not pass for a whole one.
+        let _ = std::fs::remove_dir_all(p.project.join("node_modules"));
+        Err(internal(format!(
+            "cannot install the packages of {}: {} {} {}",
+            p.project.display(),
+            p.manager.name(),
+            args.join(" "),
+            failure(&out)
+        )))
+    }
+
+    /// The package manager of `p`, with nothing asked of it yet.
+    fn manager(&self, p: &Package) -> Command {
+        let mut cmd = Command::new(match &self.managers {
+            Some(dir) => dir.join(p.manager.program()),
+            None => p.manager.program().into(),
+        });
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, p: &Package, cmd: &mut Command) -> ToolResult<Output> {
+        let tool = p.manager.name();
+        crate::timing::output(&self.commands, tool, cmd, None).map_err(|e| {
             let hint = match (p.manager, e.kind()) {
                 (Manager::Npm, _) => "",
                 (_, std::io::ErrorKind::NotFound) => {
