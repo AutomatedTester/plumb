@@ -2294,12 +2294,22 @@ impl Task {
         (service.is_some() || !open).then(|| format!("{method} {url}"))
     }
 
+    /// Whether the gate records a request like `request`, from the network.
+    fn to_record(&self, request: &Value) -> bool {
+        let (Some(method), Some(url)) = (request["method"].as_str(), request["url"].as_str())
+        else {
+            return false;
+        };
+        let service = self.services.as_ref().and_then(|s| s.names(url));
+        service.is_none() && matches!(self.gate.clone().decide(method, url), Ok(Decision::Record))
+    }
+
     /// The name of a redirect's next hop that the browser never announced
     /// and that failed, when the gate would have held it.
     ///
-    /// Chrome names such a hop in an error too when the page did not follow
-    /// the redirect (`fetch` with `redirect: "manual"`) or gave up on it:
-    /// then the hop was aborted, and nothing says that it was ever sent.
+    /// Chrome names the next hop in an error too when the page did not follow
+    /// the redirect (`fetch` with `redirect: "manual"`). It is aborted then,
+    /// so an abort alone does not say that the hop was ever sent.
     fn hidden_failure(&self, key: &(String, u64), params: &Value) -> Option<String> {
         let aborted = params["errorText"]
             .as_str()
@@ -2441,12 +2451,14 @@ impl Task {
         // and no next hop.
         let key = (id.to_owned(), redirect_count);
         let hidden = self.hidden_failure(&key, params);
+        let to_record = self.to_record(&params["request"]);
         let decided = {
             let mut state = lock(&self.state);
             state.waiting.remove(&key);
             state.started.remove(&key);
             // Unless the browser followed a redirect to one unannounced: that
-            // hop reached the network, however it ended.
+            // hop reached the network, however it ended. While recording,
+            // that is where the gate would have sent it.
             let mut followed = None;
             state.next_hops.retain(|(request, _), hop| {
                 if request == id {
@@ -2454,7 +2466,7 @@ impl Task {
                 }
                 request != id
             });
-            if let Some(hop) = followed.or(hidden) {
+            if let Some(hop) = followed.or(hidden).filter(|_| !to_record) {
                 state.escaped(&hop);
             }
             if let Some(failed) = &mut state.failed {
