@@ -1,4 +1,4 @@
-import { PiniaColada } from '@pinia/colada'
+import { PiniaColada, useQueryCache } from '@pinia/colada'
 import { userEvent } from '@testing-library/user-event'
 import { render } from '@testing-library/vue'
 import { createPinia } from 'pinia'
@@ -11,6 +11,7 @@ export async function open(path: string) {
   const router = createShopRouter(createMemoryHistory())
   await router.push(path)
   const user = userEvent.setup()
-  const page = render(App, { global: { plugins: [createPinia(), PiniaColada, router] } })
-  return { ...page, router, user }
+  const pinia = createPinia()
+  const page = render(App, { global: { plugins: [pinia, PiniaColada, router] } })
+  return { ...page, router, user, queries: useQueryCache(pinia) }
 }

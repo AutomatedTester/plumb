@@ -34,6 +34,8 @@ interface HeldCart {
 
 let carts: Map<number, HeldCart>
 let orders: Order[]
+let lastId = 0
+const newId = () => (lastId += 1)
 
 function quote(items: Map<string, number>, code: string | null): Quote {
   const lines = [...items].map(([sku, quantity]) => {
@@ -69,7 +71,7 @@ export const api = {
   },
   /** Leaves a cart as an earlier visit would have, and gives its id. */
   cart(items: Record<string, number>, code: string | null = null): number {
-    const id = carts.size + 1
+    const id = newId()
     carts.set(id, { code, items: new Map(Object.entries(items)) })
     localStorage.setItem('fieldcup:cart', String(id))
     return id
@@ -129,7 +131,7 @@ export const server = setupServer(
     return product ? HttpResponse.json({ product }) : refuse(404, 'unknown_product')
   }),
   http.post('/api/carts', () => {
-    const id = carts.size + 1
+    const id = newId()
     carts.set(id, { code: null, items: new Map() })
     return HttpResponse.json({ cart: view(id) }, { status: 201 })
   }),

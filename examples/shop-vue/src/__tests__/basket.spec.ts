@@ -20,6 +20,64 @@ it('is as an earlier visit left it, with VAT added', async () => {
   expect(await row('Total £39.00')).toBeVisible()
 })
 
+it('is kept when the page is closed and opened again', async () => {
+  const first = await open('/products/enamel-mug')
+  await first.user.click(await screen.findByRole('button', { name: 'Add to basket' }))
+  await screen.findByText('Added 1 × Enamel mug to your basket.')
+  first.unmount()
+  await open('/basket')
+  expect(await screen.findByText('1 × £12.00')).toBeVisible()
+})
+
+it('is loading, not empty, while its first thing is on the way', async () => {
+  const made = Promise.withResolvers<void>()
+  server.use(http.post('/api/carts', async () => void (await made.promise)))
+  const { user } = await open('/products/enamel-mug')
+  await user.click(await screen.findByRole('button', { name: 'Add to basket' }))
+  await user.click(screen.getByRole('link', { name: 'Basket' }))
+  expect(await screen.findByRole('heading', { name: 'Basket' })).toBeVisible()
+  expect(screen.getByText('Loading…')).toBeInTheDocument()
+  expect(screen.queryByText('Your basket is empty.')).not.toBeInTheDocument()
+  made.resolve()
+  expect(await screen.findByText('1 × £12.00')).toBeVisible()
+})
+
+it('is not lost to a late answer about the one before it', async () => {
+  api.cart({ MUG: 1 })
+  api.forgetCarts()
+  const asked = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  server.use(
+    http.get(
+      '/api/carts/:id',
+      async () => {
+        asked.resolve()
+        await answer.promise
+        return HttpResponse.json({ error: 'unknown_cart' }, { status: 404 })
+      },
+      { once: true },
+    ),
+  )
+  const { user } = await open('/products/enamel-mug')
+  await asked.promise
+  await user.click(await screen.findByRole('button', { name: 'Add to basket' }))
+  await screen.findByText('Added 1 × Enamel mug to your basket.')
+  answer.resolve()
+  await user.click(screen.getByRole('link', { name: 'Basket' }))
+  expect(await screen.findByText('1 × £12.00')).toBeVisible()
+})
+
+it('says which order it became when another tab has paid for it', async () => {
+  const id = api.cart({ MUG: 1 })
+  const { user } = await open('/basket')
+  const more = await screen.findByRole('button', { name: 'One more' })
+  api.pay(id)
+  await user.click(more)
+  expect(await screen.findByText('Your basket is empty.')).toBeVisible()
+  await user.click(screen.getByRole('link', { name: 'Order 1001' }))
+  expect(await screen.findByRole('heading', { name: 'Order 1001' })).toBeVisible()
+})
+
 it('is empty when the shop has forgotten it', async () => {
   api.cart({ MUG: 2 })
   api.forgetCarts()
@@ -81,9 +139,12 @@ it('says when a code it has stops applying', async () => {
 
 it('keeps what it had when a change cannot be made', async () => {
   api.cart({ MUG: 1 })
-  server.use(http.put('/api/carts/:id/items/:sku', () => HttpResponse.error()))
+  server.use(http.put('/api/carts/:id/items/:sku', () => HttpResponse.error(), { once: true }))
   const { user } = await open('/basket')
-  await user.click(await screen.findByRole('button', { name: 'One more' }))
+  await user.click(await screen.findByRole('button', { name: 'Remove' }))
   expect(await screen.findByRole('alert')).toHaveTextContent('Something went wrong.')
   expect(screen.getByText('1 × £12.00')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'One more' }))
+  expect(await screen.findByText('2 × £12.00')).toBeVisible()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })

@@ -46,12 +46,17 @@ it('pays once, confirms the order once, and empties the basket', async () => {
   api.cart({ 'BEANS-250': 1 })
   const { router, user } = await open('/checkout')
   await fillIn(user)
+  let payments = 0
+  server.events.on('request:start', ({ request }) => {
+    if (request.url.endsWith('/checkout')) payments += 1
+  })
   await user.dblClick(screen.getByRole('button', { name: 'Pay £10.20' }))
   expect(await screen.findByRole('heading', { name: 'Order 1001' })).toBeVisible()
   expect(screen.getByText('Thank you. Your order is confirmed.')).toBeVisible()
   expect(screen.getByText('Paid £10.20 with Visa ending 4242.')).toBeVisible()
   expect(screen.getByText('A receipt is on its way to sam@example.com.')).toBeVisible()
-  expect(api.orders).toHaveLength(1)
+  expect(screen.getByText('Placed on 1 January 2026.')).toBeVisible()
+  expect(payments).toBe(1)
   expect(api.orders[0]!.delivery).toEqual({
     name: 'Sam Taylor',
     address: '12 Candlemaker Row',
@@ -117,4 +122,36 @@ it('keeps what was typed when the payment does not get through', async () => {
   expect(screen.getByRole('textbox', { name: 'Full name' })).toHaveValue('Sam Taylor')
   await user.click(screen.getByRole('button', { name: 'Pay £14.40' }))
   expect(await screen.findByRole('heading', { name: 'Order 1001' })).toBeVisible()
+})
+
+it('leaves someone who has gone elsewhere where they are', async () => {
+  const id = api.cart({ MUG: 1 })
+  const answer = Promise.withResolvers<void>()
+  server.use(
+    http.post('/api/carts/:id/checkout', async () => {
+      await answer.promise
+      return HttpResponse.json({ order: api.pay(id) }, { status: 201 })
+    }),
+  )
+  const { router, user } = await open('/checkout')
+  await fillIn(user)
+  await user.click(screen.getByRole('button', { name: 'Pay £14.40' }))
+  await user.click(screen.getByRole('link', { name: 'Catalogue' }))
+  await screen.findByRole('list', { name: 'Products' })
+  answer.resolve()
+  await expect.poll(() => localStorage.getItem('fieldcup:cart')).toBeFalsy()
+  expect(router.currentRoute.value.path).toBe('/')
+  await user.click(screen.getByRole('link', { name: 'Orders' }))
+  await user.click(await screen.findByRole('link', { name: 'Order 1001' }))
+  expect(await screen.findByText('Thank you. Your order is confirmed.')).toBeVisible()
+})
+
+it('keeps the form when the cards cannot be read again', async () => {
+  api.cart({ MUG: 1 })
+  const { queries, user } = await open('/checkout')
+  await fillIn(user)
+  server.use(http.get('/api/cards', () => HttpResponse.error()))
+  await queries.invalidateQueries({ key: ['cards'] })
+  expect(screen.getByRole('textbox', { name: 'Full name' })).toHaveValue('Sam Taylor')
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
