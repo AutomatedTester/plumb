@@ -69,6 +69,12 @@ impl Running {
         self.process.exited()
     }
 
+    /// If it has exited, that it did so, quoting what is known of its output.
+    pub fn how_exited(&mut self) -> Option<ToolError> {
+        let status = self.exited()?;
+        Some(failed(&self.process, &format!("exited ({status})")))
+    }
+
     /// If it has exited, that it did so (`when`), quoting its output.
     pub async fn why_exited(&mut self, when: &str) -> Option<ToolError> {
         self.process.why_exited(when).await

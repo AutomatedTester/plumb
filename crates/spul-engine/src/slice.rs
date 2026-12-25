@@ -84,7 +84,9 @@ const STILL: Duration = Duration::from_millis(100);
 /// The same, when no timer was set since the request it waits on began: the
 /// request is more likely at work that no probe reports (a file, a child
 /// process, a long computation) than waiting for a timer set before it.
-/// Work of that kind that takes longer than this is taken for waiting.
+/// Work of that kind that takes longer than this is taken for waiting. So is
+/// a job no worker has taken in this time, when a worker has a timer or a job
+/// under way.
 const STILL_UNSURE: Duration = Duration::from_secs(3);
 
 /// The same, before a `reorder` that holds fewer answers than its window
@@ -623,6 +625,11 @@ impl Live {
         // left the gate's sight, or one to a service that has no probe or
         // has not yet said it received it.
         let real = busy.iter().any(|(service, w)| match w.kind {
+            // A worker takes it on real time, unless it may wait for the
+            // clock as well.
+            WorkKind::Job if w.queued == Some(true) && self.has_workers(service) => {
+                !self.job_may_wait_for_the_clock(service, &busy)
+            }
             WorkKind::Timer => true,
             WorkKind::Message => {
                 let through_the_gate = calls.iter().filter(|c| c.from == *service).count();
@@ -646,6 +653,56 @@ impl Live {
         } else {
             Standing::Busy(names())
         }
+    }
+
+    /// Whether the clock may be what a waiting job of `service` needs: its
+    /// worker looks for jobs on a timer, or is at one that waits itself.
+    /// Neither is sure, as the timer may be a heartbeat and another worker
+    /// may be free, so [`Live::settle_for`] looks for longer.
+    fn job_may_wait_for_the_clock(&self, service: &str, busy: &[(String, ServiceWork)]) -> bool {
+        let running = |(of, w): &(String, ServiceWork)| {
+            of == service && w.kind == WorkKind::Job && w.queued != Some(true)
+        };
+        busy.iter().any(running) || self.hub.worker_has_timer(&self.session, service)
+    }
+
+    /// Whether a job waits that a worker is to run.
+    fn jobs_wait(&self, turn: bool) -> bool {
+        let (busy, _) = self.under_way(turn);
+        let mut jobs = busy.iter().filter(|(_, w)| w.kind == WorkKind::Job);
+        jobs.any(|(service, w)| w.queued == Some(true) && self.has_workers(service))
+    }
+
+    /// Whether a service with a probe runs workers beside it.
+    fn has_workers(&self, service: &str) -> bool {
+        let mut members = self.probes.iter();
+        members.any(|m| m.service == service && m.worker.is_some())
+    }
+
+    /// A service with a job that waits, when all its workers have exited.
+    fn abandoned(&self, turn: bool) -> Option<String> {
+        let (busy, _) = self.under_way(turn);
+        let waiting = |w: &ServiceWork| w.kind == WorkKind::Job && w.queued == Some(true);
+        let mut waiting = busy.into_iter().filter(|(_, w)| waiting(w));
+        let mut running = self.running.lock().expect("running lock");
+        let mut gone = |service: &str| {
+            let mut its = running
+                .iter_mut()
+                .filter(|r| r.member.service == service && r.member.worker.is_some());
+            its.all(|r| r.exited().is_some())
+        };
+        let found = waiting.find(|(service, _)| self.has_workers(service) && gone(service));
+        found.map(|(service, _)| service)
+    }
+
+    /// How each of a service's workers that has exited did.
+    fn why_workers_exited(&self, service: &str) -> String {
+        let mut running = self.running.lock().expect("running lock");
+        let its = running
+            .iter_mut()
+            .filter(|r| r.member.service == service && r.member.worker.is_some());
+        let whys = its.filter_map(|r| r.how_exited().map(|e| e.to_string()));
+        whys.collect::<Vec<_>>().join("\n")
     }
 
     /// The calls whose answers a `reorder` holds.
@@ -688,7 +745,25 @@ impl Live {
             let was_still = *self.still_at.lock().expect("still lock") == Some(seen);
             let standing = self.standing_for(turn);
             if let Standing::Busy(what) = &standing {
-                if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if self.abandoned(turn).is_some() {
+                    // What it did and wrote last may still be on its way.
+                    tokio::time::sleep(RUNS_EVERY).await;
+                    let Some(service) = self.abandoned(turn) else {
+                        continue;
+                    };
+                    return Err(Error::new(
+                        ErrorKind::NotIdle,
+                        format!(
+                            "nothing is left to run what waits ({}): {}",
+                            what.join(", "),
+                            self.why_workers_exited(&service)
+                        ),
+                    ));
+                }
+                let look = left.min(RUNS_EVERY);
+                let changed = tokio::time::timeout(look, changed).await;
+                if changed.is_err() && look == left {
                     return Err(Error::new(
                         ErrorKind::NotIdle,
                         format!(
@@ -717,7 +792,9 @@ impl Live {
             }
             let still = match standing {
                 Standing::Waiting if was_still => Duration::ZERO,
-                Standing::Waiting if !self.timers_set(&states, turn) => STILL_UNSURE,
+                Standing::Waiting if !self.timers_set(&states, turn) || self.jobs_wait(turn) => {
+                    STILL_UNSURE
+                }
                 // Counted from when it last held another, as a poll may
                 // change something more often than this.
                 Standing::Waiting if short && !more => {
