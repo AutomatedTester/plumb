@@ -101,8 +101,10 @@ start once the service is ready. Each has a `SPUL_PROBE_TOKEN` of its own, by
 which the daemon knows which worker a probe is in, and a session starts once
 a probe has connected with each, or, without a probe, once each runs. That
 probe may be a launcher's, such as `npm`'s, with the worker itself still to
-come: a job queued before then waits, and settling waits with it. A worker that exits
-while the session runs is a tool error, as it is for `start`. How settling
+come: a job queued before then waits, and settling waits with it. A worker
+that exits before the session is ready is a tool error that shows the end of
+its output, and one that exits while a test runs fails the test, as it does
+for `start`. How settling
 follows a job from the process that queues it to the one that runs it is in
 [`probe.md`](probe.md).
 
