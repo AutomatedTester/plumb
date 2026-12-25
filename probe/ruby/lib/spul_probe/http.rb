@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "constants"
+require_relative "wrapping"
 require_relative "trace"
 require_relative "work"
 
@@ -106,7 +107,7 @@ module SpulProbe
 
     def self.install
       Constants.on("Puma::Server") { |server| server.prepend(Puma) }
-      Constants.on("Net::HTTP") { |http| http.prepend(Client) }
+      Constants.on("Net::HTTP") { |http| Wrapping.wrap(http, Client) }
     end
   end
 end

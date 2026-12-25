@@ -44,6 +44,18 @@ class PostgresTest < Minitest::Test
     ], seen
   end
 
+  # As rack-mini-profiler and others do.
+  def test_a_library_may_wrap_a_query_by_an_alias
+    out, seen = queries(<<~'RUBY')
+      class PG::Connection
+        alias_method :exec_before, :exec
+        def exec(...) = exec_before(...)
+      end
+      p db.exec("SELECT 1 AS one").ntuples
+    RUBY
+    assert_equal ["1\n", [["SELECT 1 AS one", 1]]], [out, seen]
+  end
+
   def test_a_query_that_fails_is_over_and_not_recorded
     out, seen = queries("begin; db.exec('SELECT nope'); rescue PG::UndefinedColumn => e; puts e.class; end")
     assert_equal ["PG::UndefinedColumn\n", []], [out, seen]
