@@ -83,7 +83,20 @@ export interface PgBossModules {
 
 const MANAGER = ["createJob", "insert", "upsert", "update", "work", "addWorker", "fetch", "complete", "fail"] as const;
 const CHANGES = ["cancel", "deleteJob", "resume", "retry"] as const;
-const CLEARS = ["deleteQueuedJobs", "deleteAllJobs"] as const;
+const CLEARS = ["deleteQueuedJobs", "deleteAllJobs", "deleteQueue"] as const;
+
+/** A job that runs, or ran, in this process. */
+interface Attempt {
+  id: string;
+  run: Run;
+  retries: number;
+  /** Why the handler failed, if it did. */
+  error?: unknown;
+  /** Taken by the application itself, with `fetch`. */
+  fetched: boolean;
+  /** Whether what became of it has been reported. */
+  over: boolean;
+}
 
 /** A job as its row in the database has it. */
 interface Row {
@@ -95,12 +108,15 @@ interface Row {
   start: number;
   /** How long that is from now: 0 or less when it may start at once. */
   wait: number;
+  /** Whether it has ever been claimed. */
+  ran: boolean;
   output: unknown;
-  /** The job it was made from when that failed for good. */
+  /** The job it was made from when that failed for good, and how often that had been tried again. */
   source: string;
+  sourceRetries: number;
 }
 
-const waiting = (row: Row | undefined): row is Row => row?.state === "created" || row?.state === "retry";
+const waiting = (row: Row) => row.state === "created" || row.state === "retry";
 const internal = (queue: unknown) => typeof queue !== "string" || queue.startsWith("__pgboss__");
 const keyOf = (queue: string, id: string) => `${queue}\0${id}`;
 
@@ -116,20 +132,21 @@ function errorOf(output: unknown): unknown {
 }
 
 /** Reads jobs from their rows, blocked ones (which wait for others to finish) apart. */
-async function read(manager: Manager, where: string, values: unknown[]): Promise<Row[]> {
+async function read(manager: Manager, where: string, values: unknown[], db = manager.db): Promise<Row[]> {
   // Rounded up: at a time a fraction earlier, the job may not start yet.
-  const { rows } = await manager.db.executeSql(
-    `SELECT id, name, state::text AS state, retry_count AS retries, output, source_id AS source,
+  const { rows } = await db.executeSql(
+    `SELECT id, name, state::text AS state, retry_count AS retries, output, source_id AS source, source_retry_count AS "sourceRetries",
+        started_on IS NOT NULL AS ran,
         ceil(extract(epoch FROM start_after) * 1000)::float8 AS start,
         ceil(extract(epoch FROM start_after - now()) * 1000)::float8 AS wait
       FROM ${manager.config.schema}.job WHERE NOT blocked AND ${where} ORDER BY created_on, id`,
     values,
   );
-  return rows.map((row) => ({ ...row, retries: Number(row.retries), start: Number(row.start), wait: Number(row.wait) }) as Row);
+  return rows.map((row) => ({ ...row, retries: Number(row.retries), sourceRetries: Number(row.sourceRetries), start: Number(row.start), wait: Number(row.wait) }) as Row);
 }
 
-const byId = (manager: Manager, queue: string, ids: string[]) =>
-  read(manager, "name = $1 AND id = ANY($2::uuid[])", [queue, ids]);
+const byId = (manager: Manager, queue: string, ids: string[], db?: Database) =>
+  read(manager, "name = $1 AND id = ANY($2::uuid[])", [queue, ids], db);
 
 /** Patches pg-boss's classes. Throws when this version has not got them. */
 export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void {
@@ -148,7 +165,8 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
     for (const worker of manager.workers.values()) if (worker.name === queue) worker.notify();
   };
   const queued = (manager: Manager, row: Row) => {
-    job(row.name, row.id).queued(row.wait > 0 ? probe.date() + row.wait : undefined);
+    // One that waits no more was claimed before this looked, so it was due.
+    job(row.name, row.id).queued(waiting(row) && row.wait > 0 ? probe.date() + row.wait : undefined);
     wake(manager, row.name);
   };
   // pg-boss has done what it was asked by the time this looks at what came
@@ -176,6 +194,8 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       done();
     };
   };
+  // One sent in a transaction still open is reported as that leaves it.
+  const unreported = (queue: string, id: string) => [...reporting.values()].some((it) => !it.failed && it.jobs.has(keyOf(queue, id)));
   const reported = async (jobs: string[]) => {
     const theirs = [...reporting].filter(([, it]) => it.failed || jobs.some((id) => it.jobs.has(id)));
     await Promise.all(theirs.map(([it]) => it));
@@ -184,7 +204,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
   /**
    * Calls `then` once what was done through `db` can be seen by others: at
    * once without a `db`, and when the application's transaction has ended
-   * with one, which this does not wait for.
+   * with one, which this does not wait for. That is work until then.
    */
   const onceSeen = async (manager: Manager, db: Database | undefined, then: () => Promise<void>, lost = () => {}) => {
     if (!db) return look(then);
@@ -196,6 +216,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       // The transaction has failed, and nothing done in it will be seen.
       return lost();
     }
+    const end = probe.work.add({ kind: "message", id: "a transaction with pg-boss" });
     const ended = async () => {
       while (probe.connected()) {
         const { rows } = await manager.db.executeSql("SELECT pg_xact_status($1::xid8) AS status", [xid]);
@@ -205,10 +226,12 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       lost();
     };
     void look(() =>
-      ended().catch((e) => {
-        lost();
-        throw e;
-      }),
+      ended()
+        .catch((e) => {
+          lost();
+          throw e;
+        })
+        .finally(end),
     );
   };
 
@@ -222,8 +245,13 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
     const then = async () => {
       try {
         for (const row of await byId(manager, queue, [...sending.keys()])) {
+          // Taken back, or settled by the application, before it could run.
+          if (!waiting(row) && !row.ran) continue;
           sending.delete(row.id);
-          queued(manager, row);
+          // Claimed, failed and waiting to be tried again: whoever ran it says
+          // that, and this only that it was sent.
+          if (row.state === "retry") job(queue, row.id).queued();
+          else queued(manager, row);
         }
       } finally {
         takeBack();
@@ -234,7 +262,15 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
 
   /** Runs something that changes jobs that wait, and reports what became of them. */
   const change = async <T>(manager: Manager, look: () => Promise<Row[]>, db: Database | undefined, run: () => T | Promise<T>) => {
-    const before = await quietly(look).catch(() => [] as Row[]);
+    const end = probe.work.add({ kind: "message", id: "a change to pg-boss jobs" });
+    try {
+      return await changing(manager, look, db, run);
+    } finally {
+      end();
+    }
+  };
+  const changing = async <T>(manager: Manager, look: () => Promise<Row[]>, db: Database | undefined, run: () => T | Promise<T>) => {
+    const before = (await quietly(look).catch(() => [] as Row[])).filter((row) => !unreported(row.name, row.id));
     const result = await quietly(run);
     const queues = new Set(before.map((row) => row.name).filter((name) => !internal(name)));
     await onceSeen(manager, db, async () => {
@@ -243,10 +279,10 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
         const after = new Map((await byId(manager, queue, rows.map((row) => row.id))).map((row) => [row.id, row]));
         for (const row of rows) {
           const now = after.get(row.id);
-          const gone = !now || now.state === "cancelled";
-          const moved = waiting(now) && now.start !== row.start;
+          const gone = !now || now.state === "cancelled" || (!waiting(now) && !now.ran);
+          const moved = now && waiting(now) && now.start !== row.start;
           if (waiting(row) && (gone || moved)) job(queue, row.id).cancelled();
-          if (waiting(now) && (!waiting(row) || moved)) queued(manager, now);
+          if (now && waiting(now) && (!waiting(row) || moved)) queued(manager, now);
         }
       }
     });
@@ -285,32 +321,42 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       // Not sent: there is one like it already, or a run of the service
       // before this one drew the same id.
       sending.get(id)!();
-      if (options.id || !(await quietly(() => byId(manager, name, [id]))).length) return null;
+      if (options.id || !(await quietly(() => byId(manager, name, [id], options.db))).length) return null;
     }
   });
 
   patch("insert", (insert) => async (manager, name: string, jobs: Options[], options: Options = {}, ...rest: unknown[]) => {
     if (internal(name) || !Array.isArray(jobs)) return insert(manager, name, jobs, options, ...rest);
-    const named = jobs.map((it) => ({ ...it, id: (it.id as string | undefined) ?? probe.uuid() }));
-    const taken = new Set((await quietly(() => byId(manager, name, named.map((it) => it.id)))).map((row) => row.id));
-    named.forEach((it, at) => {
-      while (!jobs[at]!.id && taken.has(it.id)) it.id = probe.uuid();
-    });
-    const sending = new Map(named.map((it) => [it.id, job(name, it.id).queuing()]));
-    const undo = (id: string) => {
-      sending.get(id)?.();
-      sending.delete(id);
-    };
-    let ids: string[] | null;
+    const sending = new Map<string, () => void>();
+    const sent: string[] = [];
+    const taken = (ids: string[]) => quietly(() => byId(manager, name, ids, options.db)).then((rows) => new Set(rows.map((row) => row.id)));
     try {
-      ids = (await quietly(() => insert(manager, name, named, { ...options, returnId: true }, ...rest))) as string[] | null;
+      for (let left = jobs; ; ) {
+        const named = left.map((it) => ({ ...it, id: (it.id as string | undefined) ?? probe.uuid() }));
+        for (const { id } of named) sending.set(id, job(name, id).queuing());
+        const ids = (await quietly(() => insert(manager, name, named, { ...options, returnId: true }, ...rest))) as string[] | null;
+        const there = new Set(ids);
+        sent.push(...there);
+        const missing = named.flatMap(({ id }, at) => (there.has(id) ? [] : [{ id, job: left[at]! }]));
+        for (const { id } of missing) {
+          sending.get(id)!();
+          sending.delete(id);
+        }
+        // There is one like it already, or a run of the service before this
+        // one drew the same id.
+        const drawn = missing.filter((it) => !it.job.id);
+        const others = drawn.length ? await taken(drawn.map((it) => it.id)) : new Set<string>();
+        left = drawn.filter((it) => others.has(it.id)).map((it) => it.job);
+        if (!left.length) break;
+      }
     } catch (e) {
-      [...sending.keys()].forEach(undo);
+      // What went before is there, unless it was sent in the transaction
+      // that has now failed.
+      for (const undo of sending.values()) undo();
       throw e;
     }
-    for (const id of [...sending.keys()]) if (!ids?.includes(id)) undo(id);
     if (sending.size) await report(manager, name, sending, options.db);
-    return options.returnId || manager.config.__test__enableSpies ? ids : null;
+    return sent.length && (options.returnId || manager.config.__test__enableSpies) ? sent : null;
   });
 
   // `update` and `upsert` say which jobs they changed only once they have.
@@ -324,9 +370,10 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       try {
         const result = (await quietly(() => run(manager, ...args))) as { jobs: string[]; inserted?: number };
         // Changing anything but when it starts leaves it as it was.
-        if (result.jobs.length && (result.inserted || options.startAfter !== undefined)) {
+        const jobs = result.jobs.filter((id) => !unreported(name, id));
+        if (jobs.length && (result.inserted || options.startAfter !== undefined)) {
           await onceSeen(manager, options.db, async () => {
-            for (const row of await byId(manager, name, result.jobs)) {
+            for (const row of await byId(manager, name, jobs)) {
               if (!waiting(row)) continue;
               if (!result.inserted) job(name, row.id).cancelled();
               queued(manager, row);
@@ -345,7 +392,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       const ids = idsOf(id);
       if (internal(name) || !ids.length) return run(manager, name, id, ...rest);
       const db = (rest.at(-1) as Options | undefined)?.db;
-      return change(manager, () => byId(manager, name, ids), db, () => run(manager, name, id, ...rest));
+      return change(manager, () => byId(manager, name, ids, db), db, () => run(manager, name, id, ...rest));
     });
   }
   for (const method of CLEARS) {
@@ -357,63 +404,64 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
 
   // Running.
 
-  // A job tried again at once can be claimed again before the worker that
-  // had it is done with it, so each has its runs, the oldest first.
-  const running = new Map<string, Array<{ run: Run; retries: number }>>();
+  // The latest attempt at each job, and each by the job pg-boss gave its
+  // worker: one tried again at once can be claimed again before the worker
+  // that had it is done with it.
+  const latest = new Map<string, Attempt>();
+  const attempts = new WeakMap<object, Attempt>();
   const traces = new Map<string, Trace | undefined>();
-  // The jobs that have failed, and may be queued again.
-  const failing = new Map<string, () => void>();
-  const over = (queue: string, ids: string[]) => {
-    for (const key of ids.map((id) => keyOf(queue, id))) {
-      failing.get(key)?.();
-      failing.delete(key);
-    }
-  };
-  const start = (queue: string, it: PgBossJob) => {
+  const start = (queue: string, it: PgBossJob, fetched = false) => {
     const key = keyOf(queue, it.id);
     const run = job(queue, it.id).started(traces.get(key));
     traces.delete(key);
-    running.set(key, [...(running.get(key) ?? []), { run, retries: it.retryCount ?? 0 }]);
-    return run;
+    const attempt: Attempt = { id: it.id, run, retries: it.retryCount ?? 0, fetched, over: false };
+    latest.set(key, attempt);
+    attempts.set(it, attempt);
+    return attempt;
   };
+  /** The attempts that a call to pg-boss names, by their jobs or ids. */
+  const attemptsOf = (queue: string, arg: unknown) =>
+    (Array.isArray(arg) ? arg : [arg]).flatMap((it: unknown) => {
+      const id = typeof it === "string" ? it : (it as PgBossJob)?.id;
+      const attempt = (typeof it === "object" && it ? attempts.get(it) : undefined) ?? latest.get(keyOf(queue, id));
+      return attempt && !attempt.over ? [attempt] : [];
+    });
 
   /**
-   * Ends the runs of `ids`, once pg-boss has settled them: they may be queued
-   * again. Whoever calls this is work until it is done.
+   * Says what became of some attempts, as their jobs' rows have it, and what
+   * is queued since. One still active is left as it is. Whoever calls this is
+   * work until it is done.
    */
-  const settled = async (manager: Manager, queue: string, ids: string[]) => {
-    const runs = new Map<string, { run: Run; retries: number }>();
-    for (const id of ids) {
-      const its = running.get(keyOf(queue, id)) ?? [];
-      if (its[0]) runs.set(id, its[0]);
-      if (its.length > 1) running.set(keyOf(queue, id), its.slice(1));
-      else running.delete(keyOf(queue, id));
+  const settled = async (manager: Manager, queue: string, all: Attempt[]) => {
+    const its = new Map(all.filter((it) => !it.over).map((it) => [it.id, it]));
+    if (!its.size) return;
+    const rows = new Map((await byId(manager, queue, [...its.keys()])).map((row) => [row.id, row]));
+    const failed: Row[] = [];
+    for (const it of its.values()) {
+      const row = rows.get(it.id);
+      if (it.over || (row?.state === "active" && row.retries === it.retries)) continue;
+      it.over = true;
+      if (latest.get(keyOf(queue, it.id)) === it) latest.delete(keyOf(queue, it.id));
+      const again = row && (row.retries > it.retries || waiting(row));
+      if (row?.state === "failed" && !again) failed.push(row);
+      if (row?.state === "completed" && !again) it.run.finished();
+      else if (again || row?.state === "failed") it.run.failed(it.error ?? errorOf(row.output));
+      // Deleted or cancelled as it ran: it is as its handler left it.
+      else if (it.error !== undefined) it.run.failed(it.error);
+      else it.run.finished();
+      // Queued again only once it no longer runs. Another worker may have it
+      // by now.
+      it.run.end();
+      if (again) probe.trace.run(it.run.trace, () => queued(manager, row));
     }
-    if (!runs.size) return over(queue, ids);
-    await look(async () => {
-      const rows = await byId(manager, queue, [...runs.keys()]);
-      for (const row of rows) {
-        const { run, retries } = runs.get(row.id)!;
-        // Settled one by one, or by the handler, in a way not seen here.
-        if (row.state === "completed") run.finished();
-        else if (row.state !== "active" || row.retries > retries) run.failed(errorOf(row.output));
-        // Queued again only once it no longer runs. Another worker may have
-        // it by now.
-        run.end();
-        if (row.retries > retries || waiting(row)) probe.trace.run(run.trace, () => queued(manager, row));
-      }
-      const failed = rows.filter((row) => row.state === "failed").map((row) => row.id);
-      if (!failed.length) return;
-      // Where a job goes that has failed for good, if its queue says so.
-      const letters = await read(manager, "source_name = $1 AND source_id = ANY($2::uuid[])", [queue, failed]);
-      for (const letter of letters) probe.trace.run(runs.get(letter.source)?.run.trace, () => queued(manager, letter));
-    });
-    // A job deleted as soon as it was done has no row to say how it went.
-    for (const { run } of runs.values()) {
-      run.finished();
-      run.end();
+    if (!failed.length) return;
+    // Where a job goes that has failed for good, if its queue says so. One
+    // retried by hand can fail for good, and leave a letter, more than once.
+    const letters = await read(manager, "source_name = $1 AND source_id = ANY($2::uuid[])", [queue, failed.map((row) => row.id)]);
+    for (const row of failed) {
+      const letter = letters.find((letter) => letter.source === row.id && letter.sourceRetries === row.retries);
+      if (letter) probe.trace.run(its.get(row.id)!.run.trace, () => queued(manager, letter));
     }
-    over(queue, ids);
   };
 
   patch("work", (work) => (manager, name: string, ...args: unknown[]) => {
@@ -422,10 +470,16 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
     if (internal(name) || typeof handler !== "function") return work(manager, name, ...args);
     args[at] = async (jobs: PgBossJob[], ...rest: unknown[]) => {
       await reported(jobs.map((it) => keyOf(name, it.id)));
-      const found = jobs.map((it) => start(name, it).trace);
+      const its = jobs.map((it) => start(name, it));
+      const found = its.map((it) => it.run.trace);
       // Jobs handled together belong to one trace only if all of them do.
       const trace = found.every((it) => it?.trace_id === found[0]?.trace_id) ? found[0] : undefined;
-      return probe.asking.run("application", () => probe.trace.run(trace, () => handler(jobs, ...rest)));
+      try {
+        return await probe.asking.run("application", () => probe.trace.run(trace, () => handler(jobs, ...rest)));
+      } catch (e) {
+        for (const it of its) it.error = e;
+        throw e;
+      }
     };
     return work(manager, name, ...args);
   });
@@ -468,7 +522,13 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
           if (jobs.length) await look(() => caughtUp(manager));
           await onFetch.call(worker, jobs);
         } finally {
-          await settled(manager, name, idsOf(jobs));
+          const its = jobs.flatMap((it) => attempts.get(it) ?? []);
+          await look(() => settled(manager, name, its));
+          // One whose claim pg-boss could not settle is over here all the same.
+          for (const it of its) {
+            it.over = true;
+            it.run.end();
+          }
           end();
         }
       };
@@ -478,50 +538,51 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
 
   // An application that takes jobs off a queue itself, in a request say,
   // settles them itself too: what it does meanwhile is its own work.
-  const taken = new Set<string>();
   patch("fetch", (fetch) => async (manager, name: string, ...rest: unknown[]) => {
     const jobs = (await quietly(() => fetch(manager, name, ...rest))) as PgBossJob[] | null;
-    if (internal(name)) return jobs;
-    for (const it of jobs ?? []) {
-      start(name, it).end();
-      taken.add(keyOf(name, it.id));
-    }
+    if (internal(name) || !jobs?.length) return jobs;
+    await reported(jobs.map((it) => keyOf(name, it.id)));
+    for (const it of jobs) start(name, it, true).run.end();
     return jobs;
   });
   for (const method of ["complete", "fail"] as const) {
     patch(method, (settle) => async (manager, name: string, id: unknown, data: unknown, ...rest: unknown[]) => {
-      const ids = idsOf(id);
-      if (method === "fail") {
-        for (const id of ids) {
-          const key = keyOf(name, id);
-          const run = running.get(key)?.[0]?.run;
-          if (!run || failing.has(key)) continue;
-          // It may be queued again, and claimed, before this has looked.
-          const done = toReport([key], true);
-          const undo = probe.trace.run(run.trace, () => job(name, id).queuing());
-          failing.set(key, () => {
-            undo();
-            done();
-          });
-        }
-      }
-      let result: unknown;
-      try {
-        result = await quietly(() => settle(manager, name, id, data, ...rest));
-      } catch (e) {
-        over(name, ids);
-        throw e;
-      }
-      for (const id of ids) {
-        const run = running.get(keyOf(name, id))?.[0]?.run;
-        if (method === "complete") run?.finished();
-        else run?.failed(data instanceof Error ? data : errorOf(data));
-      }
-      const its = ids.filter((id) => taken.delete(keyOf(name, id)));
-      if (its.length) await settled(manager, name, its);
-      return result;
+      const run = () => settle(manager, name, id, data, ...rest);
+      if (internal(name)) return run();
+      const db = (rest.at(-1) as Options | undefined)?.db;
+      const its = attemptsOf(name, id);
+      const mine = new Set(its.map((it) => it.id));
+      const others = idsOf(id).filter((id) => !mine.has(id));
+      // A job can be settled without having run, too.
+      if (others.length) return change(manager, () => byId(manager, name, others, db), db, () => settling(manager, name, its, db, method, data, run));
+      return settling(manager, name, its, db, method, data, run);
     });
   }
+  const settling = async (manager: Manager, name: string, its: Attempt[], db: Database | undefined, method: string, data: unknown, run: () => unknown) => {
+    const failing = method === "fail" && its.length > 0;
+    // It may be queued again, and claimed, before this has looked. One that
+    // has failed in a transaction is that only once it ends, which can be
+    // after a handler that waits for another job.
+    const done = failing ? toReport(its.map((it) => keyOf(name, it.id)), !db) : () => {};
+    const undo = failing ? its.map((it) => probe.trace.run(it.run.trace, () => job(name, it.id).queuing())) : [];
+    const over = () => {
+      for (const back of undo) back();
+      done();
+    };
+    try {
+      if (failing) for (const it of its) it.error ??= data instanceof Error ? data : errorOf(data);
+      const result = await quietly(run);
+      // A worker's own completions are looked at together, once it is done.
+      if (failing || its.some((it) => it.fetched)) {
+        const then = () => settled(manager, name, its).finally(over);
+        await onceSeen(manager, db, then, over);
+      }
+      return result;
+    } catch (e) {
+      over();
+      throw e;
+    }
+  };
 
   // The trace, kept with the job as OpenTelemetry's context is.
   type Send = (operation: string, queue: string | null, count: unknown, fn: (carrier: Carrier) => unknown, ids: unknown) => unknown;

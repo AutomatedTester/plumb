@@ -12,7 +12,9 @@ export async function openQueue() {
   await boss.createQueue("undelivered");
   await boss.createQueue("receipt", { retryLimit: 1, retryDelay: 0, deadLetter: "undelivered" });
   await boss.createQueue("reminder", { retryLimit: 1, retryDelay: 600 });
-  await boss.createQueue("export");
+  await boss.createQueue("export", { retryLimit: 1, retryDelay: 60 });
+  await boss.createQueue("invoice", { retryLimit: 0 });
+  await boss.createQueue("apology");
   return boss;
 }
 

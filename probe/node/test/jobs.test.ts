@@ -12,7 +12,8 @@ const TRACE = parseTraceparent("00-a21624277586e6a45bcb144877366f07-fa0a615d3301
 
 function setup() {
   const records: Array<{ body: JobBody; trace: string | undefined }> = [];
-  const work = new Work(new Set(), () => {});
+  let changed = 0;
+  const work = new Work(new Set(), () => void changed++);
   const trace = new AsyncLocalStorage<Trace | undefined>();
   // A clock the test moves by hand, from 1000.
   const clock = { now: 1000, waiting: new Set<{ due: number; callback: () => void }>() };
@@ -31,7 +32,7 @@ function setup() {
   };
   const record = (body: JobBody, t: Trace | undefined) => void records.push({ body, trace: t?.trace_id });
   const job = jobs({ work, trace, record, date: () => clock.now, at });
-  return { records, work, trace, job, moveTo };
+  return { records, work, trace, job, moveTo, changes: () => changed };
 }
 
 const JOB = { kind: "job", queue: "jobs", job: "send-receipt", id: "7" } as const;
@@ -161,4 +162,12 @@ test("a cancelled job is no longer work, whether or not it was due", () => {
     { body: { ...JOB, phase: "cancelled" }, trace: TRACE.trace_id },
     { body: { ...JOB, id: "8", phase: "cancelled" }, trace: TRACE.trace_id },
   ]);
+});
+
+test("a job said to be queued once more is the same work", () => {
+  const { trace, job, changes } = setup();
+  trace.run(TRACE, () => job("jobs", "send-receipt", "7").queued());
+  const before = changes();
+  trace.run(TRACE, () => job("jobs", "send-receipt", "7").queued());
+  assert.equal(changes(), before);
 });

@@ -37,15 +37,16 @@ interface Part {
 }
 
 interface Shop {
+  database: string;
   web: Part;
   worker(): Promise<Part>;
   rows(sql: string): Promise<unknown[]>;
 }
 
-/** Starts the shop's web server, on a database of its own; its worker starts when asked. */
-async function shop(t: TestContext, seed = 7): Promise<Shop> {
-  const name = `shop${++shops}`;
-  postgres!.createDatabase(
+/** Starts the shop's web server, on a database of its own or of `other`; its worker starts when asked. */
+async function shop(t: TestContext, seed = 7, other?: Shop): Promise<Shop> {
+  const name = other?.database ?? `shop${++shops}`;
+  if (!other) postgres!.createDatabase(
     name,
     "CREATE TABLE orders (id serial PRIMARY KEY, email text NOT NULL, receipt_sent boolean NOT NULL DEFAULT false); CREATE TABLE undelivered (email text);",
   );
@@ -86,7 +87,7 @@ async function shop(t: TestContext, seed = 7): Promise<Shop> {
       await client.end();
     }
   };
-  return { web: await start("web.mjs"), worker: () => start("worker.mjs"), rows };
+  return { database: name, web: await start("web.mjs"), worker: () => start("worker.mjs"), rows };
 }
 
 const steps = (conn: Connection) => conn.records().filter((r) => r.body.kind === "job");
@@ -107,7 +108,7 @@ test("a job sent in a transaction is queued once that commits, and runs in its r
   const queued = await step(web.conn, "queued", "receipt");
   assert.deepEqual(queued.body, { kind: "job", phase: "queued", queue: "receipt", job: "receipt", id: job });
   assert.equal(queued.origin.trace_id, TRACE_ID);
-  const items = web.conn.lastWork()!.items;
+  const { items } = await web.conn.waitForWork((w) => w.items.length === 1 && w === web.conn.lastWork(), "the job alone to wait");
   assert.deepEqual(items, [{ kind: "job", id: `receipt ${job}`, detail: "receipt", queued: true, trace_id: TRACE_ID }]);
   assert.equal(web.conn.lastWork()!.next_due_ms, null, "pg-boss's own timers are not reported");
 
@@ -187,4 +188,67 @@ test("a job's id is the same for the same seed", async (t) => {
   const ids = [await send(one), await send(two), await send(other)];
   assert.equal(ids[0], ids[1]);
   assert.notEqual(ids[0], ids[2]);
+});
+
+test("a job that leaves its queue without running is waited for no more", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/reminders/regret", { email: "ada@example.com" });
+  await idle(web.conn);
+  assert.deepEqual(said(web.conn), []);
+  const { job } = await web.post("/reminders", { email: "ada@example.com", hours: 0 });
+  await web.post("/reminders/skip", { job });
+  await idle(web.conn);
+  assert.deepEqual(said(web.conn), ["queued reminder", "cancelled reminder"]);
+});
+
+test("a job that failed for good and is retried by hand leaves one more letter", async (t) => {
+  const { web, worker } = await shop(t);
+  const { job } = await web.post("/orders", { email: "bounces@example.com" });
+  const { conn } = await worker();
+  await step(conn, "finished", "undelivered");
+  await web.post("/receipts/retry", { job });
+  await step(conn, "finished", "undelivered", 1);
+  await idle(conn);
+  assert.equal(said(conn).filter((it) => it === "queued undelivered").length, 2);
+});
+
+test("a handler can fail its own job, and wait for another", async (t) => {
+  const { web, worker } = await shop(t);
+  await web.post("/invoices", { email: "ada@example.com" });
+  const { conn } = await worker();
+  await step(conn, "finished", "apology");
+  await idle(conn);
+  assert.deepEqual(said(conn), ["started invoice", "failed invoice", "queued apology", "started apology", "finished apology"]);
+});
+
+test("a fetched job that fails in a transaction is queued again once that commits", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/exports", {});
+  await web.post("/exports/abandon", {});
+  const again = await step(web.conn, "queued", "export", 1);
+  assert.equal(Math.round((Number(again.body.due_ms) - START) / 1000), 60);
+  assert.deepEqual(said(web.conn), ["queued export", "started export", "failed export", "queued export"]);
+  await idle(web.conn);
+});
+
+test("a service started again with the same seed loses no jobs", async (t) => {
+  const first = await shop(t);
+  const emails = ["a@example.com", "b@example.com"];
+  for (const _ of [1, 2]) await first.web.post("/newsletters", { emails });
+  const again = await shop(t, 7, first);
+  await again.web.post("/newsletters", { emails });
+  await again.web.post("/exports", {});
+  assert.deepEqual(await first.rows("SELECT name, count(*)::int FROM pgboss.job WHERE name IN ('receipt', 'export') GROUP BY 1 ORDER BY 1"), [
+    { name: "export", count: 1 },
+    { name: "receipt", count: 6 },
+  ]);
+  assert.equal(new Set(steps(again.web.conn).map((r) => r.body.id)).size, 3);
+});
+
+test("many jobs sent together cost one report of the work", async (t) => {
+  const { web } = await shop(t);
+  const before = web.conn.messages.filter((m) => m.type === "work").length;
+  await web.post("/newsletters", { emails: Array.from({ length: 1000 }, (_, i) => `reader${i}@example.com`) });
+  assert.equal(said(web.conn).length, 1000);
+  assert.ok(web.conn.messages.filter((m) => m.type === "work").length - before < 20);
 });
