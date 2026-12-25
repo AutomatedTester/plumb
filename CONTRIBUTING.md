@@ -42,16 +42,19 @@ Or let Spul do it, as CI does: build `spul` with cargo (CI builds it with
 SPUL_BIN=$PWD/target/debug/spul ./target/debug/spul ci
 ```
 
-`spul ci` builds every Cargo, npm and Python target, runs every test (an npm
+`spul ci` builds every Cargo, npm, Python and Ruby target, runs every test (an npm
 package is built again before its own), then runs the static checks: `cargo
-fmt --check`, clippy with warnings denied, doctests (nextest skips them), each npm package's `typecheck` script and
+fmt --check`, clippy with warnings denied, doctests (nextest skips them), each npm package's `typecheck` script a parse of each Ruby project's files and
 `python -m compileall` over each Python project. A Python project is any
 directory whose `pyproject.toml` has a `[project]` table; Spul builds it
 the way Python projects are built, with no `package.json`: a virtual
 environment at `.venv` in the project (`SPUL_PYTHON` picks the interpreter
 that creates it), `pip install -e '.[test]'` (only the requirements, for a
 project with no `[build-system]`), and its tests run with pytest, which is
-installed there when the project does not require it. `spul test`
+installed there when the project does not require it. A Ruby project is any
+directory with a `Gemfile`: `bundle install` builds it (`SPUL_RUBY` picks the
+interpreter), and its Minitest tests and RSpec examples run with its own
+command, such as `bin/rails test:all`, `rake test` or `rspec`. `spul test`
 runs them too, except with `--affected`, or with a `--filter` that names what
 to keep.
 
@@ -97,7 +100,7 @@ are of no one target (`cargo fmt`, clippy and the doctests), so `spul ci
 on, by the build graph. A filter that keeps no target is a tool error.
 
 A run is recorded as a timeline under `target/spul/timelines`. With
-`SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command
+`SPUL_TIMINGS=1` it also logs how long each cargo, npm, Python and Ruby command
 took, as CI does. `SPUL_TIMINGS_FILE=<file>` keeps those times, and those of
 each call a daemon answers with its browser round trips, as lines of JSON
 (`crates/spul-build/src/timing.rs`), and `spul timings <file>` says from them
