@@ -2,6 +2,7 @@
 
 require_relative "constants"
 require_relative "trace"
+require_relative "work"
 
 module SpulProbe
   # What the probe sees of the service's HTTP traffic: each request Puma
@@ -17,19 +18,16 @@ module SpulProbe
         @method = env["REQUEST_METHOD"].to_s
         @path = path_of(env)
         @status = nil
-        probe = Service.current
-        @began = probe.now
-        @finish = probe.work.add("request", "#{@method} #{@path}", trace_id: @trace&.trace_id)
-        probe.record({ kind: "request", phase: "received", method: @method, path: @path }, @trace)
       end
 
       def serve(&)
-        thread = Thread.current
-        thread[KEY] = self
+        Work.uninterrupted { received }
         Trace.in(@trace, &)
       ensure
-        thread[KEY] = nil
-        answered
+        Work.uninterrupted do
+          Thread.current[KEY] = nil
+          answered
+        end
       end
 
       # Puma is about to send this answer. A stream of events is answered
@@ -41,6 +39,14 @@ module SpulProbe
       end
 
       private
+
+      def received
+        Thread.current[KEY] = self
+        probe = Service.current
+        @began = probe.now
+        @finish = probe.work.add("request", "#{@method} #{@path}", trace_id: @trace&.trace_id)
+        probe.record({ kind: "request", phase: "received", method: @method, path: @path }, @trace)
+      end
 
       # A request whose connection the application took over, or whose client
       # went away, has no status, and is not recorded as answered.
@@ -87,15 +93,14 @@ module SpulProbe
         return super unless started? && Service.current&.connected?
 
         trace = Trace.current
-        request["traceparent"] = trace.header if trace && !request.key?("traceparent")
+        ours = trace && !request.key?("traceparent")
+        request["traceparent"] = trace.header if ours
         host = address.include?(":") ? "[#{address}]" : address
         url = "http#{"s" if use_ssl?}://#{host}:#{port}#{request.path}"
-        finish = Service.current.work.add("message", "#{request.method} #{url}", trace_id: trace&.trace_id)
-        begin
-          super
-        ensure
-          finish.call
-        end
+        Service.current.work.during("message", "#{request.method} #{url}", trace_id: trace&.trace_id) { super }
+      ensure
+        # The application may send the same request again, in another trace.
+        request.delete("traceparent") if ours
       end
     end
 

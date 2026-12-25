@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "trace"
+require_relative "work"
 
 module SpulProbe
   # The jobs this process has queued and runs. A job is work from when it is
@@ -26,16 +27,7 @@ module SpulProbe
 
     # Queued to run now, or not before `at`, in milliseconds since 1970. It
     # is no work until then.
-    def queued(job, at: nil)
-      trace = Trace.current
-      if at && at > @probe.wall
-        # Nobody moves a real clock on to it.
-        @probe.clock&.at(at) { wait(job, trace) }
-      elsif again?(job) || !@lock.synchronize { @running.key?(job.key) }
-        wait(job, trace)
-      end
-      record(job, "queued", trace)
-    end
+    def queued(job, at: nil) = Work.uninterrupted { note_queued(job, at) }
 
     # Notes what went wrong in the job with this id, if it is the one the
     # calling thread runs.
@@ -47,6 +39,34 @@ module SpulProbe
     # Runs the job in the trace it was queued in: `trace`, where the queue
     # carried it, or the one kept here.
     def run(job, trace: nil)
+      run = Run.new(job)
+      finish = nil
+      Work.uninterrupted { finish, trace = started(job, trace) }
+      Trace.in(trace) { running(run) { yield } }
+    rescue Exception => e
+      run.error = e
+      raise
+    ensure
+      Work.uninterrupted { ended(job, run.error, trace, finish) } if finish
+    end
+
+    private
+
+    def note_queued(job, at)
+      trace = Trace.current
+      # Less than a millisecond away is now: what the queue was given as the
+      # time now comes back rounded up.
+      if at && at - @probe.wall >= 1
+        # Nobody moves a real clock on to it.
+        @probe.clock&.at(at) { wait(job, trace) }
+      elsif again?(job) || !@lock.synchronize { @running.key?(job.key) }
+        wait(job, trace)
+      end
+      record(job, "queued", trace)
+    end
+
+    # Returns what ends the job's work, and the trace it runs in.
+    def started(job, trace)
       waiting = @lock.synchronize do
         @running[job.key] += 1
         @waiting.delete(job.key)
@@ -57,20 +77,19 @@ module SpulProbe
       finish = add(job, trace)
       waiting&.first&.call
       record(job, "started", trace)
-      run = Run.new(job)
-      result = Trace.in(trace) { running(run) { yield } }
-      ended(run, trace)
-      result
-    rescue Exception => e
-      run.error = e
-      ended(run, trace)
-      raise
-    ensure
-      @lock.synchronize { @running.delete(job.key) if (@running[job.key] -= 1) < 1 }
-      finish&.call
+      [finish, trace]
     end
 
-    private
+    def ended(job, error, trace, finish)
+      if error
+        record(job, "failed", trace, error: error.message.to_s.empty? ? error.class.name : error.message.to_s)
+      else
+        record(job, "finished", trace)
+      end
+    ensure
+      @lock.synchronize { @running.delete(job.key) if (@running[job.key] -= 1) < 1 }
+      finish.call
+    end
 
     # Waiting to run. A worker may have claimed a job before the application
     # says that it is queued: then it does not wait. But one that its own run
@@ -90,13 +109,6 @@ module SpulProbe
       yield
     ensure
       thread[RUNNING] = before
-    end
-
-    def ended(run, trace)
-      error = run.error
-      return record(run.job, "finished", trace) unless error
-
-      record(run.job, "failed", trace, error: error.message.to_s.empty? ? error.class.name : error.message.to_s)
     end
 
     def add(job, trace, **rest)

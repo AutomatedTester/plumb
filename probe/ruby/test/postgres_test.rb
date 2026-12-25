@@ -49,6 +49,20 @@ class PostgresTest < Minitest::Test
     assert_equal ["PG::UndefinedColumn\n", []], [out, seen]
   end
 
+  def test_a_query_that_is_interrupted_is_over
+    out, = queries(<<~RUBY)
+      require "timeout"
+      # On a connection that is not in the middle of an answer after it.
+      30.times do
+        Timeout.timeout(0.01) { loop { db.exec("SELECT 1") } }
+      rescue Timeout::Error, PG::Error
+        db.reset
+      end
+      puts "done"
+    RUBY
+    assert_equal "done\n", out
+  end
+
   def test_active_records_own_queries_are_left_out
     out, seen = queries(<<~RUBY)
       db.exec("CREATE TABLE IF NOT EXISTS mugs (id serial PRIMARY KEY, name text)")

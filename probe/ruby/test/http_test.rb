@@ -82,9 +82,14 @@ class HttpTest < Minitest::Test
     end
     url = "http://127.0.0.1:#{echo.addr[1]}/x"
     app = <<~RUBY
-      lambda do |env|
+      require("concurrent") && ($pool = Concurrent::FixedThreadPool.new(1)) && ($kept = Net::HTTP::Get.new("/x")) && lambda do |env|
         url = URI("#{url}")
-        if env["PATH_INFO"] == "/own"
+        case env["PATH_INFO"]
+        when "/pool"
+          $pool.post { Net::HTTP.get(url) }
+        when "/kept"
+          Net::HTTP.start(url.host, url.port) { |http| http.request($kept) }
+        when "/own"
           Net::HTTP.get(url, { "traceparent" => "mine" })
         else
           Thread.new { Net::HTTP.get(url) }.join
@@ -98,6 +103,17 @@ class HttpTest < Minitest::Test
       assert_equal TRACE, Timeout.timeout(5) { seen.pop }
       message = peer.wait_for("call") { |m| m["items"]&.any? { |i| i["kind"] == "message" } }
       assert_includes message["items"], { "kind" => "message", "id" => "GET #{url}", "trace_id" => ID }
+      # A thread that a pool keeps is in the trace of each task it is given.
+      other = TRACE.tr("a", "b")
+      { TRACE => TRACE, other => other, "none" => nil }.each do |sent, expected|
+        get(port, "/pool", { "traceparent" => sent })
+        expected ? assert_equal(expected, Timeout.timeout(5) { seen.pop }) : assert_nil(Timeout.timeout(5) { seen.pop })
+      end
+      # The same request object, sent once in each trace.
+      [TRACE, other].each do |sent|
+        get(port, "/kept", { "traceparent" => sent })
+        assert_equal sent, Timeout.timeout(5) { seen.pop }
+      end
       get(port, "/own")
       assert_equal "mine", Timeout.timeout(5) { seen.pop }
       daemon.go_on
