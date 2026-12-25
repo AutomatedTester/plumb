@@ -2134,6 +2134,17 @@ mod tests {
         assert!(!is_driven_browser("/bin/sleep\0forever"));
     }
 
+    /// A client's arguments with those of a BiDi session of [`options`].
+    fn with_spuls(args: &[&str]) -> Vec<String> {
+        let mut all = args.to_vec();
+        all.extend(["--headless=new", "--disable-renderer-backgrounding"]);
+        if cfg!(windows) {
+            all.push("--remote-debugging-pipe");
+        }
+        all.push("--no-sandbox");
+        all.into_iter().map(str::to_owned).collect()
+    }
+
     #[test]
     fn spul_settings_join_the_callers_chrome_options() {
         let mut caps = json!({"alwaysMatch": {"goog:chromeOptions": {"args": ["--lang=fr"]}}});
@@ -2141,7 +2152,7 @@ mod tests {
         assert_eq!(
             caps,
             json!({"alwaysMatch": {"goog:chromeOptions": {
-                "args": ["--lang=fr", "--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"],
+                "args": with_spuls(&["--lang=fr"]),
                 "binary": "/opt/chrome"
             }}})
         );
@@ -2161,12 +2172,27 @@ mod tests {
         );
         assert_eq!(
             caps["firstMatch"][0]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]}),
+            json!({"binary": "/opt/chrome", "args": with_spuls(&[])}),
             "Spul's configured Chrome wins over a client's binary"
         );
         assert_eq!(
             caps["firstMatch"][1]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]})
+            json!({"binary": "/opt/chrome", "args": with_spuls(&[])})
+        );
+    }
+
+    /// Its answer tells the client where Chrome's port is, which tools use.
+    #[test]
+    fn a_classic_session_keeps_chromes_port() {
+        let mut caps = json!({});
+        options().apply_for_driver(&mut caps);
+        assert_eq!(
+            caps["alwaysMatch"]["goog:chromeOptions"]["args"],
+            json!([
+                "--headless=new",
+                "--disable-renderer-backgrounding",
+                "--no-sandbox"
+            ])
         );
     }
 
