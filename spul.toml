@@ -128,7 +128,7 @@ env = [
 [build.targets."npm:@spul/probe-conformance"]
 inputs = ["probe/ruby"]
 deps = ["py:spul-probe", "npm:@spul/sample-express", "npm:@spul/sample-nest", "py:sample-flask"]
-env = ["SPUL_RUBY", "SPUL_REQUIRE_RUBY"]
+env = ["SPUL_RUBY", "SPUL_REQUIRE_RUBY", "SPUL_REDIS_SERVER", "SPUL_REQUIRE_REDIS"]
 
 # Its test measures the spul binary, with a browser too where there is one, and
 # runs the outcome badge's tests with it.
