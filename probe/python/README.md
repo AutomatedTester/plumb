@@ -93,13 +93,15 @@ arguments. A task with a `run_after` is work only from then; until it is due,
 it is one of the service's timers. The worker's own polling is not recorded.
 
 Not yet: other ASGI and WSGI servers (hypercorn, daphne, uWSGI), asyncpg's
-`executemany`, cursors and `copy_*`, psycopg's server-side cursors, `stream`
-and `copy`, and psycopg 2.
+`executemany`, cursors and `copy_*`, psycopg's server-side cursors,
+pipelines the application opens, `stream` and `copy`, and psycopg 2.
 
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp, asyncpg, django-tasks-db, httpx, psycopg, and the web servers), which its tests use:
+(aiohttp, asyncpg, django-tasks-db, httpx, psycopg, and the web servers),
+which its tests use (those of `test_postgres.py` also need a Postgres server's programs,
+and a user other than root):
 
 ```sh
 python3 -m venv .venv
