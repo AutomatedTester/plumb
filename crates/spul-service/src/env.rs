@@ -2,7 +2,8 @@
 //! "What Spul sets in a service"): the service's own `env`, then `PORT`,
 //! `DATABASE_URL`, a `SPUL_SERVICE_<NAME>_URL` for each other service,
 //! and, for a service with a probe, the probe's variables and the
-//! `NODE_OPTIONS` or `PYTHONPATH` that load it.
+//! `NODE_OPTIONS` or `PYTHONPATH` that load it. Its workers get the same,
+//! less `PORT`, each with a token of its own.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use spul_protocol::services::Runtime;
 use spul_protocol::tool::{ToolError, ToolResult};
 
-use crate::plan::Planned;
+use crate::plan::{Member, Planned};
 use crate::token::TokenKey;
 
 /// A name as it appears in an environment variable: upper-cased, with `-`
@@ -31,7 +32,7 @@ pub fn env_name(name: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Probes {
     pub load: ProbeLoad,
-    /// Signs each service's token.
+    /// Signs the token of each service and worker.
     pub key: TokenKey,
     /// The session the tokens are for.
     pub session: String,
@@ -83,9 +84,25 @@ impl Environment {
     /// environment (less what [`crate::run::start`] removes from it). A
     /// database with no URL here is a tool error.
     pub fn for_service(&self, planned: &Planned) -> ToolResult<BTreeMap<String, String>> {
+        let mut vars = self.shared(planned, &Member::start(&planned.name))?;
+        vars.insert("PORT".into(), planned.service.port.to_string());
+        Ok(vars)
+    }
+
+    /// The variables to set in `planned`'s worker of this place, which
+    /// listens on nothing.
+    pub fn for_worker(
+        &self,
+        planned: &Planned,
+        worker: usize,
+    ) -> ToolResult<BTreeMap<String, String>> {
+        self.shared(planned, &Member::worker(&planned.name, worker))
+    }
+
+    /// What everything `planned` runs is given, with `member`'s token.
+    fn shared(&self, planned: &Planned, member: &Member) -> ToolResult<BTreeMap<String, String>> {
         let service = &planned.service;
         let mut vars: BTreeMap<String, String> = service.env.clone().unwrap_or_default();
-        vars.insert("PORT".into(), service.port.to_string());
         for db in service.databases() {
             let url = self.database_urls.get(db).ok_or_else(|| {
                 ToolError::Internal(format!(
@@ -102,7 +119,7 @@ impl Environment {
         }
         if let (true, Some(Probes { load, key, session })) = (service.has_probe(), &self.probe) {
             vars.insert("SPUL_PROBE_URL".into(), load.url.clone());
-            vars.insert("SPUL_PROBE_TOKEN".into(), key.sign(session, &planned.name));
+            vars.insert("SPUL_PROBE_TOKEN".into(), key.sign(session, member));
             vars.insert("SPUL_SERVICE".into(), planned.name.clone());
             match service.runtime {
                 Runtime::Node => {
