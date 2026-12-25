@@ -30,7 +30,7 @@ use spul_timeline::{Query, Store, TimelineReader};
 /// A service of the standard library alone. The shop asks pricing for each
 /// quote; pricing's `/slow` answers a second later on its own clock.
 const APP: &str = r#"
-import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
+import asyncio, http.client, http.server, json, os, signal, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 # The first request would build this, which takes most of a second on
 # Windows. Spul cannot see a request that a thread has yet to send, so it
@@ -136,6 +136,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/databases":
             named = {k: v.rsplit("/", 1)[1] for k, v in os.environ.items() if k.endswith("DATABASE_URL")}
             return self.answer(200, named)
+        if self.path == "/orders":
+            # What a timer due in a second finds in its database.
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
+            ask = "SELECT extract(epoch FROM now())::float8"
+            ask = [os.environ["PSQL"], "-XAt", "-c", ask, os.environ["DATABASE_URL"]]
+            read = subprocess.run(ask, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            return self.answer(200, {"app": time.time(), "database": read.stdout.strip() or read.stderr})
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
             return self.answer(200, {})
@@ -722,6 +729,16 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
     }
 }
 
+/// Passes over a test, once it is clear that this machine cannot run
+/// Postgres.
+fn cannot_run_postgres(e: &Error) {
+    let cannot = ["no Postgres found", "run as root"];
+    let cannot = cannot.iter().any(|why| e.message.contains(why));
+    let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
+    assert!(cannot && !required, "{}", e.message);
+    eprintln!("skipped: {}", e.message);
+}
+
 #[tokio::test]
 async fn a_service_runs_on_the_databases_its_projects_command_built() {
     let dir = repo(
@@ -738,13 +755,7 @@ async fn a_service_runs_on_the_databases_its_projects_command_built() {
     for _ in 0..2 {
         let new = match call(&daemon, Method::SessionNew, test.clone()).await {
             Ok(new) => new,
-            Err(e) => {
-                let cannot = ["no Postgres found", "run as root"];
-                let cannot = cannot.iter().any(|why| e.message.contains(why));
-                let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
-                assert!(cannot && !required, "{}", e.message);
-                return eprintln!("skipped: {}", e.message);
-            }
+            Err(e) => return cannot_run_postgres(&e),
         };
         let session = json!({"session": new["session"]});
         let mut ask = json!({"service": "pricing", "method": "GET", "path": "/databases"});
@@ -898,6 +909,36 @@ async fn a_job_whose_worker_has_gone_is_not_waited_for() {
     }
     assert!(asked.elapsed() < Duration::from_secs(20), "waited in vain");
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_timer_finds_the_database_at_the_time_it_is_due() {
+    let bin = std::env::var_os("SPUL_POSTGRES_BIN").unwrap_or_default();
+    let psql = Path::new(&bin).join("psql");
+    let more = format!(
+        "database = \"prices\"\nenv = {{ PSQL = '{}' }}\n\n[databases.prices]\n\
+         engine = \"postgres\"\nmigrations = \"db\"",
+        psql.display()
+    );
+    let dir = repo(BOTH, &more);
+    std::fs::create_dir(dir.path().join("db")).unwrap();
+    let api = match start(dir.path()).await {
+        Ok(api) => api,
+        Err(e) => return cannot_run_postgres(&e),
+    };
+    let reply = api.send("pricing", "GET", "/orders").await;
+    assert_eq!(reply["outcome"], "pending", "{reply:#}");
+    let began = api.call(Method::ClockNow, json!({})).await.unwrap();
+    let due = began["wall_ms"].as_f64().unwrap() / 1000.0 + 1.0;
+    // Past the timer: the clock stops there on its way.
+    let further = json!({"ms": 5000});
+    api.call(Method::ClockAdvance, further).await.unwrap();
+    let answered = api.events(Stream::Network).pop().unwrap();
+    let blob = answered.body["response_body"].as_str().unwrap().into();
+    let answer = api.store.blob(&spul_timeline::Hash(blob)).unwrap();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer, json!({"app": due, "database": due.to_string()}));
+    api.end().await;
 }
 
 /// What pricing's worker does: tells the shop that it is up, then asks it

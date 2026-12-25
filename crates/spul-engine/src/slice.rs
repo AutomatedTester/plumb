@@ -52,7 +52,7 @@ use spul_service::{
     plan::{plan, Member, Planned},
     run::{start, start_worker, Running, READY_TIMEOUT, READY_TRACE_ID},
     token::TokenKey,
-    Databases, Postgres, Recipe,
+    DatabaseClock, Databases, Postgres, Recipe,
 };
 use spul_timeline::{RunOptions, Store, TimelineWriter};
 use spul_world::{
@@ -521,6 +521,8 @@ pub(crate) struct Live {
     /// What each service with a probe runs, every one of which loads it.
     probes: BTreeSet<Member>,
     postgres: Option<Postgres>,
+    /// What sets the time its databases read, unless time is real.
+    database_clock: tokio::sync::Mutex<Option<DatabaseClock>>,
     /// `None` when time is real.
     clock: Option<Arc<Position>>,
     seed: u32,
@@ -862,6 +864,10 @@ impl Live {
             clock.set(stop);
         }
         self.gate.set_now(stop);
+        // A timer that runs then finds its database there.
+        if let Some(databases) = self.database_clock.lock().await.as_mut() {
+            databases.set(stop).await?;
+        }
         let states = self.hub.advance(&self.session, stop).await?;
         let mut fired = self.combined(&states).0;
         if fired > 0 {
@@ -2192,6 +2198,15 @@ impl Prepared {
         )
         .await?;
 
+        // Before the services start, which may write to them as they do.
+        let database_clock = match (&postgres, &clock) {
+            (Some(postgres), Some(clock)) => {
+                let mut databases = postgres.clock(&recipes);
+                databases.set(clock.now()).await?;
+                Some(databases)
+            }
+            _ => None,
+        };
         let environment = Environment {
             databases: match &postgres {
                 Some(postgres) => recipes
@@ -2260,6 +2275,7 @@ impl Prepared {
             probed,
             probes,
             postgres,
+            database_clock: tokio::sync::Mutex::new(database_clock),
             clock,
             seed,
             started,
