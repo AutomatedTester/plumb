@@ -238,7 +238,11 @@ interface Delivery {
  * left out and a postcode that is not a full UK one. */
 function readDelivery(given: unknown): Delivery {
   const of = (typeof given === "object" && given !== null ? given : {}) as Record<string, unknown>;
-  const text = (field: string) => (typeof of[field] === "string" ? of[field].trim() : "");
+  // Postgres keeps no NUL and no half of a surrogate pair, and no address has one.
+  const text = (field: string) => {
+    const value = of[field];
+    return typeof value === "string" && value.isWellFormed() && !value.includes("\0") ? value.trim() : "";
+  };
   const delivery: Delivery = { name: text("name"), address: text("address"), town: text("town"), postcode: text("postcode").toUpperCase() };
   const postcode = /^([A-Z]{1,2}[0-9][A-Z0-9]?)\s*([0-9][A-Z]{2})$/.exec(delivery.postcode);
   if (postcode) delivery.postcode = `${postcode[1]} ${postcode[2]}`;
@@ -249,9 +253,9 @@ function readDelivery(given: unknown): Delivery {
 
 async function checkout(deps: Deps, id: string, body: unknown): Promise<Reply> {
   const { card: cardId, delivery: given } = (body ?? {}) as { card?: unknown; delivery?: unknown };
-  // The checkout's own web client does not ask where an order goes.
-  const delivery = given === undefined ? null : readDelivery(given);
   const placed = await withOpenCart(deps, id, async (db, cart) => {
+    // The checkout's own web client does not ask where an order goes.
+    const delivery = given === undefined ? null : readDelivery(given);
     // The items are read under the lock, so the order holds exactly the
     // lines the cart had when it was paid for.
     const items = await lines(db, cart.id);
