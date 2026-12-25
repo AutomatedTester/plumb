@@ -256,6 +256,11 @@ without a probe.
   process that runs the job reports it as an item without `queued` before it
   records `started`, and that one counts until it ends. A probe that only
   ever sees jobs run where they were queued can leave `queued` out.
+  A job waits on after the process that queued it has gone, as long as the
+  service has workers to run it. A probe records a job `queued` once the queue
+  has taken it, so one that a queue drops as a duplicate, and says so, is not
+  waited for. If a queue drops one in silence, settling waits for a job that
+  never starts, and `not_idle` names it.
 - Where the queue has room for it, the probe sends the trace along with the
   job, so the job runs in the trace it was queued in. A job scheduled for
   later is not work until it is due: `next_due_ms` counts it instead.
@@ -309,6 +314,9 @@ without a probe.
   timeouts still work.
   Anything else that reads time or schedules on it is reported as
   `escaped`. Under a real clock it takes nothing over and only reports.
+  A service and each of its workers get seeds of their own, made from the
+  world's seed and the worker's place in `workers`, so that two processes never
+  make the same random id.
 - A `reply` with `error` instead of `result` is a tool error, never a pass
   or a fail.
 
