@@ -14,7 +14,7 @@ A new probe adds an entry there and a fixture that answers the paths in
 other machines to Spul's proxy and refuses the rest. `test/outside.test.ts`
 then checks it, with a stand-in for the proxy (`src/outside.ts`).
 
-The aiohttp service runs in the Python probe's environment,
+The aiohttp, FastAPI and Django services run in the Python probe's environment,
 `probe/python/.venv` (see `probe/python/README.md`).
 
 It runs on the apps in `samples/` too, which are written with the frameworks

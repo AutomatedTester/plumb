@@ -76,7 +76,7 @@ export const python: ProbeUnderTest = {
 const interpreter = process.platform === "win32" ? "Scripts/python.exe" : "bin/python";
 const venvPython = fileURLToPath(new URL(`../../python/.venv/${interpreter}`, import.meta.url));
 if (!existsSync(venvPython)) {
-  throw new Error(`no ${venvPython}: make the environment the aiohttp service runs in with \`spul build py:spul-probe\`, or as probe/python/README.md says`);
+  throw new Error(`no ${venvPython}: make the environment the aiohttp, FastAPI and Django services run in with \`spul build py:spul-probe\`, or as probe/python/README.md says`);
 }
 
 export const pythonAiohttp: ProbeUnderTest = {
@@ -88,4 +88,24 @@ export const pythonAiohttp: ProbeUnderTest = {
   load: loadPython,
 };
 
-export const probes: ProbeUnderTest[] = [node, express, nest, python, pythonAiohttp];
+/** The Python probe in a FastAPI service on uvicorn, in the same environment. */
+export const pythonFastapi: ProbeUnderTest = {
+  name: "python (FastAPI)",
+  runtime: "python",
+  queries: true,
+  outside: false,
+  start: [venvPython, fileURLToPath(new URL("python-fastapi/app.py", fixtures))],
+  load: loadPython,
+};
+
+/** The Python probe in a Django service behind waitress, in the same environment. */
+export const pythonDjango: ProbeUnderTest = {
+  name: "python (Django)",
+  runtime: "python",
+  queries: true,
+  outside: false,
+  start: [venvPython, fileURLToPath(new URL("python-django/app.py", fixtures))],
+  load: loadPython,
+};
+
+export const probes: ProbeUnderTest[] = [node, express, nest, python, pythonAiohttp, pythonFastapi, pythonDjango];
