@@ -505,8 +505,8 @@ env = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]
 # The shared suite runs on its production build, with its jobs in a process
 # of their own and Postmark answered here.
 [build.targets."npm:@spul/shop-rails"]
-inputs = ["e2e/src", "examples/shop/suite"]
-deps = ["cargo:spul", "rb:shop-rails", "npm:@spul/client", "rb:spul_probe"]
+inputs = ["probe/ruby/lib", "e2e/src", "examples/shop/suite"]
+deps = ["cargo:spul", "rb:shop-rails", "npm:@spul/client"]
 world = true
 env = [
   "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES",
