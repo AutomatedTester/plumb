@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spul_build::{ruby::Ruby, BuildAdapter};
 use spul_protocol::protocol::{ItemOutcome, RunItem};
@@ -25,6 +26,25 @@ fn project(root: &Path, dir: &str, gems: &str) {
         &format!("{dir}/.bundle/config"),
         "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
     );
+}
+
+/// Held while Bundler may install. All of a user's Bundlers keep the list of
+/// gems in one file, and on Windows none can replace it while another reads
+/// it: it says that it cannot write there.
+fn installing() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The adapter on the projects in `root`, with their gems installed.
+fn installed(root: &Path) -> Ruby {
+    let ruby = Ruby::new(root);
+    let names: Vec<_> = ruby.targets().unwrap().into_iter().map(|t| t.id).collect();
+    let _one = installing();
+    for item in ruby.build(&names).unwrap() {
+        assert_eq!(item.outcome, ItemOutcome::Pass, "{item:?}");
+    }
+    ruby
 }
 
 fn read(items: &[RunItem]) -> Vec<(&str, ItemOutcome, &str)> {
@@ -77,7 +97,7 @@ fn each_minitest_test_is_an_item() {
                 let rakefile = "require \"minitest/test_task\"\nMinitest::TestTask.create\n";
                 write(t.path(), "cart/Rakefile", rakefile);
             }
-            let ruby = Ruby::new(t.path());
+            let ruby = installed(t.path());
             let targets = ["rb:cart".to_string()];
             let items = ruby
                 .test_hashed_nodes(&[&targets], &["abc"])
@@ -123,7 +143,7 @@ RSpec.describe "Cart" do
 end
 "#,
     );
-    let ruby = Ruby::new(t.path());
+    let ruby = installed(t.path());
     let items = ruby.test(&["rb:cart".into()]).unwrap();
     use ItemOutcome::*;
     assert_eq!(
@@ -162,6 +182,7 @@ fn a_build_installs_what_is_missing_and_leaves_the_hash_alone() {
     project(t.path(), "cart", "gem \"rake\"\n");
     write(t.path(), "cart/lib/cart.rb", "");
     let ruby = Ruby::new(t.path());
+    let _one = installing();
     let targets = ["rb:cart".to_string()];
     let built = ruby.build(&targets).unwrap();
     assert_eq!(built[0].outcome, ItemOutcome::Pass, "{built:?}");
@@ -180,6 +201,7 @@ fn a_failed_install_fails_the_build_and_the_tests() {
     project(t.path(), "cart", "gem \"spul-no-such-gem-anywhere\"\n");
     write(t.path(), "cart/test/cart_test.rb", CART_TEST);
     let ruby = Ruby::new(t.path());
+    let _one = installing();
     let built = ruby.build(&["rb:cart".into()]).unwrap();
     assert_eq!(built[0].outcome, ItemOutcome::Fail);
     let why = built[0].reason.as_deref().unwrap();
@@ -218,7 +240,7 @@ fn a_rails_application_without_its_test_database_gets_one() {
         "shop/test/cart_test.rb",
         "class CartTest < Minitest::Test\n  def test_adds = assert_equal(2, 1 + 1)\nend\n",
     );
-    let ruby = Ruby::new(t.path());
+    let ruby = installed(t.path());
     for _ in 0..2 {
         let items = ruby.test(&["rb:shop".into()]).unwrap();
         let expected = [("shop::CartTest#test_adds", ItemOutcome::Pass, "")];
@@ -248,7 +270,7 @@ raise ActiveRecord::NoDatabaseError, "Database not found: shop_test" unless File
 RSpec.describe("Cart") { it("adds") { expect(1 + 1).to eq 2 } }
 "#,
     );
-    let ruby = Ruby::new(t.path());
+    let ruby = installed(t.path());
     let items = ruby.test(&["rb:shop".into()]).unwrap();
     let expected = [("shop::Cart adds", ItemOutcome::Pass, "")];
     assert_eq!(read(&items), expected);
@@ -265,7 +287,7 @@ RSpec.describe("Cart") { it("adds") { expect(1 + 1).to eq 2 } }
 fn a_framework_spul_cannot_read_says_how_it_went() {
     let t = tempfile::tempdir().unwrap();
     project(t.path(), "cart", "");
-    let ruby = Ruby::new(t.path());
+    let ruby = installed(t.path());
     for (code, outcome) in [(0, ItemOutcome::Pass), (3, ItemOutcome::Fail)] {
         write(
             t.path(),
@@ -288,7 +310,7 @@ fn tests_that_stop_half_way_fail() {
     let test = "require \"minitest/autorun\"\nclass T < Minitest::Test\n  \
                 def test_a = exit!(0)\nend\n";
     write(t.path(), "a/test/a_test.rb", test);
-    let ruby = Ruby::new(t.path());
+    let ruby = installed(t.path());
     let ended = "its tests ended before all of them had run, as `exit` in one does";
     let target = ("rb:a", ItemOutcome::Fail, ended);
     assert_eq!(read(&ruby.test(&["rb:a".into()]).unwrap()), [target]);
@@ -312,7 +334,7 @@ fn a_test_command_that_runs_no_tests_is_no_pass() {
     project(t.path(), "a", "gem \"minitest\"\ngem \"rake\"\n");
     write(t.path(), "a/Rakefile", "task(:test) { }\n");
     write(t.path(), "a/test/a_test.rb", CART_TEST);
-    let items = Ruby::new(t.path()).test(&["rb:a".into()]).unwrap();
+    let items = installed(t.path()).test(&["rb:a".into()]).unwrap();
     let why = "its test command ran no tests that Spul could see";
     assert_eq!(read(&items), [("rb:a", ItemOutcome::ToolError, why)]);
 }
@@ -339,7 +361,7 @@ class OuterTest < Minitest::Test
 end
 "#,
     );
-    let items = Ruby::new(t.path()).test(&["rb:a".into()]).unwrap();
+    let items = installed(t.path()).test(&["rb:a".into()]).unwrap();
     assert_eq!(
         read(&items),
         [
