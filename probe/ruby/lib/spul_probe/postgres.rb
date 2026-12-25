@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "constants"
+require_relative "wrapping"
 require_relative "trace"
 
 module SpulProbe
@@ -77,7 +78,7 @@ module SpulProbe
     module Picking
       def async_api=(...)
         super
-        prepend(Connection) unless include?(Connection)
+        Wrapping.wrap(self, Connection) unless include?(Connection)
       end
     end
 
@@ -112,7 +113,7 @@ module SpulProbe
 
     def self.install
       Constants.on("PG::Connection") { |connection| connection.singleton_class.prepend(Picking) }
-      Constants.on("ActiveRecord::ConnectionAdapters::AbstractAdapter") { |adapter| adapter.prepend(Schema) }
+      Constants.on("ActiveRecord::ConnectionAdapters::AbstractAdapter") { |adapter| Wrapping.wrap(adapter, Schema) }
     end
   end
 end
