@@ -26,10 +26,13 @@ sys.path.insert(0, %r)
 from spul_probe import _outside
 
 blocked = []
+escaped = []
 
 class Probe:
     def blocked(self, host, port):
         blocked.append([host, port])
+    def escaped(self, api, detail=None):
+        escaped.append(api)
 
 _outside.instrument(Probe(), os.environ)
 URL = os.environ.get("URL")
@@ -170,6 +173,34 @@ CLIENTS = {
             client.get(URL)
     """,
     "httpx with a proxy of its own": "import httpx; httpx.get(URL, proxy='http://proxy.shop.test:3128')",
+    "urllib with a proxy of its own": """
+        import urllib.request
+        ours = "http://proxy.shop.test:3128"
+        urllib.request.build_opener(urllib.request.ProxyHandler({"http": ours, "https": ours})).open(URL).read()
+    """,
+    "requests with a proxy of its own that speaks TLS": """
+        import requests
+        ours = "https://proxy.shop.test:3128"
+        requests.get(URL, proxies={"http": ours, "https": ours})
+    """,
+    "httpx with a proxy of its own that speaks TLS": """
+        import httpx
+        httpx.get(URL, proxy=httpx.Proxy("https://proxy.shop.test:3128", ssl_context=ssl.create_default_context()))
+    """,
+    "httpcore with a proxy of its own": """
+        import httpcore
+        httpcore.ConnectionPool(proxy=httpcore.Proxy("http://proxy.shop.test:3128")).request("GET", URL)
+    """,
+    "requests on gevent": """
+        from gevent import monkey; monkey.patch_all()
+        import requests
+        requests.get(URL, verify=os.environ["THEIRS"])
+    """,
+    "requests on eventlet": """
+        import eventlet; eventlet.monkey_patch()
+        import requests
+        requests.get(URL, verify=os.environ["THEIRS"])
+    """,
     "httpx, async": """
         import httpx
         async def main():
@@ -206,8 +237,9 @@ CLIENTS = {
 @pytest.mark.parametrize("url", ["https://api.shop.test/a", "http://api.shop.test:8025/a"])
 @pytest.mark.parametrize("client", CLIENTS)
 def test_a_client_asks_the_proxy(client, url, proxy):
-    if "uvloop" in client:
-        pytest.importorskip("uvloop")
+    for library in ("uvloop", "gevent", "eventlet"):
+        if library in client:
+            pytest.importorskip(library)
     blocked = run(textwrap.dedent(CLIENTS[client]) + "\nprint(json.dumps(blocked))", {**proxy.env(), "URL": url})
     assert (proxy.asked, blocked) == (["GET " + url], [])
 
@@ -217,13 +249,13 @@ def test_stripe_which_brings_its_own_certificates_asks_the_proxy(proxy):
         """
         import stripe
         try:
-            stripe.StripeClient("sk_test_1", max_network_retries=0).v1.balance.retrieve()
+            stripe.StripeClient("sk_test_1", max_network_retries=0, base_addresses={"api": "https://api.pay.test"}).v1.balance.retrieve()
         finally:
             print(json.dumps(blocked))
         """,
         proxy.env(),
     )
-    assert (proxy.asked, blocked) == (["GET https://api.stripe.com/v1/balance"], [])
+    assert (proxy.asked, blocked) == (["GET https://api.pay.test/v1/balance"], [])
 
 
 ATTEMPT = """
@@ -252,9 +284,14 @@ def refusal(at):
     return "Spul refused a connection to %s:%d: a test reaches other machines only by HTTP, which its world answers" % tuple(at)
 
 
-def test_any_other_connection_is_refused_each_time(proxy):
+@pytest.mark.parametrize("sockets", ["", "gevent", "eventlet"])
+def test_any_other_connection_is_refused_each_time(sockets, proxy):
+    if sockets:
+        pytest.importorskip(sockets)
+    patch = {"gevent": "from gevent import monkey; monkey.patch_all()", "eventlet": "import eventlet; eventlet.monkey_patch()"}
     said, blocked = run(
-        ATTEMPT
+        patch.get(sockets, "")
+        + ATTEMPT
         + """
 import smtplib
 attempt(lambda: socket.create_connection(("smtp.shop.test", 587)))
@@ -338,6 +375,27 @@ print(json.dumps([said, blocked]))
     assert (said, blocked) == (["connected"] * 4, [])
 
 
+def test_a_name_looked_up_by_itself_is_not_refused(proxy):
+    said = run(
+        """
+        for look in (
+            lambda: socket.getaddrinfo("api.shop.invalid", None),
+            lambda: socket.gethostbyname("api.shop.invalid"),
+            # Which only says whether it is an address.
+            lambda: socket.getaddrinfo("api.shop.invalid", 443, flags=socket.AI_NUMERICHOST),
+        ):
+            try:
+                look()
+            except socket.gaierror:
+                pass
+        socket.gethostbyname("localhost")
+        print(json.dumps([blocked, escaped]))
+        """,
+        proxy.env(),
+    )
+    assert said == [[], ["socket.getaddrinfo"] * 2]
+
+
 def test_whose_machine_a_host_is():
     hosts = ["", "LOCALHOST.", "a.localhost", "127.1.2.3", "[::1]", "::", "0.0.0.0", "::ffff:127.0.0.1", socket.gethostname()]
     away = ["localhost.shop.test", "192.0.2.1", "::ffff:192.0.2.1", "2001:db8::1", "fe80::1%nowhere"]
@@ -348,7 +406,7 @@ def test_whose_machine_a_host_is():
 def test_a_client_asks_this_machine_itself(proxy):
     blocked = run(
         """
-        import threading
+        import threading, urllib.request
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import aiohttp, httpx, requests, urllib3
         class Here(BaseHTTPRequestHandler):
@@ -358,15 +416,19 @@ def test_a_client_asks_this_machine_itself(proxy):
                 self.end_headers()
                 self.wfile.write(b"here")
             def log_message(self, *args): pass
-        server = HTTPServer(("127.0.0.1", 0), Here)
+        server = HTTPServer(("0.0.0.0", 0), Here)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        url = "http://localhost:%d/" % server.server_port
-        assert requests.get(url).text == httpx.get(url).text == "here"
-        assert urllib3.PoolManager().request("GET", url).data == b"here"
-        async def main():
-            async with aiohttp.ClientSession() as session, session.get(url) as answer:
+        async def ask(url, **settings):
+            async with aiohttp.ClientSession(**settings) as session, session.get(url) as answer:
                 assert await answer.text() == "here"
-        asyncio.run(main())
+        own = socket.gethostname()
+        for host in ("localhost", own, socket.gethostbyname(own)):
+            url = "http://%s:%d/" % (host, server.server_port)
+            assert requests.get(url).text == httpx.get(url).text == "here"
+            assert urllib.request.urlopen(url).read() == b"here"
+            assert urllib3.PoolManager().request("GET", url).data == b"here"
+            asyncio.run(ask(url))
+            asyncio.run(ask(url, trust_env=True))
         print(json.dumps(blocked))
         """,
         proxy.env(),
