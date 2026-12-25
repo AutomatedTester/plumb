@@ -469,12 +469,48 @@ function deepElementFromPoint(doc: Document, x: number, y: number): Element | nu
   return e;
 }
 
+const DRAWN = new Set([
+  "img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select", "progress", "meter",
+]);
+
+/**
+ * What an element paints of its own over what is behind it, text aside, as
+ * that leaves what is behind it readable: nothing, its `box` alone, so only
+ * where its client rects are, or `all`, for what may lie outside them or
+ * cannot be told. Hit-tests report a `::before` or `::after` as the element
+ * and nothing says where its box is, so one that paints counts as `all`.
+ */
+type Paint = "nothing" | "box" | "all";
+
+function paintOf(el: Element): Paint {
+  const t = tag(el);
+  if (DRAWN.has(t) || el instanceof el.ownerDocument.defaultView!.SVGElement) return "all";
+  // A custom element may paint in a closed shadow root.
+  if (t.includes("-") && !el.shadowRoot) return "all";
+  for (const pseudo of ["::before", "::after"]) {
+    const st = getComputedStyle(el, pseudo);
+    if (st.content === "none" || st.content === "normal" || st.opacity === "0") continue;
+    if (st.content.includes("url(") || drawsBox(st)) return "all";
+  }
+  return drawsBox(getComputedStyle(el)) ? "box" : "nothing";
+}
+
+function drawsBox(st: CSSStyleDeclaration): boolean {
+  // Computed colours are rgb(r, g, b), rgba(r, g, b, a) or color(... / a).
+  const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
+  if (!clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none") return true;
+  if (st.boxShadow.includes("inset")) return true;
+  // A thin border is a card's outline; a thick one can fill the box.
+  return [st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth].some((w) => parseFloat(w) > 4);
+}
+
 class Builder {
   private ids: WeakMap<Node, string>;
   private next: { n: number };
   private doc: Document;
   private focused: Element | null;
   private opacity = new Map<Element, boolean>();
+  private paint = new Map<Element, Paint>();
   /** Elements that are nodes of the snapshot; text under any other element belongs to its nearest one. */
   private nodes = new Set<Element>();
   emitted = new Map<Node, string>();
@@ -708,7 +744,7 @@ class Builder {
   /**
    * Rendered but not really visible: zero size, transparent, inert, placed
    * off the page, clipped away by an overflow container, or covered at every
-   * sample point. `boxes` are the element's client rects (several when
+   * sample point by something that paints. `boxes` are the element's client rects (several when
    * inline content wraps); `self` is what a hit-test must land in.
    */
   private hiddenAt(el: Element, boxes: DOMRect[], self: Node[]): boolean {
@@ -733,10 +769,53 @@ class Builder {
         inView = true;
         const hit = deepElementFromPoint(this.doc, x, y);
         if (self.some((s) => contains(s, hit))) return false;
+        // Most often the top layer paints, and looking no further is cheap.
+        if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc.elementsFromPoint(x, y), x, y, self)) return false;
       }
     }
     // Out of the viewport entirely: scrolling can bring it into view.
     return inView;
+  }
+
+  /**
+   * Whether `self` can be seen at a point through what lies over it there,
+   * such as a link stretched over its card, or an empty layer that catches
+   * clicks. Undefined when `there`, topmost first, has nothing that settles it.
+   */
+  private showsThrough(there: Element[], x: number, y: number, self: Node[], within: ShadowRoot[] = []): boolean | undefined {
+    // What each shadow root has at the point and has not been looked at.
+    const inside = new Map<ShadowRoot, Element[]>();
+    for (const [i, e] of there.entries()) {
+      const shadow = e.shadowRoot;
+      if (shadow && !within.includes(shadow)) {
+        let left = inside.get(shadow);
+        if (!left) inside.set(shadow, (left = shadow.elementsFromPoint(x, y)));
+        // No standard says what a shadow root's list has (w3c/csswg-drafts
+        // issue 556). In Chrome it is all there is at the point, what is
+        // slotted and what is around the host too. In Firefox it is what is in
+        // the root alone, and the host stands in the outer list for each run
+        // of that between what is slotted. How long a run is cannot be told:
+        // each is taken to be one element and the last the rest, since what a
+        // card draws most often lies under what is slotted in it.
+        const more = left.every((l) => l.getRootNode() === shadow) && there.includes(e, i + 1);
+        const run = left.splice(0, more ? 1 : left.length);
+        const inner = this.showsThrough(run, x, y, self, [...within, shadow]);
+        if (inner !== undefined) return inner;
+        // The host's own box is under all of them.
+        if (more) continue;
+      }
+      if (self.some((s) => contains(s, e))) return true;
+      if (this.paintsAt(e, x, y)) return false;
+    }
+    return undefined;
+  }
+
+  private paintsAt(el: Element, x: number, y: number): boolean {
+    if (this.transparent(el)) return false;
+    let paint = this.paint.get(el);
+    if (paint === undefined) this.paint.set(el, (paint = paintOf(el)));
+    if (paint !== "box") return paint === "all";
+    return [...el.getClientRects()].some((b) => x >= b.left && x < b.right && y >= b.top && y < b.bottom);
   }
 
   /** Whether an overflow-clipping ancestor cuts the box away entirely. */
