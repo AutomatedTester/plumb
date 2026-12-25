@@ -14,8 +14,24 @@ function setup() {
   const records: Array<{ body: JobBody; trace: string | undefined }> = [];
   const work = new Work(new Set(), () => {});
   const trace = new AsyncLocalStorage<Trace | undefined>();
-  const job = jobs({ work, trace, record: (body, t) => records.push({ body, trace: t?.trace_id }) });
-  return { records, work, trace, job };
+  // A clock the test moves by hand, from 1000.
+  const clock = { now: 1000, waiting: new Set<{ due: number; callback: () => void }>() };
+  const at = (due: number, callback: () => void) => {
+    const timer = { due, callback };
+    clock.waiting.add(timer);
+    return () => void clock.waiting.delete(timer);
+  };
+  const moveTo = (now: number) => {
+    clock.now = now;
+    for (const timer of clock.waiting) {
+      if (timer.due > now) continue;
+      clock.waiting.delete(timer);
+      timer.callback();
+    }
+  };
+  const record = (body: JobBody, t: Trace | undefined) => void records.push({ body, trace: t?.trace_id });
+  const job = jobs({ work, trace, record, date: () => clock.now, at });
+  return { records, work, trace, job, moveTo };
 }
 
 const JOB = { kind: "job", queue: "jobs", job: "send-receipt", id: "7" } as const;
@@ -110,4 +126,39 @@ test("a job's queue, kind and id are checked with or without Spul", async () => 
   assert.throws(() => checkJob("jobs", "", "7"), TypeError);
   assert.throws(() => checkJob("jobs", "x", Number.NaN as never), TypeError);
   assert.equal(typeof idleJob, "function");
+});
+
+test("a job queued for later is work only once it is due", async () => {
+  const { records, work, trace, job, moveTo } = setup();
+  trace.run(TRACE, () => job("jobs", "send-receipt", "7").queued({ due: new Date(5000) }));
+  assert.deepEqual(records, [{ body: { ...JOB, phase: "queued", due_ms: 5000 }, trace: TRACE.trace_id }]);
+  assert.deepEqual(work.items(), []);
+  moveTo(4999);
+  assert.deepEqual(work.items(), []);
+  moveTo(5000);
+  assert.deepEqual(work.items(), [{ kind: "job", id: "jobs 7", detail: "send-receipt", queued: true, trace_id: TRACE.trace_id }]);
+  await job("jobs", "send-receipt", "7").run(() => assert.equal(trace.getStore()?.trace_id, TRACE.trace_id));
+  assert.deepEqual(work.items(), []);
+  // One whose time has passed is queued like any other.
+  job("jobs", "send-receipt", "7").queued({ due: 4000 });
+  assert.deepEqual(records.at(-1)!.body, { ...JOB, phase: "queued" });
+  assert.equal(work.items().length, 1);
+  assert.throws(() => job("jobs", "send-receipt", "7").queued({ due: new Date("never") }), TypeError);
+});
+
+test("a cancelled job is no longer work, whether or not it was due", () => {
+  const { records, work, trace, job, moveTo } = setup();
+  trace.run(TRACE, () => {
+    job("jobs", "send-receipt", "7").queued();
+    job("jobs", "send-receipt", "8").queued({ due: 5000 });
+  });
+  job("jobs", "send-receipt", "7").cancelled();
+  job("jobs", "send-receipt", "8").cancelled();
+  assert.deepEqual(work.items(), []);
+  moveTo(6000);
+  assert.deepEqual(work.items(), []);
+  assert.deepEqual(records.slice(2), [
+    { body: { ...JOB, phase: "cancelled" }, trace: TRACE.trace_id },
+    { body: { ...JOB, id: "8", phase: "cancelled" }, trace: TRACE.trace_id },
+  ]);
 });
