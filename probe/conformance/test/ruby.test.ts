@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { missingRuby, ruby, rubyProbe } from "../src/ruby.ts";
 
-test("the Ruby probe passes its own tests", { skip: missingRuby(), timeout: 120_000 }, async () => {
+test("the Ruby probe passes its own tests", { skip: missingRuby(), timeout: process.platform === "win32" ? 400_000 : 120_000 }, async () => {
   // Not this run's: the tests say which they set.
   const { RUBYOPT: _, RUBYLIB: __, ...env } = process.env;
   const child = spawn(ruby, ["-S", "bundle", "exec", "rake", "test"], { cwd: rubyProbe, env });
