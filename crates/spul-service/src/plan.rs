@@ -19,6 +19,54 @@ pub struct Planned {
     pub dir: PathBuf,
 }
 
+/// One of the commands a service runs: its `start`, or one of its
+/// `workers`. Each has a probe token of its own.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Member {
+    pub service: String,
+    /// The worker's place in the service's `workers`, or `None` for `start`.
+    pub worker: Option<usize>,
+}
+
+impl Member {
+    pub fn start(service: impl Into<String>) -> Member {
+        Member {
+            service: service.into(),
+            worker: None,
+        }
+    }
+
+    pub fn worker(service: impl Into<String>, worker: usize) -> Member {
+        Member {
+            service: service.into(),
+            worker: Some(worker),
+        }
+    }
+}
+
+impl std::fmt::Display for Member {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(worker) = self.worker {
+            write!(f, "worker {} of ", worker + 1)?;
+        }
+        write!(f, "service {}", self.service)
+    }
+}
+
+impl Planned {
+    /// Its workers, in the order the table has them.
+    pub fn workers(&self) -> &[Vec<String>] {
+        self.service.workers.as_deref().unwrap_or_default()
+    }
+
+    /// Everything it runs: its `start`, then its workers.
+    pub fn members(&self) -> impl Iterator<Item = Member> + '_ {
+        let workers = 0..self.workers().len();
+        let workers = workers.map(|worker| Member::worker(&self.name, worker));
+        std::iter::once(Member::start(&self.name)).chain(workers)
+    }
+}
+
 fn bad(message: String) -> ToolError {
     ToolError::Internal(message)
 }
@@ -69,11 +117,13 @@ pub fn plan(config: &ServicesConfig, slice: Option<&str>, root: &Path) -> ToolRe
 
 /// The variables Spul sets, besides every `SPUL_` name, and those that
 /// would undo them.
-const RESERVED: [&str; 16] = [
+const RESERVED: [&str; 18] = [
     "PORT",
     "DATABASE_URL",
     "NODE_OPTIONS",
     "PYTHONPATH",
+    "RUBYOPT",
+    "RUBYLIB",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_PROTOCOL",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -148,6 +198,11 @@ fn check(config: &ServicesConfig) -> ToolResult<()> {
         }
         if service.start.is_empty() {
             return Err(bad(format!("service {name} has no start command")));
+        }
+        let mut workers = service.workers.iter().flatten();
+        if let Some(empty) = workers.position(|command| command.is_empty()) {
+            let worker = Member::worker(name, empty);
+            return Err(bad(format!("{worker} has no command")));
         }
     }
     for (slice, s) in config.slices.iter().flatten() {

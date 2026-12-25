@@ -231,7 +231,7 @@ for (const probe of probes) {
           );
           assert.deepEqual(
             queued.items.filter((i) => i.kind === "job"),
-            [{ kind: "job", id: "jobs 7", detail: "send-receipt", trace_id: TRACE_ID }],
+            [{ kind: "job", id: "jobs 7", detail: "send-receipt", queued: true, trace_id: TRACE_ID }],
           );
           const reply = await conn.command({ type: "clock.advance", to_ms: START + 100 });
           assert.ok(reply.result, `advance: ${JSON.stringify(reply)}`);

@@ -43,24 +43,26 @@ migrations = "examples/checkout/db/migrations"
 
 A service (`Service`) says how to start it (`start`, a program and its
 arguments run without a shell in `dir`), what it runs on (`runtime`), the
-port it listens on, the database it uses, its declared periodic work and
-whether it carries a probe.
+port it listens on, the database it uses, its declared periodic work,
+whether it carries a probe and the workers that run beside it.
 
 | Field | Default | Means |
 | --- | --- | --- |
 | `start` | required | The program and its arguments. |
 | `dir` | the directory of `spul.toml` | Where `start` runs. |
-| `runtime` | required | `node`, `python` or `other`: which probe Spul loads. |
+| `runtime` | required | `node`, `python`, `ruby` or `other`: which probe Spul loads. |
+| `workers` | none | Processes of the service that run beside `start`, such as a job runner (below). |
 | `port` | required | The port it listens on; Spul also sets `PORT`. |
 | `ready` | none | A path Spul polls with `GET` until it answers 2xx; without it, the service is ready once its port accepts connections. |
 | `env` | none | Extra environment variables. |
 | `database` | none | A key of `[databases]`; Spul sets `DATABASE_URL`. |
-| `probe` | `true` for `node` and `python`, `false` for `other` | Whether Spul loads its service probe. |
+| `probe` | `true` for `node`, `python` and `ruby`, `false` for `other` | Whether Spul loads its service probe. |
 | `periodic` | none | Work on a schedule, which settling never waits for. |
 
 A probe is loaded with no change to the application (see
 [`probe.md`](probe.md) for how): Node.js through `--import` in
-`NODE_OPTIONS`, Python through a `sitecustomize` module on `PYTHONPATH`. A
+`NODE_OPTIONS`, Python through a `sitecustomize` module on `PYTHONPATH`, Ruby
+through `-r` in `RUBYOPT`. A
 probe's `hello` does not make a service ready, since the probe loads
 before the application binds its port: a service is ready when `ready`
 answers 2xx, or, without `ready`, when its port accepts connections. A
@@ -78,16 +80,85 @@ tapes, exactly as a client's request is, so a test can run against one
 service with its neighbours taped. Which slice a test runs against is part
 of its world.
 
-A database (`Database`) is a Postgres database built by applying the files
-in `migrations` in name order. Spul runs one Postgres server for a slice
+### Workers
+
+Many applications run their background jobs in a process of their own, as a
+`Procfile` with a `web` and a `worker` line does. `workers` lists those
+processes, each a program and its arguments:
+
+```toml
+[services.shop]
+start = ["bin/rails", "server"]
+runtime = "ruby"
+port = 3000
+database = "shop"
+workers = [["bin/jobs"]]
+```
+
+A worker belongs to its service: it runs in the service's `dir` with the
+service's variables, except `PORT`, since it listens on nothing. Workers
+start once the service is ready. Each has a `SPUL_PROBE_TOKEN` of its own, by
+which the daemon knows which worker a probe is in, and a session starts once
+a probe has connected with each, or, without a probe, once each runs. That
+probe may be a launcher's, such as `npm`'s, with the worker itself still to
+come: a job queued before then waits, and settling waits with it. A worker
+that exits before the session is ready is a tool error that shows the end of
+its output, and one that exits while a test runs fails the test, as it does
+for `start`. How settling
+follows a job from the process that queues it to the one that runs it is in
+[`probe.md`](probe.md).
+
+### Databases
+
+A database (`Database`) is a Postgres database, built in one of two ways.
+`migrations` is a directory whose files Spul applies in name order. `migrate`
+(`Migrate`) is the project's own command, for a framework that keeps its
+migrations in a form only it can read:
+
+```toml
+[databases.shop]
+engine = "postgres"
+
+[databases.shop.migrate]
+command = ["bin/rails", "db:prepare"]
+dir = "examples/shop-rails"
+env = { RAILS_ENV = "production" }
+inputs = ["examples/shop-rails/db"]
+```
+
+The command runs without a shell in `dir`, with `env` and with
+`DATABASE_URL` naming an empty database. It runs before any service starts,
+with no probe and on real time. If it exits with anything but 0, the session
+fails to start with a tool error that shows the end of its output. `inputs`
+names the files and directories that decide what it writes; Spul cannot see
+what else a command reads, so a file missing from `inputs` leaves an old
+database in use.
+
+Some frameworks keep a cache or a queue in databases of their own, as a new
+Rails app does in production. `also` names those, each by the variable that
+carries its URL:
+
+```toml
+[databases.shop]
+engine = "postgres"
+also = { CACHE_DATABASE_URL = "cache", QUEUE_DATABASE_URL = "queue" }
+```
+
+They are part of `shop`, on the same server: they start empty, one `migrate`
+command builds them all, and they are copied, reset and snapshotted together.
+The command, and every service that names `shop`, gets each URL. Their names
+on the server are `shop_cache` and `shop_queue`.
+
+Spul runs one Postgres server for a slice
 and gives each service that names the database its URL.
 
-Each session has a server of its own, with the databases as their migrations
-leave them. A daemon may apply the migrations once and give each session a
-copy, until a migration changes. It does not when a migration reads another
-file or server, or writes the time. A row a migration inserts may still take
-its time or random id from a column's default, and then has the same value in
-every session given that copy.
+Each session has a server of its own, with the databases as they were
+built. A daemon may build them once and give each session a copy, until a
+migration changes, or, for `migrate`, until its command, `dir`, `env` or an
+input does. It does not when a file in `migrations` reads another file or
+server, or writes the time. A row that a migration or a command inserts may
+still take its time or random id from the real clock, and then has the same
+value in every session given that copy.
 
 ### What Spul sets in a service
 
@@ -97,10 +168,10 @@ which `env` cannot set (the schema rejects them there):
 | Variable | Value |
 | --- | --- |
 | `PORT` | The service's `port`. |
-| `DATABASE_URL` | Its database's URL, when it names one. |
+| `DATABASE_URL` | Its database's URL, when it names one, and beside it each variable of that database's `also`. |
 | `SPUL_SERVICE_<NAME>_URL` | For each other service, the URL that reaches it through the world. `<NAME>` is the service's name upper-cased, with `-` read as `_`. |
 | `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN`, `SPUL_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
-| `NODE_OPTIONS`, `PYTHONPATH` | For a service with a probe: the existing value with the probe added, so it loads before the application. |
+| `NODE_OPTIONS`, `PYTHONPATH`, `RUBYOPT` and `RUBYLIB` | For a service with a probe: the existing value with the probe added, so it loads before the application. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_` variables below | The run's OTLP receiver and the settings that keep spans flowing to it (see "Spans from OpenTelemetry"). |
 
 A service reaches another through `SPUL_SERVICE_<NAME>_URL` and nothing
