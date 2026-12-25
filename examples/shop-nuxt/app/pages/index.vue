@@ -27,6 +27,7 @@ function submit() {
     >
       <UInput
         v-model="typed"
+        name="q"
         type="search"
         size="lg"
         class="grow"

@@ -38,7 +38,7 @@ async function orderFor(db: Db, basketId: string): Promise<number | undefined> {
 export function placeOrder(
   db: Db,
   basketId: string | undefined,
-  { cardId, ...delivery }: Checkout,
+  { cardId, totalCents, ...delivery }: Checkout,
   now: Date,
   queueReceipt: (tx: Db, order: number) => Promise<unknown>,
 ): Promise<number> {
@@ -50,6 +50,8 @@ export function placeOrder(
     const open = await findOpen(tx, basketId)
     const basket = open && await price(tx, open)
     if (!open || !basket?.lines.length) throw new Refusal(409, { reason: 'basket_empty' })
+
+    if (basket.totalCents !== totalCents) throw new Refusal(409, { reason: 'total_changed' })
 
     const [card] = await tx.select().from(cards)
       .where(and(eq(cards.id, cardId), eq(cards.customerId, CUSTOMER_ID)))

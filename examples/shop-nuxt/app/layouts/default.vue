@@ -1,6 +1,11 @@
 <script setup lang="ts">
 const route = useRoute()
 const { count } = useBasket()
+
+const { reread } = useBasketChanges()
+const onFocus = () => reread().catch(() => {})
+onMounted(() => window.addEventListener('focus', onFocus))
+onUnmounted(() => window.removeEventListener('focus', onFocus))
 </script>
 
 <template>

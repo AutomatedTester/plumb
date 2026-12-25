@@ -27,6 +27,8 @@ export function useBasketChanges() {
   const item = (sku: string) => `/api/basket/items/${encodeURIComponent(sku)}` as const
 
   return {
+    /** Reads it again, in its turn: another tab may have changed it. */
+    reread: () => change(() => $fetch('/api/basket')),
     add: (sku: string, quantity: number) =>
       change(() => $fetch('/api/basket/items', { method: 'POST', body: { sku, quantity } })),
     changeQuantity: (sku: string, by: number) =>

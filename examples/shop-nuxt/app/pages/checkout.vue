@@ -10,6 +10,7 @@ const choices = computed(() => cards.value?.map(card => ({
   label: `${card.brand} ending ${card.last4}, ${card.expired ? 'expired' : 'expires'} ${card.expiry}`,
 })))
 
+const formSchema = checkoutSchema.omit({ totalCents: true })
 const state = reactive({
   name: '',
   address: '',
@@ -19,6 +20,7 @@ const state = reactive({
 })
 const form = useTemplateRef('form')
 const isPaying = ref(false)
+/** Why nothing was paid, when it is for the person to put right. */
 const declined = ref<string>()
 const failed = ref(false)
 
@@ -26,18 +28,19 @@ const justPlaced = useJustPlaced()
 let isHere = true
 onUnmounted(() => (isHere = false))
 
-function focusFirst({ errors }: FormErrorEvent) {
+async function focusFirst({ errors }: FormErrorEvent) {
+  await nextTick()
   const id = errors[0]?.id
   if (id) document.getElementById(id)?.focus()
 }
 
-async function pay({ data }: FormSubmitEvent<Checkout>) {
-  if (isPaying.value) return
+async function pay({ data }: FormSubmitEvent<Omit<Checkout, 'totalCents'>>) {
+  if (isPaying.value || !basket.value) return
   isPaying.value = true
   declined.value = undefined
   failed.value = false
   try {
-    const { number } = await $fetch('/api/orders', { method: 'POST', body: data })
+    const { number } = await $fetch('/api/orders', { method: 'POST', body: { ...data, totalCents: basket.value.totalCents } })
     justPlaced.value = number
     // Someone who has gone elsewhere meanwhile is left there. Orders has it.
     if (isHere) await navigateTo(`/orders/${number}`, { replace: true })
@@ -51,6 +54,9 @@ async function pay({ data }: FormSubmitEvent<Checkout>) {
       form.value?.setErrors(refusal.problems as { name: string, message: string }[])
     } else if (refusal?.reason === 'basket_empty') {
       await refreshBasket()
+    } else if (refusal?.reason === 'total_changed') {
+      await refreshBasket()
+      declined.value = 'Your basket has changed since this page was opened. Check the total, then pay again.'
     } else {
       failed.value = true
     }
@@ -71,7 +77,9 @@ async function pay({ data }: FormSubmitEvent<Checkout>) {
     <UForm
       v-else
       ref="form"
-      :schema="checkoutSchema"
+      :schema="formSchema"
+      :loading-auto="false"
+      method="post"
       :state="state"
       :validate-on="['input', 'change']"
       class="grid items-start gap-10 lg:grid-cols-[1fr_22rem]"
@@ -146,7 +154,7 @@ async function pay({ data }: FormSubmitEvent<Checkout>) {
           role="alert"
           color="error"
           variant="subtle"
-          icon="i-lucide-credit-card"
+          icon="i-lucide-circle-alert"
           :title="declined"
         />
         <LoadError
@@ -157,7 +165,8 @@ async function pay({ data }: FormSubmitEvent<Checkout>) {
           type="submit"
           size="lg"
           block
-          :disabled="isPaying"
+          :aria-disabled="isPaying"
+          :class="{ 'opacity-60': isPaying }"
         >
           Pay {{ formatMoney(basket.totalCents) }}
         </UButton>

@@ -6,9 +6,10 @@ if (error.value?.statusCode === 404) {
 }
 useHead({ title: () => `Order ${route.params.number}` })
 
+// Said until this page is left, and never again.
 const justPlaced = useJustPlaced()
-const isNew = justPlaced.value !== undefined && justPlaced.value === order.value?.number
-justPlaced.value = undefined
+const isNew = computed(() => order.value?.number === justPlaced.value)
+onUnmounted(() => (justPlaced.value = undefined))
 </script>
 
 <template>

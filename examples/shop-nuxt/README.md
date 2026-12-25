@@ -14,7 +14,7 @@ receipts, all in one server process.
 | API | `server/api` | A route for each call. The basket's id is in an `httpOnly` cookie |
 | Services | `server/services` | What the routes do, on a database they are given |
 | Database | `server/database` | The [Drizzle](https://orm.drizzle.team) schema, and the migrations drizzle-kit writes from it. The second one adds the catalogue, the codes and Sam's cards |
-| Receipts | `server/utils/jobs.ts` | A [pg-boss](https://pgboss.io) queue in the same database, worked by the server itself. A receipt is queued in the transaction that places its order, and tried again ten minutes after it fails, up to five times |
+| Receipts | `server/services/receiptQueue.ts`, `server/utils/jobs.ts` | A [pg-boss](https://pgboss.io) queue in the same database, worked by the server itself. A receipt is queued in the transaction that places its order, and tried again ten minutes after it fails, up to five times |
 
 ## Working on it
 
@@ -56,5 +56,6 @@ pnpm test --project nuxt
 
 `test/unit` tests the services on a real Postgres,
 [PGlite](https://pglite.dev), which runs inside the test and needs nothing
-installed. `test/nuxt` opens the pages in Nuxt's own test environment, with the
+installed. It has one connection, so what two requests do at the same moment is
+not tested there. `test/nuxt` opens the pages in Nuxt's own test environment, with the
 server's answers made up.
