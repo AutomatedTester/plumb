@@ -19,9 +19,11 @@ use spul_protocol::tool::{ToolError, ToolResult};
 use tempfile::TempDir;
 use tokio::process::Command;
 
+mod clock;
 #[cfg_attr(windows, path = "postgres/server_windows.rs")]
 mod server;
 
+pub use clock::DatabaseClock;
 use server::{serve, Server};
 
 /// How often a start is tried again on another port, when something else
@@ -64,7 +66,13 @@ impl Postgres {
             "--locale=C",
         ]);
         run(initdb, "initdb").await?;
-        Postgres::on(bin, dir).await
+        let postgres = Postgres::on(bin, dir).await?;
+        // Every database is made from this one.
+        let what = "giving it Spul's functions for the time";
+        postgres
+            .statement("template1", clock::INSTALL, what)
+            .await?;
+        Ok(postgres)
     }
 
     /// Starts a server on the cluster in `dir`.
@@ -147,9 +155,14 @@ impl Postgres {
     /// Runs one statement in `database` and returns what it answered,
     /// unaligned and without headers, one row to a line.
     pub async fn query(&self, database: &str, sql: &str) -> ToolResult<String> {
+        self.statement(database, sql, sql).await
+    }
+
+    /// The same, calling the statement `what` in an error.
+    async fn statement(&self, database: &str, sql: &str, what: &str) -> ToolResult<String> {
         let mut psql = self.psql(database);
         psql.args(["--tuples-only", "--no-align", "--command", sql]);
-        let out = run(psql, &format!("database {database}: {sql}")).await?;
+        let out = run(psql, &format!("database {database}: {what}")).await?;
         let out = out.trim_end();
         // psql ends its lines so there.
         Ok(if cfg!(windows) {
