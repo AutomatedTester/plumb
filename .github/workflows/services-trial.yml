@@ -40,12 +40,17 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cd probe/conformance
-          for i in $(seq 1 12); do node --test --test-timeout=60000 --test-reporter=tap test/outside.test.ts > ../../out/outside-$i.log 2>&1; grep -aE "^# (pass|fail)" ../../out/outside-$i.log | tr '\n' ' '; echo; grep -aE "not ok|error:" -A12 ../../out/outside-$i.log | grep -v duration | head -60; done
+          for i in $(seq 1 12); do node --test --test-timeout=60000 --test-reporter=tap test/outside.test.ts > ../../out/outside-$i.log 2>&1 || true; grep -aE "^# (pass|fail)" ../../out/outside-$i.log | tr '\n' ' '; echo; grep -aE "not ok|error:" -A12 ../../out/outside-$i.log | grep -v duration | head -60 || true; done
       - name: The two slices tests, again and again
         if: ${{ !cancelled() }}
         run: |
           cargo nextest run -p spul-engine --test slices --stress-count 12 --no-fail-fast a_connection_past_the_proxy timers_of_the_worker > out/slices.log 2>&1 < /dev/null || true
           grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" out/slices.log | head -80
+      - name: The service tests, again and again
+        if: ${{ !cancelled() }}
+        run: |
+          cargo nextest run -p spul-service --test services --test postgres --stress-count 10 --no-fail-fast stopping_a_service command > out/service.log 2>&1 < /dev/null || true
+          grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" out/service.log | head -80
       - name: The samples
         if: ${{ !cancelled() }}
         run: |
