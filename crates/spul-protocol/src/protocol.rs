@@ -730,6 +730,12 @@ pub enum ServiceProbeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The probe refused a connection to another machine that did not go
+    /// through Spul's proxy.
+    Blocked {
+        host: String,
+        port: u16,
+    },
     Log {
         level: LogLevel,
         text: String,
@@ -776,6 +782,9 @@ pub struct ServiceWork {
     /// Declared periodic work, which settling never waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic: Option<bool>,
+    /// A job that waits to run, here or in another process of the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
 }
@@ -1051,6 +1060,7 @@ pub enum ServiceEventPhase {
     Started,
     Finished,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

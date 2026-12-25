@@ -421,7 +421,7 @@ pub struct Drifted {
 /// the response for entry `i`, or an error saying why the request failed,
 /// which counts as drift. The app's own entries (`{app}`) and those its
 /// own services gave are the code under test, not a source that drifts,
-/// and are skipped.
+/// and are skipped, as are those [`left_out`] names.
 pub fn check(
     tape: &Tape,
     mut live: impl FnMut(usize) -> Result<TapeResponse, String>,
@@ -429,7 +429,7 @@ pub fn check(
     tape.entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| has_source(entry))
+        .filter(|(_, entry)| is_sent_again(entry))
         .filter_map(|(i, entry)| {
             let changes = match live(i) {
                 Ok(response) => compare(&entry.response, &response),
@@ -450,15 +450,33 @@ fn has_source(entry: &TapeEntry) -> bool {
     entry.provenance.is_none() && !crate::tape::is_app_url(&entry.request.url)
 }
 
-/// Sends each of a tape's requests to the real source through the
+/// Whether an entry's request only asks its source for something. Another,
+/// such as a `POST` to a payment or mail provider, would charge or write to
+/// someone each time the tape is checked.
+fn is_sent_again(entry: &TapeEntry) -> bool {
+    let method = entry.request.method.to_ascii_uppercase();
+    has_source(entry) && matches!(method.as_str(), "GET" | "HEAD")
+}
+
+/// The requests to an outside source that [`replay`] does not send again,
+/// each with the number of its entry: all but `GET` and `HEAD`.
+pub fn left_out(tape: &Tape) -> impl Iterator<Item = (usize, &TapeRequest)> {
+    let entries = tape.entries.iter().enumerate();
+    entries
+        .filter(|(_, entry)| has_source(entry) && !is_sent_again(entry))
+        .map(|(i, entry)| (i, &entry.request))
+}
+
+/// Sends each `GET` and `HEAD` of a tape to the real source through the
 /// browser, in `context`, and reports the entries whose responses drifted.
+/// [`left_out`] names the others.
 pub async fn replay<B: HasBidi>(
     owner: Arc<B>,
     context: &str,
     tape: &Tape,
 ) -> ToolResult<Vec<Drifted>> {
     let mut live = Vec::with_capacity(tape.entries.len());
-    for entry in tape.entries.iter().filter(|entry| has_source(entry)) {
+    for entry in tape.entries.iter().filter(|entry| is_sent_again(entry)) {
         live.push(replay_one(owner.clone(), context, &entry.request).await?);
     }
     let mut live = live.into_iter();
@@ -499,11 +517,6 @@ async fn replay_one<B: HasBidi>(
     request: &TapeRequest,
 ) -> ToolResult<Result<TapeResponse, String>> {
     let method = request.method.to_ascii_uppercase();
-    if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
-        return Ok(Err(format!(
-            "a page cannot send {method}, so it is not replayed"
-        )));
-    }
     let Some(origin) = origin(&request.url) else {
         return Ok(Err(format!(
             "{} has no origin to replay it from",
@@ -551,7 +564,6 @@ async fn replay_one<B: HasBidi>(
         gate.stop().await;
         return Err(e.into());
     }
-    let base64 = request.encoding == Some(BodyEncoding::Base64);
     // The taped headers that shape the answer, such as content-type.
     let headers: serde_json::Map<String, Value> = request
         .headers
@@ -565,19 +577,11 @@ async fn replay_one<B: HasBidi>(
             (name.clone(), Value::from(value))
         })
         .collect();
-    // GET and HEAD carry no body in a browser.
-    let body = match method.as_str() {
-        "GET" | "HEAD" => Value::Null,
-        _ => request.body.as_deref().map_or(Value::Null, Value::from),
-    };
     let expression = format!(
         "(async () => {{ \
            const init = {{method: {method}, headers: {headers}, credentials: 'omit', \
                           cache: 'no-store', redirect: 'follow', \
                           signal: AbortSignal.timeout({REPLAY_TIMEOUT_MS})}}; \
-           const body = {body}; \
-           if (body !== null) init.body = {base64} \
-             ? Uint8Array.from(atob(body), c => c.charCodeAt(0)) : body; \
            try {{ const r = await fetch({url}, init); await r.arrayBuffer(); return ''; }} \
            catch (e) {{ return String(e); }} \
          }})()",

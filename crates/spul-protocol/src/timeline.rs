@@ -286,6 +286,8 @@ pub enum JobPhase {
     Started,
     Finished,
     Failed,
+    /// Taken off the queue before it started.
+    Cancelled,
 }
 
 /// The body of an event on the service stream: one thing a service did, as
@@ -327,6 +329,9 @@ pub enum ServiceBody {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// When a job queued for later falls due, as a `Date.now` value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_ms: Option<f64>,
     },
 }
 

@@ -17,14 +17,17 @@
 //! passes through ([`services`]), and the faults it injects ([`faults`]).
 
 mod built;
+pub mod authority;
 pub mod device;
 pub mod drift;
 pub mod faults;
 pub mod gate;
 pub mod glob;
 pub mod host;
+pub mod internet;
 pub mod network;
 pub mod overrides;
+mod proxy;
 pub mod requests;
 pub mod services;
 pub mod snapshot;
