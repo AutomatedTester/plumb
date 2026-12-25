@@ -18,8 +18,8 @@ a `Gemfile.lock` that names another.
   daemon cannot be reached or refuses it, the service runs unchanged. A
   process forked after it connected (a Puma worker, say) connects on its own.
 - **Work.** Each request Puma is serving, each `Net::HTTP` call not yet
-  answered, each query while it runs, each job the application reports, and each piece of declared
-  work, sent as `work` whenever it changes.
+  answered, each query while it runs, each job on a
+  queue and each that runs, and each piece of declared work, sent as `work` whenever it changes.
 - **Records.** Each request, when received and when answered. A stream of
   events (`text/event-stream`) is answered, and no longer work, once it
   begins. A connection the application takes over (Rack's `hijack`, as Action
@@ -80,11 +80,14 @@ SpulProbe.job("mail", "send-receipt", id).run { deliver(id) }
 ```
 
 Active Job's jobs need none of this. Each is recorded, whichever queue it is
-on, once the queue has it (after the transaction it waits for, if it does),
-and when it starts and ends. It carries its trace along with its arguments, so
+on, once the queue has it, and when it starts and ends. On a queue that is a
+table (Solid Queue, GoodJob, Delayed Job, Que) that is once the transaction
+it was queued in is committed. So are the jobs Solid Queue queues itself: its
+recurring tasks, and what a batch ends with. It carries its trace along with its arguments, so
 it runs in that trace in another process too. A job queued for later is work
-once the clock gets to its time. One that `retry_on` or `discard_on` handled
-is recorded as failed, with its error. What Solid Queue and other queues
+once the clock gets to its time. One that `retry_on` or `discard_on` handled,
+or that goes on later from the step that failed, is recorded as failed, with
+its error. What Solid Queue and other queues
 look up for themselves, over and over on real time, is not recorded.
 
 Three things to know with Solid Queue: after a jump of the clock, its

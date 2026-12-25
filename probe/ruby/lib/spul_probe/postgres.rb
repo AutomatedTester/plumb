@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative "active_job"
 require_relative "callers"
 require_relative "constants"
 require_relative "http"
@@ -34,10 +35,11 @@ module SpulProbe
     end
 
     # Whether this is a queue library's own query, which it runs on real time,
-    # another number of times in each run: neither a request's nor a job's.
+    # another number of times in each run: neither a request's nor a job's, nor
+    # one that puts the application's job on the queue.
     def bookkeeping?
       thread = Thread.current
-      !thread[Http::Served::KEY] && !thread[Jobs::RUNNING] && Callers.queue?
+      !thread[Http::Served::KEY] && !thread[Jobs::RUNNING] && !thread[ActiveJob::ENQUEUING] && Callers.queue?
     end
 
     # Runs a query, which is what the block does, and returns its result.
