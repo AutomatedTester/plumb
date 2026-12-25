@@ -1738,8 +1738,16 @@ var __spulTree = (() => {
     }
     return [...n.childNodes];
   }
-  function isDrawnByPage(el) {
+  function mayBeDrawnByPage(el) {
     return tag(el) === "input" && /^(checkbox|radio)$/.test(el.type);
+  }
+  var DRAWN_SCALE = 2;
+  var CLEAR = /^transparent$|^rgba\(.*, 0\)$|\/ 0\)$/;
+  function drawsAnything(st) {
+    if (!CLEAR.test(st.backgroundColor) || st.backgroundImage !== "none" || st.boxShadow !== "none") return true;
+    return ["Top", "Right", "Bottom", "Left"].some(
+      (side) => parseFloat(st[`border${side}Width`]) > 0 && !CLEAR.test(st[`border${side}Color`])
+    );
   }
   function flatParent(n) {
     const slot = n.assignedSlot;
@@ -2031,6 +2039,31 @@ var __spulTree = (() => {
       return t;
     }
     /**
+     * What a page draws in place of a transparent control at `r`: something
+     * beside it of about its size and in the same place, or an element beside
+     * or around it that draws such a thing in its `::before` or `::after`.
+     */
+    drawnFor(el, r) {
+      const parent = el.parentElement;
+      if (!parent) return void 0;
+      const fits = (width, height) => width > 0 && height > 0 && width <= r.width * DRAWN_SCALE && height <= r.height * DRAWN_SCALE;
+      return [parent, ...parent.querySelectorAll("*")].find((e) => {
+        if (e === el || this.transparent(e)) return false;
+        const st = getComputedStyle(e);
+        if (st.visibility !== "visible") return false;
+        const box = e.getBoundingClientRect();
+        const there = box.left < r.right && box.right > r.left && box.top < r.bottom && box.bottom > r.top;
+        if (e !== parent && there && fits(box.width, box.height) && (/^(svg|img)$/.test(tag(e)) || drawsAnything(st))) {
+          return true;
+        }
+        return ["::before", "::after"].some((pseudo) => {
+          const drawn = getComputedStyle(e, pseudo);
+          if (drawn.content === "none" || drawn.content === "normal" || drawn.opacity === "0") return false;
+          return fits(parseFloat(drawn.width), parseFloat(drawn.height)) && drawsAnything(drawn);
+        });
+      });
+    }
+    /**
      * Rendered but not really visible: zero size, transparent, inert, placed
      * off the page, clipped away by an overflow container, or covered at every
      * sample point. `boxes` are the element's client rects (several when
@@ -2039,7 +2072,10 @@ var __spulTree = (() => {
     hiddenAt(el, boxes, self) {
       const sized = boxes.filter((b) => b.width > 0 && b.height > 0);
       if (sized.length === 0) return true;
-      if (isDrawnByPage(el) ? this.inTransparent(el) : this.transparent(el)) return true;
+      if (this.transparent(el)) {
+        const drawn = mayBeDrawnByPage(el) && !this.inTransparent(el) && this.drawnFor(el, union(sized));
+        return !drawn || this.hiddenAt(drawn, [...drawn.getClientRects()], [drawn, el]);
+      }
       if (el.closest("[inert]")) return true;
       const win = this.doc.defaultView;
       const r = union(sized);
