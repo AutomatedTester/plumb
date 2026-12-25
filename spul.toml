@@ -478,3 +478,7 @@ engine = "postgres"
 command = ["node", "--import", "tsx", "src/db/migrate.ts"]
 dir = "examples/shop-next"
 inputs = ["examples/shop-next/drizzle", "examples/shop-next/src/db", "examples/shop-next/src/jobs", "examples/shop-next/pnpm-lock.yaml"]
+
+# The shop in Rails. Its own tests use a Postgres that is already running.
+[build.targets."rb:shop-rails"]
+env = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]
