@@ -376,7 +376,10 @@ impl Npm {
         {
             read.push(&find(packages, dep)?.dir);
         }
-        let dirs = packages.iter().map(|p| p.dir.as_path()).collect();
+        // Nor is what Spul keeps, when the package is the repository's root.
+        let kept = self.root.join("target/spul");
+        let dirs = packages.iter().map(|p| p.dir.as_path());
+        let dirs = dirs.chain([kept.as_path()]).collect();
         let files = || Files::of(&read, &dirs);
         let before = files()?;
         if hash.is_some_and(|h| self.built.has(target, h, &before)) {
