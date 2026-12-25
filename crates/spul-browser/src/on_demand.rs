@@ -39,11 +39,14 @@ const FAILED: &str = "network.fetchError";
 
 /// Chrome's own event for a request, which its BiDi passes on as it comes.
 ///
-/// Its [`REQUEST`] waits until Chrome has connected to the server, by when
-/// the page can have said that it is idle; and while requests are intercepted
-/// it names the page for what a worker asked for, whose code would then run in
-/// the page. An intercept makes it come at once too, but with one Chrome now
-/// and then stops answering for a frame of another origin.
+/// A way around <https://issues.chromium.org/issues/411437610>: its
+/// [`REQUEST`] waits until Chrome has connected to the server, by when the
+/// page can have said that it is idle. Once that is fixed, this and
+/// [`in_bidi_words`] can go, and [`request_event`] is [`REQUEST`] for both, if
+/// that then tells a worker's requests from the page's: while requests are
+/// intercepted it names the page for both, and a worker's code must not run
+/// in the page. An intercept makes it come at once too, but with one Chrome
+/// now and then stops answering for a frame of another origin.
 const CHROME_REQUEST: &str = "goog:cdp.Network.requestWillBeSent";
 
 /// The event that says that a page asked for something.

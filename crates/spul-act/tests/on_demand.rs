@@ -16,7 +16,7 @@ use std::{
 use serde_json::{json, Value};
 use spul_act::{settle, SettleFrom};
 use spul_browser::{
-    browser::{Browser, BrowserKind, LaunchOptions},
+    browser::{Browser, LaunchOptions},
     BrowserSession,
 };
 use tokio::{
@@ -106,11 +106,11 @@ impl Site {
 /// A browser with the idle probe in every document, as the daemon's preload
 /// installs it.
 async fn launch() -> Option<Browser> {
-    launch_with(&[]).await
+    launch_through(None).await
 }
 
-/// The same, with more arguments for the browser.
-async fn launch_with(args: &[String]) -> Option<Browser> {
+/// The same, through the SOCKS proxy at this port of this machine.
+async fn launch_through(proxy: Option<u16>) -> Option<Browser> {
     let mut options = match LaunchOptions::try_from_env() {
         Ok(options) => options,
         Err(missing) => {
@@ -122,7 +122,7 @@ async fn launch_with(args: &[String]) -> Option<Browser> {
             return None;
         }
     };
-    options.args.extend_from_slice(args);
+    options.socks_proxy = proxy.map(|port| format!("127.0.0.1:{port}"));
     let browser = within(Browser::launch(&options)).await.unwrap();
     let probe =
         format!("(send) => {{\n{IDLE_PROBE}\n__spulIdle.startIdle(window, send, () => 1);\n}}");
@@ -173,7 +173,7 @@ async fn read(browser: &Browser, expression: &str) -> String {
 }
 
 /// A SOCKS 5 proxy that takes this long to connect, as a server far away
-/// does. Gives its port.
+/// does, and finds every host under `.test` on this machine. Gives its port.
 async fn far_away(delay: Duration) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -184,20 +184,17 @@ async fn far_away(delay: Duration) -> u16 {
         let ways = usize::from(buf[1]);
         client.read_exact(&mut buf[..ways]).await?;
         client.write_all(&[5, 0]).await?;
-        // Where to: Chrome gives every host as text.
+        // Where to: both browsers give a host as text.
         client.read_exact(&mut buf[..5]).await?;
         let host = usize::from(buf[4]);
         client.read_exact(&mut buf[..host + 2]).await?;
         let port = u16::from_be_bytes([buf[host], buf[host + 1]]);
         // The browser's own errands go nowhere.
-        let Some(ip) = std::str::from_utf8(&buf[..host])
-            .ok()
-            .and_then(|host| host.parse::<Ipv4Addr>().ok())
-        else {
+        if !buf[..host].ends_with(b".test") {
             return Ok(());
-        };
+        }
         tokio::time::sleep(delay).await;
-        let mut server = TcpStream::connect((ip, port)).await?;
+        let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         tokio::io::copy_bidirectional(&mut client, &mut server).await?;
         std::io::Result::Ok(())
@@ -902,19 +899,11 @@ async fn an_import_in_a_frame_is_waited_for() {
 
 #[tokio::test]
 async fn an_import_is_waited_for_while_the_browser_connects() {
-    // Firefox takes no proxy as an argument.
-    let chrome = |o: LaunchOptions| o.browser == BrowserKind::Chrome;
-    if !LaunchOptions::try_from_env().is_ok_and(chrome) {
-        eprintln!("skipped: only Chrome can be given the proxy this needs");
-        return;
-    }
     let port = far_away(Duration::from_millis(100)).await;
-    let proxy = [
-        format!("--proxy-server=socks5://127.0.0.1:{port}"),
-        "--proxy-bypass-list=<-loopback>".to_owned(),
-    ];
-    let browser = launch_with(&proxy).await.expect("Chrome is there");
-    let site = Site::serve(
+    let Some(browser) = launch_through(Some(port)).await else {
+        return;
+    };
+    let mut site = Site::serve(
         "",
         &[
             ("/", page!("<script type=module src=/app.js></script>")),
@@ -927,6 +916,8 @@ async fn an_import_is_waited_for_while_the_browser_connects() {
         ],
     )
     .await;
+    // No browser goes to its own machine by way of a proxy.
+    site.url = site.url.replace("127.0.0.1", "shop.test");
     open(&browser, &site).await;
     press(&browser).await;
     assert_eq!(read(&browser, "log").await, "shared,page,shown");
