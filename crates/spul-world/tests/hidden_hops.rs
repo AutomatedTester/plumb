@@ -625,6 +625,44 @@ async fn a_page_that_leaves_after_a_caught_redirect_is_no_tool_error() {
     assert_eq!(c.gate.escaped(), [""; 0]);
 }
 
+/// Chrome does not give the body of a form's own request while it holds that
+/// request. So the request goes on, and stops at the proxy with its body.
+#[tokio::test]
+async fn a_form_s_body_reaches_the_service() {
+    let (port, served) = server(SERVED).await;
+    let world = world("gated");
+    let services = services(&world, port).await;
+    let mut c = Catching::new(world, Some(services)).await;
+    let form = json!({
+        "isBlocked": true, "intercepts": ["gate"], "navigation": "n",
+        "request": {
+            "request": "r1", "method": "POST", "url": "http://shop/basket#top", "bodySize": 5,
+            "headers": [{"name": "X-Told", "value": {"type": "string", "value": "yes"}}],
+        },
+    });
+    c.browser.event("beforeRequestSent", 0, "", "", form);
+    let went = async {
+        while c.browser.heard.recv().await.unwrap()["method"] != "network.continueRequest" {}
+    };
+    within(went).await;
+    let answer = c.asked("POST", "http://shop/basket", "", "q=a+b").await;
+    assert!(answer.ends_with("\r\n\r\nserved"), "{answer}");
+    let served = served.await.unwrap();
+    assert!(served.starts_with("POST /basket HTTP/1.1\r\n"), "{served}");
+    assert!(served.contains("x-told: yes\r\n"), "{served}");
+    assert!(served.ends_with("\r\n\r\nq=a+b"), "{served}");
+    // The browser itself tells how it ends.
+    assert_eq!(
+        c.told().await,
+        ["beforeRequestSent 0 http://shop/basket#top null"]
+    );
+    assert_eq!(c.gate.caught(), [""; 0]);
+    let report = within(c.gate.stop()).await;
+    assert_eq!(report.tool_errors, [""; 0]);
+    let page = report.handled.iter().filter(|h| h.request == "r1");
+    assert_eq!(page.count(), 1);
+}
+
 /// Chrome can mix up the request after a caught one with it: it gives it the
 /// same count, holds it and then takes no answer to it.
 #[tokio::test]
