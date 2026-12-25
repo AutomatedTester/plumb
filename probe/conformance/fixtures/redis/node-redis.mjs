@@ -1,6 +1,7 @@
 // The shop of ioredis.mjs, on the other client for Redis: `redis`.
 
 import { createServer } from "node:http";
+import { Queue } from "bullmq";
 import { createClient, createClientPool, createCluster, defineScript } from "redis";
 
 const url = process.env.REDIS_URL;
@@ -33,6 +34,9 @@ const redis = await connect(createClient({ url, scripts: { admit } }));
 const pool = await connect(createClientPool({ url }, { minimum: 1, maximum: 1 }));
 const consumer = await connect(redis.duplicate());
 const parcels = [];
+new Queue("mail", { connection: { url } });
+/** One that makes sure of its connection. */
+const watchful = await connect(createClient({ url, pingInterval: 10 }));
 
 const routes = {
   "POST /carts": async ({ cart, items }) => {
@@ -59,6 +63,7 @@ const routes = {
     const [, left] = await redis.multi().rPush("orders", String(cart)).del(`cart:${cart}`).exec();
     return left;
   },
+  "POST /checkout/now": async ({ cart }) => (await redis.multi().rPush("orders", String(cart)).del(`cart:${cart}`).exec())[1],
   // Someone else changed the cart in between.
   "POST /checkout/late": async ({ cart }) => {
     await redis.watch(`cart:${cart}`);
@@ -69,10 +74,36 @@ const routes = {
   "POST /groups": async () => redis.xGroupCreate("stream", "readers", "$", { MKSTREAM: true }),
   // As the libraries do that work with any client.
   "POST /raw": async () => [await redis.sendCommand(["SET", "k", "s3cret"]), await redis.sendCommand(["LCS", "k", "s3cret", "LEN"])],
-  "POST /pool": async () => Promise.all([pool.get("a"), pool.get("b")]),
+  "POST /pool": async ({ keys }) => Promise.all(keys.map((key) => pool.get(key))),
+  "POST /pings": async () => void (await new Promise((resolve) => watchful.once("ping-interval", resolve))),
+  "POST /mail/last": async () => redis.get("bull:mail:id"),
+  // Two commands of which Redis takes one.
+  "POST /mixed": async () => redis.multi().set("name", "ada").incr("name").exec().catch((error) => error.replies.length),
+  "POST /by-hand": async () => {
+    const ask = (...args) => consumer.sendCommand(args);
+    const given = [ask("MULTI"), ask("SET", "a", "1"), ask("BLPOP", "none", "9"), ask("EXEC"), ask("MULTI"), ask("SET", "b", "1"), ask("DISCARD")];
+    return (await Promise.all(given))[3];
+  },
   // Waits for the next parcel, for so many seconds at most.
   "POST /parcels/next": async ({ seconds }) => (await consumer.blPop("parcels", seconds))?.element ?? null,
   "POST /parcels/stream": async ({ ms }) => consumer.xRead({ key: "scans", id: "$" }, { COUNT: 1, BLOCK: ms }),
+  "POST /parcels/never": async () => Promise.all([-1, "soon"].map((seconds) => consumer.blPop("parcels", seconds).catch((error) => error.message))),
+  "POST /parcels/first": async ({ seconds }) => (await consumer.asap().blPop("parcels", seconds))?.element ?? null,
+  // The customer goes away.
+  "POST /parcels/off": async ({ seconds }) => {
+    const gone = new AbortController();
+    const next = consumer.withCommandOptions({ abortSignal: gone.signal, rejectInFlight: true }).blPop("parcels", seconds);
+    setImmediate(() => setImmediate(() => gone.abort()));
+    return next.catch((error) => error.constructor.name);
+  },
+  "POST /parcels/count": async () => consumer.lLen("parcels"),
+  // Someone who may not ask who is connected.
+  "POST /parcels/guest": async ({ seconds }) => {
+    await redis.sendCommand(["ACL", "SETUSER", "guest", "on", "nopass", "~*", "+@all", "-client"]);
+    const guest = await connect(redis.duplicate({ username: "guest", password: "any" }));
+    await guest.get("a");
+    return guest.blPop("parcels", seconds);
+  },
   "POST /parcels/wait": async ({ seconds }) => {
     consumer.blPop("parcels", seconds).then((parcel) => parcels.push(parcel?.element ?? "none"));
   },

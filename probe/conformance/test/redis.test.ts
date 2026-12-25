@@ -11,12 +11,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FakeDaemon, type Connection, type Message, type RecordMessage } from "../src/daemon.ts";
 import { node, type ProbeUnderTest } from "../src/probes.ts";
-import { command, findRedis, startRedis, type Redis } from "../src/redis.ts";
+import { command, findRedis, freePort, startRedis, type Redis } from "../src/redis.ts";
 import { Service } from "../src/service.ts";
 
 const START = 946684800000;
 const TRACE_ID = "a21624277586e6a45bcb144877366f07";
-const TRACEPARENT = `00-${TRACE_ID}-fa0a615d3301a694-01`;
+const OTHER_ID = "0af7651916cd43dd8448eb211c80319c";
 
 const found = findRedis();
 const skip = "missing" in found && process.env["SPUL_REQUIRE_REDIS"] !== "1" ? found.missing : false;
@@ -37,7 +37,7 @@ interface Shop {
   /** Asks for something, and waits for the answer. */
   post(path: string, body?: object): Promise<any>;
   /** Asks for it without waiting. */
-  ask(path: string, body?: object): Promise<any>;
+  ask(path: string, body?: object, trace?: string): Promise<any>;
 }
 
 type File = "ioredis" | "node-redis";
@@ -62,8 +62,8 @@ async function shop(t: TestContext, file: File = "ioredis", clock: "virtual" | "
     assert.deepEqual(conn.invalid, [], "every message matches the schema");
     assert.deepEqual(service.output.filter((line) => /Spul service probe|Error\b/.test(line)), [], "nothing went wrong unseen");
   });
-  const ask = async (route: string, body: object = {}) => {
-    const answer = await service.send("POST", route, { traceparent: TRACEPARENT }, JSON.stringify(body));
+  const ask = async (route: string, body: object = {}, trace = TRACE_ID) => {
+    const answer = await service.send("POST", route, { traceparent: `00-${trace}-fa0a615d3301a694-01` }, JSON.stringify(body));
     return JSON.parse(answer.body);
   };
   let asked = 0;
@@ -151,6 +151,32 @@ test("what BullMQ asks on the same connection is its own", async (t) => {
   await post("/products", { product: "cup" });
   assert.deepEqual(said(conn), [["GET product:cup", 0], ["SET product:cup", 1]]);
   assert.deepEqual(conn.records().filter((r) => r.body.kind === "job").map((r) => r.body.phase), ["queued"]);
+});
+
+/** Has Redis answer nothing for a while. */
+const pause = (ms: number) => command(Number(new URL(redis!.url(0)).port), `CLIENT PAUSE ${ms} ALL`);
+const busyWith = (conn: Connection, statement: string) => conn.waitForWork((w) => w.items.some((it) => it.id === `Redis: ${statement}` && it.trace_id === TRACE_ID), statement);
+
+both("a command is work until it is answered, and so is a transaction", async (t, file) => {
+  const { conn, ask } = await shop(t, file);
+  await pause(300);
+  const cart = ask("/products", { product: "cup" });
+  await busyWith(conn, "GET product:cup");
+  await cart;
+  await idle(conn);
+  await ask("/carts", { cart: 1, items: { cup: 1 } });
+  await pause(300);
+  const left = ask("/checkout/now", { cart: 1 });
+  await busyWith(conn, "EXEC");
+  assert.equal(await left, 1);
+  await idle(conn);
+});
+
+both("a time that is none is for Redis to refuse", async (t, file) => {
+  const { conn, post } = await shop(t, file);
+  assert.match(String(await post("/parcels/never")), /negative.*not a float/);
+  assert.deepEqual(said(conn), []);
+  await idle(conn);
 });
 
 both("a read that waits is not work, and gives up when the clock says so", async (t, file) => {
@@ -264,7 +290,7 @@ both("a cluster's commands are recorded, and not how it finds its nodes", async 
   if ("missing" in found) return;
   const dir = mkdtempSync(join(tmpdir(), "spul-cluster-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cluster = await startRedis(found.program, "--cluster-enabled", "yes", "--databases", "1", "--cluster-announce-ip", "127.0.0.1", "--cluster-config-file", join(dir, "nodes.conf"));
+  const cluster = await startRedis(found.program, "--cluster-enabled", "yes", "--databases", "1", "--cluster-port", String(await freePort()), "--cluster-announce-ip", "127.0.0.1", "--cluster-config-file", join(dir, "nodes.conf"));
   t.after(() => cluster.stop());
   const { port } = new URL(cluster.url(0));
   await command(Number(port), "CLUSTER ADDSLOTSRANGE 0 16383");
@@ -317,7 +343,7 @@ test("node-redis: each command of a transaction is recorded once it has happened
 test("node-redis: a command given as it is, or to a pool, is recorded without a value", async (t) => {
   const { conn, post } = await shop(t, "node-redis");
   assert.deepEqual(await post("/raw"), ["OK", 0]);
-  assert.deepEqual(await post("/pool"), [null, null]);
+  assert.deepEqual(await post("/pool", { keys: ["a", "b"] }), [null, null]);
   assert.equal(await post("/groups"), "OK");
   assert.deepEqual(said(conn), [["SET k", 1], ["LCS", 1], ["GET a", 0], ["GET b", 0], ["XGROUP CREATE stream", 1]]);
   assert.ok(queries(conn).every((r) => r.origin.trace_id === TRACE_ID));
@@ -328,4 +354,56 @@ test("node-redis: a subscription is not work", async (t) => {
   await post("/subscribe");
   assert.deepEqual(said(conn), []);
   await idle(conn);
+});
+
+test("node-redis: a client in a hurry waits by the clock as well", async (t) => {
+  const { conn, ask } = await shop(t, "node-redis");
+  const next = ask("/parcels/first", { seconds: 1 });
+  await conn.waitForWork((w) => w.next_due_ms === START + 1000, "the read's timer");
+  await until(conn, 1000, 1);
+  assert.equal(await next, null);
+  assert.deepEqual(said(conn), [["BLPOP parcels", 0]]);
+});
+
+test("node-redis: a read that is called off still holds its connection until its time", async (t) => {
+  const { conn, ask, post } = await shop(t, "node-redis");
+  assert.match(await post("/parcels/off", { seconds: 2 }), /^Abort/);
+  const count = ask("/parcels/count");
+  await conn.waitForWork((w) => w === conn.lastWork() && w.next_due_ms === START + 2000 && !w.items.some((it) => it.kind !== "timer" && it.kind !== "request"), "the read's timer");
+  await until(conn, 2000, 0);
+  assert.equal(await count, 0);
+  await idle(conn);
+  assert.deepEqual(said(conn), [["LLEN parcels", 1]]);
+  assert.equal(conn.lastWork()!.next_due_ms, null);
+});
+
+test("node-redis: who may not end a read waits by Redis's own clock", async (t) => {
+  const { conn, post } = await shop(t, "node-redis");
+  assert.equal(await post("/parcels/guest", { seconds: 0.05 }), null);
+  assert.deepEqual(said(conn), [["ACL SETUSER", 1], ["GET a", 0], ["BLPOP parcels", 0]]);
+});
+
+test("node-redis: only what a transaction did is recorded, whoever puts it together", async (t) => {
+  const { conn, post } = await shop(t, "node-redis");
+  assert.equal(await post("/mixed"), 2);
+  assert.deepEqual(await post("/by-hand"), ["OK", null]);
+  assert.deepEqual(said(conn), [["SET name", 1], ["SET a", 1], ["BLPOP", 0]]);
+  await idle(conn);
+});
+
+test("node-redis: what the client and BullMQ ask for themselves is left out", async (t) => {
+  const { conn, post } = await shop(t, "node-redis");
+  await post("/pings");
+  assert.equal(await post("/mail/last"), null);
+  assert.deepEqual(said(conn), []);
+});
+
+test("node-redis: who waits for a pool's client is recorded in a trace of their own", async (t) => {
+  const { conn, ask } = await shop(t, "node-redis");
+  await pause(200);
+  const first = ask("/pool", { keys: ["a"] });
+  await busyWith(conn, "GET a");
+  await Promise.all([first, ask("/pool", { keys: ["b"] }, OTHER_ID)]);
+  await conn.waitFor((m) => m.type === "record" && (m as RecordMessage).body.statement === "GET b", "the second's");
+  assert.deepEqual(queries(conn).map((r) => [r.body.statement, r.origin.trace_id]), [["GET a", TRACE_ID], ["GET b", OTHER_ID]]);
 });
