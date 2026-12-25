@@ -76,7 +76,7 @@ response has `dir` serves the whole directory, as a static host does:
 ```toml
 [world.fixtures.shop]
 match = { url = "http://shop.test/*" }
-response = { dir = "examples/shop-react/dist", fallback = "index.html" }
+response = { dir = "examples/shop-react/dist", fallback = "index.html", except = ["/api/*"] }
 ```
 
 It fits a request only when it can answer it, so the app's own calls to an
@@ -90,15 +90,18 @@ slice or the tape:
   leads out of `dir`, names nothing.
 - When it names nothing and the request loads a page (a navigation, of the
   tab or of a frame), `fallback` answers, with status 200. That is how a
-  deep link into a single-page app opens. A script, a picture or a `fetch`
+  deep link into a single-page app opens. A path that `except` matches (a
+  list, where `*` matches any run of characters) never gets it, for pages the
+  server gives on the same origin, such as a download or a sign-in. A script, a picture or a `fetch`
   never gets the fallback, so a missing chunk is refused by name and does
   not come back as a page of HTML.
 
 The content type comes from the file's extension, as a static host gives it;
 `headers` adds to the answer and replaces what it names. `status` cannot be
 given. The build graph hashes every file in the directory. When the
-directory is a package's build output, the test depends on the package's
-build instead, as with `file`. A `dir` that is not there is a tool error
+directory is where a package's build writes (its `dist`, or the directory its
+framework's own build uses), the test depends on the package's build instead,
+as with `file`, and the directory need not be there before it. A `dir` that is not there is a tool error
 that says so.
 
 One request is the browser's, not the app's: a browser's own request for

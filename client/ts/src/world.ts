@@ -9,7 +9,7 @@ export interface RequestMatch {
 
 /** At most one of body, json and file. file is relative to the directory of spul.toml. */
 export type FixtureResponse = { headers?: Record<string, string> } & (
-  | ({ status?: number; dir?: never; base?: never; fallback?: never } & (
+  | ({ status?: number; dir?: never; base?: never; fallback?: never; except?: never } & (
       | { body?: string; json?: never; file?: never }
       | { json: unknown; body?: never; file?: never }
       | { file: string; body?: never; json?: never }
@@ -21,6 +21,8 @@ export type FixtureResponse = { headers?: Record<string, string> } & (
       base?: string;
       /** The file in dir that answers a page load of a path that names no file. */
       fallback?: string;
+      /** Paths that never get the fallback, where * matches any run of characters. */
+      except?: string[];
       status?: never;
       body?: never;
       json?: never;

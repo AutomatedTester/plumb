@@ -9,7 +9,10 @@
           },
           "response": {
             "dir": "examples/shop-react/dist",
-            "fallback": "index.html"
+            "fallback": "index.html",
+            "except": [
+              "/api/*"
+            ]
           }
         },
         "docs": {
@@ -17,7 +20,7 @@
             "url": "http://shop.test/docs/*"
           },
           "response": {
-            "dir": "docs/build",
+            "dir": "docs/dist",
             "base": "/docs/",
             "headers": {
               "cache-control": "no-store"

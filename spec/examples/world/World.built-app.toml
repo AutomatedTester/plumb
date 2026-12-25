@@ -5,8 +5,8 @@ tests = "@acme/shop::*"
 
 [overrides.fixtures.shop]
 match = { url = "http://shop.test/*" }
-response = { dir = "examples/shop-react/dist", fallback = "index.html" }
+response = { dir = "examples/shop-react/dist", fallback = "index.html", except = ["/api/*"] }
 
 [overrides.fixtures.docs]
 match = { url = "http://shop.test/docs/*" }
-response = { dir = "docs/build", base = "/docs/", headers = { cache-control = "no-store" } }
+response = { dir = "docs/dist", base = "/docs/", headers = { cache-control = "no-store" } }

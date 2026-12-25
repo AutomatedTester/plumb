@@ -103,7 +103,7 @@
       "additionalProperties": false
     },
     "FixtureResponse": {
-      "description": "At most one of body (text), json (any JSON value, sent as application/json unless headers say otherwise), file (a path relative to the directory of spul.toml, which the build graph hashes as an input) and dir (a directory, so relative and hashed too, served as a static host serves it). None means an empty body. With dir, base is the path the directory is served under and fallback the file in it that answers a page load of a path that names no file; a fixture with dir does not match a request it has no file for, and status cannot be given. See spec/world.md.",
+      "description": "At most one of body (text), json (any JSON value, sent as application/json unless headers say otherwise), file (a path relative to the directory of spul.toml, which the build graph hashes as an input) and dir (a directory, so relative and hashed too, served as a static host serves it). None means an empty body. With dir, base is the path the directory is served under and fallback the file in it that answers a page load of a path that names no file, unless except matches the path; a fixture with dir does not match a request it has no file for, and status cannot be given. See spec/world.md.",
       "type": "object",
       "properties": {
         "status": { "$ref": "#/$defs/Status", "description": "Defaults to 200." },
@@ -113,9 +113,10 @@
         "file": { "type": "string", "minLength": 1 },
         "dir": { "type": "string", "minLength": 1 },
         "base": { "description": "The path dir is served under. Defaults to /.", "type": "string", "pattern": "^/([^?#]*/)?$" },
+        "except": { "description": "Paths that never get the fallback, where * matches any run of characters.", "type": "array", "items": { "type": "string", "pattern": "^/" }, "minItems": 1 },
         "fallback": { "description": "A file, relative to dir.", "type": "string", "pattern": "^(?!/)[^\\\\]+$" }
       },
-      "dependentRequired": { "base": ["dir"], "fallback": ["dir"] },
+      "dependentRequired": { "base": ["dir"], "fallback": ["dir"], "except": ["fallback"] },
       "not": {
         "anyOf": [
           { "required": ["body", "json"] },

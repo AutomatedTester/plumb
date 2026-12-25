@@ -1460,6 +1460,9 @@ fn respond(method: &str, answer: Answer) -> Response<Full<Bytes>> {
 /// A fixture's response.
 fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
     let r = &fixture.response;
+    if let Some(problem) = r.problem() {
+        return Err(problem.into());
+    }
     if r.dir.is_some() {
         return Err("a fixture that serves a directory is not implemented yet".into());
     }
