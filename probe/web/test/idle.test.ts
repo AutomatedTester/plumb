@@ -1144,7 +1144,7 @@ function withCode() {
       await tick();
     }
   };
-  return { sent, code, imported, runs, frames };
+  return { win: w.win, sent, code, imported, runs, frames };
 }
 
 const QUIET = { type: "idle", version: 1 };
@@ -1183,6 +1183,35 @@ test("nothing is imported again when something it may need has failed", async ()
   await p.frames(10);
   assert.deepEqual(p.imported, []);
   assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+/** What the browser says to the page of scripts it fetched, in this order. */
+function fetched(p: ReturnType<typeof withCode>, ...names: string[]) {
+  const entries = names.map((name, at) => ({ name, startTime: at, initiatorType: "script" }));
+  Object.assign(p.win, { performance: { getEntriesByType: () => entries } });
+}
+
+test("nothing is imported again before the daemon tells of all that was fetched", async () => {
+  const p = withCode();
+  fetched(p, "/before.js", "/page.js", "/part.js");
+  p.code.started("/page.js", true);
+  p.code.ended("/page.js", true);
+  await p.frames(10);
+  assert.deepEqual(p.imported, []);
+  p.code.started("/part.js", false);
+  p.code.ended("/part.js", false);
+  await p.frames(10);
+  assert.deepEqual(p.imported, []);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("a script the daemon never tells of holds an import up only for a while", async () => {
+  const p = withCode();
+  fetched(p, "/page.js", "/worker.js");
+  p.code.started("/page.js", true);
+  p.code.ended("/page.js", true);
+  await p.frames(AWAIT_FRAMES + RUN_FRAMES);
+  assert.deepEqual(p.imported, ["/page.js"]);
 });
 
 test("one that failed does not end the wait for the others", async () => {
