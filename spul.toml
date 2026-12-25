@@ -72,6 +72,19 @@ env = [
   "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
 ]
 
+# The Vue shop: the suite on the single-page app's production build
+# (examples/shop-vue), in front of the checkout's services.
+[build.targets."npm:@spul/shop-vue"]
+inputs = ["e2e/src", "examples/shop/suite"]
+deps = ["cargo:spul", "npm:shop-vue", "py:checkout-pricing", "npm:@spul/probe-node", "py:spul-probe"]
+world = true
+env = [
+  "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES",
+  "SPUL_PROBE_NODE", "SPUL_PROBE_PYTHON",
+  "SPUL_CHROMEDRIVER", "SPUL_CHROME", "SPUL_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
+]
+
 # The scenarios that play each skill in skills/ on a copy of the checkout, its
 # suite, client and probes included, with e2e's helpers.
 # SPUL_SKILL_REPLAYS=0 leaves out the plays with a step cut out, and `only`
@@ -297,6 +310,15 @@ slice = "checkout"
 [world.overrides.fixtures.shop-react]
 match = { url = "http://cart/*" }
 response = { dir = "examples/shop-react/dist", fallback = "index.html", except = ["/api/*"] }
+
+# The Vue shop, served as the React one is.
+[[world.overrides]]
+tests = "@spul/shop-vue::*"
+slice = "checkout"
+
+[world.overrides.fixtures.shop-vue]
+match = { url = "http://cart/*" }
+response = { dir = "examples/shop-vue/dist", fallback = "index.html", except = ["/api/*"] }
 
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
