@@ -22,8 +22,6 @@ class ActiveJobTest < Minitest::Test
       @accepting.report_on_exception = false
     end
 
-    def wait_for_process = Timeout.timeout(20) { sleep 0.02 until @peers.any? }
-
     def bodies(kind) = @peers.dup.flat_map(&:messages).select { |m| m.dig("body", "kind") == kind }
 
     # Waits until `count` records of jobs in this phase have arrived.
@@ -114,7 +112,6 @@ class ActiveJobTest < Minitest::Test
 
   def test_a_job_is_due_exactly_when_its_queue_can_find_it
     running("async") do |act, web, jobs|
-      jobs.wait_for_process
       # A float of seconds holds neither of these times exactly.
       web.advance(7)
       act.call("NoteJob.perform_later")
@@ -130,7 +127,6 @@ class ActiveJobTest < Minitest::Test
 
   def test_a_job_taken_off_its_queue_is_cancelled
     running("async") do |act, web, jobs|
-      jobs.wait_for_process
       act.call("$one, *$two = Array.new(4) { NoteJob.set(wait: 1.hour).perform_later }")
       act.call("SolidQueue::Job.find_by(active_job_id: $one.job_id).discard")
       act.call("SolidQueue::Job.find_by(active_job_id: $two.pop.job_id).destroy")
@@ -153,7 +149,6 @@ class ActiveJobTest < Minitest::Test
 
   def test_a_job_its_queue_drops_is_cancelled
     running("async") do |act, web, jobs|
-      jobs.wait_for_process
       # Two of one kind at once: the second is not taken, or is dropped once due.
       act.call("OnceJob.perform_later('a'); OnceJob.perform_later('a')")
       assert_equal 1, queued(web).size
