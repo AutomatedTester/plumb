@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parseTraceparent, type Trace } from "../src/http.ts";
-import { jobs, type JobBody } from "../src/jobs.ts";
+import { jobs, jobSteps, type JobBody } from "../src/jobs.ts";
 import { Work } from "../src/work.ts";
 
 const TRACE = parseTraceparent("00-a21624277586e6a45bcb144877366f07-fa0a615d3301a694-01")!;
@@ -31,8 +31,10 @@ function setup() {
     }
   };
   const record = (body: JobBody, t: Trace | undefined) => void records.push({ body, trace: t?.trace_id });
-  const job = jobs({ work, trace, record, date: () => clock.now, at });
-  return { records, work, trace, job, moveTo, changes: () => changed };
+  const probe = { work, trace, record, date: () => clock.now, at };
+  const steps = jobSteps(probe);
+  const job = jobs(probe, steps);
+  return { records, work, trace, job, steps, moveTo, changes: () => changed };
 }
 
 const JOB = { kind: "job", queue: "jobs", job: "send-receipt", id: "7" } as const;
@@ -170,4 +172,17 @@ test("a job said to be queued once more is the same work", () => {
   const before = changes();
   trace.run(TRACE, () => job("jobs", "send-receipt", "7").queued());
   assert.equal(changes(), before);
+});
+
+test("a job that may be queued is work, until that is taken back or it is recorded", () => {
+  const { work, records, steps } = setup();
+  const maybe = steps("jobs", "send-receipt", "7").queuing();
+  assert.equal(work.items().length, 1);
+  assert.deepEqual(records, []);
+  maybe();
+  assert.equal(work.items().length, 0);
+  const surely = steps("jobs", "send-receipt", "7").queuing();
+  steps("jobs", "send-receipt", "7").queued();
+  surely();
+  assert.equal(work.items().length, 1);
 });
