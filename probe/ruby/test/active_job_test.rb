@@ -48,9 +48,12 @@ class ActiveJobTest < Minitest::Test
     FakeDaemon.run(nil, file: APP, args: ["web"], env:) do |web, peer|
       assert_equal %w[ready loaded], [web.line(60), runner.line(60)]
       runner.go_on
+      done = 0
+      # Does it, and waits until all that the probe says of it has arrived.
       act = lambda do |line|
-        web.go_on(line)
+        web.go_on("#{line}; SpulProbe.declare('done #{done += 1}').call")
         assert_equal "did it", web.line
+        peer.wait_for("the end of #{line}") { |m| m["items"]&.any? { |i| i["id"] == "done #{done}" } }
       end
       yield act, peer, jobs
     end
