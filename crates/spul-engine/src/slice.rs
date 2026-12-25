@@ -711,7 +711,7 @@ impl Live {
                 // Counted from when it last held another, as a poll may
                 // change something more often than this.
                 Standing::Waiting if short && !more => {
-                    std::env::var("TRY_SHORT").map_or(STILL_SHORT, |ms| Duration::from_millis(ms.parse().unwrap())).saturating_sub(lone.1.elapsed()).max(STILL)
+                    STILL_SHORT.saturating_sub(lone.1.elapsed()).max(STILL)
                 }
                 Standing::Waiting => STILL,
                 _ => Duration::ZERO,

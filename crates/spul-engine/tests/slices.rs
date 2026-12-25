@@ -35,6 +35,7 @@ import asyncio, http.client, http.server, json, os, signal, socket, sys, threadi
 # The first request would build this, which takes most of a second on
 # Windows. Spul cannot see a request that a thread has yet to send, so it
 # could let one answer a reorder holds go before the others are asked for.
+urllib.request.install_opener(urllib.request.build_opener())
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()

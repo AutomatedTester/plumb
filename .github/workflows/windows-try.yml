@@ -8,28 +8,14 @@ concurrency:
   group: windows-try
   cancel-in-progress: true
 jobs:
-  slow:
+  pg:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3, 4]
-        hogs: [8, 12]
-    defaults:
-      run:
-        shell: bash
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-      RUSTFLAGS: -D warnings
+        hogs: [0, 8, 24]
     steps:
       - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: spul-windows, save-if: false }
-      - name: Under load
-        run: |
-          cargo test -p spul-engine --test slices --no-run --message-format json > build.json
-          exe=$(python -c "import json; print([m['executable'] for m in map(json.loads, open('build.json')) if m.get('executable') and m['target']['name'] == 'slices'][0])")
-          echo "$exe"
-          cd crates/spul-engine
-          python ../../loop.py "$exe" 1200 ${{ matrix.hogs }}
+      - shell: bash
+        run: SPUL_POSTGRES_BIN="$PGBIN" node pgtry.mjs 420 ${{ matrix.hogs }}
