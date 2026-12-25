@@ -1848,12 +1848,43 @@ var __spulTree = (() => {
     }
     return e;
   }
+  var DRAWN = /* @__PURE__ */ new Set([
+    "img",
+    "video",
+    "canvas",
+    "iframe",
+    "embed",
+    "object",
+    "input",
+    "textarea",
+    "select",
+    "progress",
+    "meter"
+  ]);
+  function paintOf(el) {
+    const t = tag(el);
+    if (DRAWN.has(t) || el instanceof el.ownerDocument.defaultView.SVGElement) return "all";
+    if (t.includes("-") && !el.shadowRoot) return "all";
+    for (const pseudo of ["::before", "::after"]) {
+      const st = getComputedStyle(el, pseudo);
+      if (st.content === "none" || st.content === "normal" || st.opacity === "0") continue;
+      if (st.content.includes("url(") || drawsBox(st)) return "all";
+    }
+    return drawsBox(getComputedStyle(el)) ? "box" : "nothing";
+  }
+  function drawsBox(st) {
+    const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
+    if (!clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none") return true;
+    if (st.boxShadow.includes("inset")) return true;
+    return [st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth].some((w) => parseFloat(w) > 4);
+  }
   var Builder = class {
     ids;
     next;
     doc;
     focused;
     opacity = /* @__PURE__ */ new Map();
+    paint = /* @__PURE__ */ new Map();
     /** Elements that are nodes of the snapshot; text under any other element belongs to its nearest one. */
     nodes = /* @__PURE__ */ new Set();
     emitted = /* @__PURE__ */ new Map();
@@ -2054,7 +2085,7 @@ var __spulTree = (() => {
     /**
      * Rendered but not really visible: zero size, transparent, inert, placed
      * off the page, clipped away by an overflow container, or covered at every
-     * sample point. `boxes` are the element's client rects (several when
+     * sample point by something that paints. `boxes` are the element's client rects (several when
      * inline content wraps); `self` is what a hit-test must land in.
      */
     hiddenAt(el, boxes, self) {
@@ -2077,9 +2108,40 @@ var __spulTree = (() => {
           inView = true;
           const hit = deepElementFromPoint(this.doc, x, y);
           if (self.some((s) => contains(s, hit))) return false;
+          if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc.elementsFromPoint(x, y), x, y, self)) return false;
         }
       }
       return inView;
+    }
+    /**
+     * Whether `self` can be seen at a point through what lies over it there,
+     * such as a link stretched over its card, or an empty layer that catches
+     * clicks. Undefined when `there`, topmost first, has nothing that settles it.
+     */
+    showsThrough(there, x, y, self, within = []) {
+      const inside = /* @__PURE__ */ new Map();
+      for (const [i, e] of there.entries()) {
+        const shadow = e.shadowRoot;
+        if (shadow && !within.includes(shadow)) {
+          let left = inside.get(shadow);
+          if (!left) inside.set(shadow, left = shadow.elementsFromPoint(x, y));
+          const more = left.every((l) => l.getRootNode() === shadow) && there.includes(e, i + 1);
+          const run = left.splice(0, more ? 1 : left.length);
+          const inner = this.showsThrough(run, x, y, self, [...within, shadow]);
+          if (inner !== void 0) return inner;
+          if (more) continue;
+        }
+        if (self.some((s) => contains(s, e))) return true;
+        if (this.paintsAt(e, x, y)) return false;
+      }
+      return void 0;
+    }
+    paintsAt(el, x, y) {
+      if (this.transparent(el)) return false;
+      let paint = this.paint.get(el);
+      if (paint === void 0) this.paint.set(el, paint = paintOf(el));
+      if (paint !== "box") return paint === "all";
+      return [...el.getClientRects()].some((b) => x >= b.left && x < b.right && y >= b.top && y < b.bottom);
     }
     /** Whether an overflow-clipping ancestor cuts the box away entirely. */
     clipped(el, r) {
