@@ -82,7 +82,7 @@ when "jobs"
   File.write(queue = App.root.join("queue.yml"), often.to_yaml)
   options = { mode: ENV.fetch("MODE", "fork"), config_file: queue, skip_recurring: true }
   if ENV["RECURRING"]
-    File.write(tasks = App.root.join("recurring.yml"), { "development" => { "note" => { "class" => "NoteJob", "schedule" => "every second" } } }.to_yaml)
+    File.write(tasks = App.root.join("recurring.yml"), { Rails.env => { "note" => { "class" => "NoteJob", "schedule" => "every second" } } }.to_yaml)
     options.update(skip_recurring: false, recurring_schedule_file: tasks)
   end
   puts "loaded"
