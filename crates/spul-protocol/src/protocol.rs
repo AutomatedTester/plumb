@@ -1031,6 +1031,7 @@ pub enum ServiceEventPhase {
     Started,
     Finished,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

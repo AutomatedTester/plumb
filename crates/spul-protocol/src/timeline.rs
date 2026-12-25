@@ -286,6 +286,8 @@ pub enum JobPhase {
     Started,
     Finished,
     Failed,
+    /// Taken off the queue before it started.
+    Cancelled,
 }
 
 /// The body of an event on the service stream: one thing a service did, as

@@ -272,7 +272,7 @@
           "required": ["kind", "phase", "queue", "job", "id"],
           "properties": {
             "kind": { "const": "job" },
-            "phase": { "enum": ["queued", "started", "finished", "failed"] },
+            "phase": { "description": "cancelled: taken off the queue before it started.", "enum": ["queued", "started", "finished", "failed", "cancelled"] },
             "queue": { "type": "string", "minLength": 1 },
             "job": { "description": "The job's kind, such as send-order-email.", "type": "string", "minLength": 1 },
             "id": { "description": "This job's id in its queue.", "type": "string", "minLength": 1 },
