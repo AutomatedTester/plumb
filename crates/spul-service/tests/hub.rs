@@ -843,3 +843,51 @@ async fn a_job_is_recorded_queued_before_the_worker_that_was_quicker_started_it(
     jobs(&hub, &mut events, &mut [&mut worker]).await;
     assert!(hub.busy("s1").iter().all(|(_, w)| w.id != "mail 2"));
 }
+
+#[tokio::test]
+async fn jobs_that_fall_due_together_start_without_waiting_to_be_queued() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+    send(&mut web, job_work(&[], true)).await;
+    for id in ["1", "2", "3"] {
+        send(&mut web, queued_for_later(id)).await;
+    }
+    jobs(&hub, &mut events, &mut [&mut web, &mut worker]).await;
+    advance(&hub, START + 600_000.0, &mut [&mut web, &mut worker]).await;
+    // The web process lists them now that they are due.
+    send(&mut web, job_work(&["1", "2", "3"], true)).await;
+    jobs(&hub, &mut events, &mut [&mut web]).await;
+    let asked = std::time::Instant::now();
+    for id in ["1", "2", "3"] {
+        send(&mut worker, job_step("cart", "started", id)).await;
+    }
+    let left = jobs(&hub, &mut events, &mut [&mut worker]).await;
+    assert!(left.is_empty(), "{left:?}");
+    assert!(asked.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn a_job_nobody_was_heard_to_queue_is_waited_for_once_it_is_queued_again() {
+    let (hub, mut events, url) = hub().await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 1).await;
+    // In the database from the start: it fails, and is tried again at once.
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    send(&mut worker, job_step("cart", "failed", "1")).await;
+    send(&mut worker, job_work(&["1"], true)).await;
+    send(&mut worker, job_step("cart", "queued", "1")).await;
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut worker]).await,
+        ["mail 1"]
+    );
+    // Another is moved, by a process that did not queue it.
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    send(&mut worker, job_step("cart", "cancelled", "2")).await;
+    send(&mut worker, job_work(&["2"], true)).await;
+    send(&mut worker, job_step("cart", "queued", "2")).await;
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut worker]).await,
+        ["mail 2"]
+    );
+}
