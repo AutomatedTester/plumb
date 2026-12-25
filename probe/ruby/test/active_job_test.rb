@@ -41,11 +41,13 @@ class ActiveJobTest < Minitest::Test
     skip PostgresServer.missing if PostgresServer.missing
     skip "no fork here" if mode == "fork" && !Process.respond_to?(:fork)
     env = { "DATABASE_URL" => PostgresServer.database("jobs_#{rand(1_000_000_000)}"), "MODE" => mode, **more }
+    runner = FakeDaemon.new(clock: "virtual", seed: 0)
+    # Rails takes a while to load, so both load at once.
+    runner.start(nil, file: APP, args: ["jobs"], env:)
+    jobs = Processes.new(runner)
     FakeDaemon.run(nil, file: APP, args: ["web"], env:) do |web, peer|
-      assert_equal "ready", web.line(20)
-      runner = FakeDaemon.new(clock: "virtual", seed: 0)
-      runner.start(nil, file: APP, args: ["jobs"], env:)
-      jobs = Processes.new(runner)
+      assert_equal %w[ready loaded], [web.line(60), runner.line(60)]
+      runner.go_on
       done = 0
       # Does it, and waits until all that the probe says of it has arrived.
       act = lambda do |line|
@@ -54,10 +56,10 @@ class ActiveJobTest < Minitest::Test
         peer.wait_for("the end of #{line}") { |m| m["items"]&.any? { |i| i["id"] == "done #{done}" } }
       end
       yield act, peer, jobs
-    ensure
-      runner&.end_politely
-      runner&.stop
     end
+  ensure
+    runner&.end_politely
+    runner&.stop
   end
 
   def queued(peer) = peer.messages.filter_map { |m| m["body"] }.select { |b| b["phase"] == "queued" }
