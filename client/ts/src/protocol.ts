@@ -828,7 +828,7 @@ export interface Methods {
     params: { run: string; streams?: Stream[]; from_seq?: number; to_seq?: number; max_bytes?: number };
     result: { events: Event[]; bytes: number; next_seq?: number; handles?: string[] };
   };
-  "build.run": { params: { targets?: string[]; max_bytes?: number }; result: RunResult };
+  "build.run": { params: { targets?: string[]; filter?: string; max_bytes?: number }; result: RunResult };
   "test.run": { params: { selection: "all" | "affected"; filter?: string; max_bytes?: number }; result: RunResult };
   "clock.advance": {
     /** Exactly one of ms and to. */
