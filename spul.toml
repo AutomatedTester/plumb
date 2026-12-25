@@ -85,6 +85,17 @@ env = [
   "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
 ]
 
+# The Nuxt shop: the suite on its production build (examples/shop-nuxt).
+[build.targets."npm:@spul/shop-nuxt"]
+inputs = ["e2e/src", "examples/shop/suite"]
+deps = ["cargo:spul", "npm:shop-nuxt", "npm:@spul/client", "npm:@spul/probe-node"]
+world = true
+env = [
+  "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES", "SPUL_PROBE_NODE",
+  "SPUL_CHROMEDRIVER", "SPUL_CHROME", "SPUL_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
+]
+
 # The scenarios that play each skill in skills/ on a copy of the checkout, its
 # suite, client and probes included, with e2e's helpers.
 # SPUL_SKILL_REPLAYS=0 leaves out the plays with a step cut out, and `only`
@@ -320,6 +331,15 @@ slice = "checkout"
 match = { url = "http://cart/*" }
 response = { dir = "examples/shop-vue/dist", fallback = "index.html", except = ["/api/*"] }
 
+# The Nuxt shop runs whole. Only the mail provider is somebody else's.
+[[world.overrides]]
+tests = "@spul/shop-nuxt::*"
+slice = "shop-nuxt"
+
+[world.overrides.fixtures.shop-nuxt-mail]
+match = { method = "POST", url = "https://mail.example.com/send" }
+response = { status = 202 }
+
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
 # on, its port, its database, its declared periodic work and whether it
@@ -357,3 +377,25 @@ migrations = "examples/checkout/db/cart/migrations"
 [databases.pricing]
 engine = "postgres"
 migrations = "examples/checkout/db/pricing/migrations"
+
+# The shop in Nuxt: one server, which also sends the receipts, and its
+# database, migrated by its own command.
+[services.shop-nuxt]
+start = ["node", ".output/server/index.mjs"]
+dir = "examples/shop-nuxt"
+runtime = "node"
+port = 4011
+database = "shop-nuxt"
+ready = "/healthz"
+env = { NODE_ENV = "production", NUXT_MAIL_URL = "https://mail.example.com/send" }
+
+[slices.shop-nuxt]
+services = ["shop-nuxt"]
+
+[databases.shop-nuxt]
+engine = "postgres"
+
+[databases.shop-nuxt.migrate]
+command = ["node", "node_modules/drizzle-kit/bin.cjs", "migrate"]
+dir = "examples/shop-nuxt"
+inputs = ["examples/shop-nuxt/drizzle.config.ts", "examples/shop-nuxt/server/database", "examples/shop-nuxt/pnpm-lock.yaml"]
