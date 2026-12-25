@@ -299,12 +299,76 @@ async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
 }
 
 #[tokio::test]
-async fn an_endless_poll_moves_the_clock_for_one_tap_however_it_reads_its_answers() {
+async fn a_poll_that_the_page_cancels_does_not_keep_later_timers_from_running() {
+    for (ask, cancel) in [
+        (
+            "x = new XMLHttpRequest(); x.open('GET', '/'); x.onload = next; x.send();",
+            "x.abort();",
+        ),
+        (
+            "x = new AbortController(); fetch('/', { signal: x.signal }).then(next, () => {});",
+            "x.abort(); await 0; await 0; await 0; await 0;",
+        ),
+        (
+            "x = new AbortController(); \
+             fetch(new Request('/', { signal: x.signal })).then(next, () => {});",
+            "x.abort(); await 0; await 0; await 0; await 0;",
+        ),
+    ] {
+        let page = format!(
+            r#"<button onclick="again()">Poll</button>
+              <button onclick="setTimeout(save, 250)">Save</button><script>
+              let x;
+              const next = () => setTimeout(again, 200);
+              function again() {{ {ask} }}
+              async function save() {{ {cancel} setTimeout(() => say('Saved'), 100); }}
+              </script>"#
+        );
+        let Some(app) = app("", &[("/", &page)]).await else {
+            return;
+        };
+        app.tap("Poll").await;
+        app.tap("Save").await;
+        assert_eq!(app.says().await, ["Saved at 1350"], "{cancel}");
+        app.end().await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_no_soon_timer_asked_for_joins_no_other_answers_chain() {
+    // The poll's answer keeps the page busy until the other is there too: an
+    // event's time is real.
+    let page = r#"<button onclick="again()">Poll</button>
+      <button onclick="setTimeout(load, 500)">Load</button><button>Other</button><script>
+      const real = () => new Event('now').timeStamp;
+      const again = () => fetch('/').then(() => {
+        setTimeout(again, 250);
+        for (const end = real() + 100; real() < end; );
+      });
+      const load = () => fetch('/').then(() => setTimeout(() => say('Shown'), 100));
+      </script>"#;
+    let Some(app) = app("", &[("/", page)]).await else {
+        return;
+    };
+    app.tap("Poll").await;
+    app.tap("Load").await;
+    app.call(Method::ClockAdvance, json!({"ms": 500}))
+        .await
+        .unwrap();
+    app.tap("Other").await;
+    assert_eq!(app.says().await, ["Shown at 1600"]);
+    app.end().await;
+}
+
+#[tokio::test]
+async fn an_endless_poll_moves_the_clock_for_one_tap() {
     for ask in [
         "fetch('/').then((r) => r.json()).catch(() => {}).then(next)",
         "fetch('/').then(next)",
         "fetch('http://nowhere.test/').catch(next)",
         "{ const x = new XMLHttpRequest(); x.open('GET', '/'); x.onload = next; x.send(); }",
+        "{ const x = new XMLHttpRequest(); x.open('GET', '/'); \
+           x.onreadystatechange = () => x.readyState === 4 && next(); x.send(); }",
     ] {
         let page = format!(
             r#"<button onclick="again()">Go</button><button>Other</button><script>
