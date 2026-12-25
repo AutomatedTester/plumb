@@ -12,6 +12,11 @@
 //!   package, as uv treats it). Local projects it requires are installed
 //!   editable too. The install is skipped while what it installs is
 //!   unchanged.
+//! - A project with a `uv.lock` beside its `pyproject.toml` is uv's: `uv
+//!   sync --locked` makes its environment and installs exactly what is
+//!   locked, with the same test extras and groups. uv chooses the
+//!   interpreter (the project's `.python-version`), unless `SPUL_PYTHON`
+//!   does.
 //! - Tests run in that environment with pytest, which also runs
 //!   `unittest`-style tests; it is installed there when the project does
 //!   not require it itself. A Django project (`manage.py` beside its
@@ -59,6 +64,9 @@ const DJANGO_RUNNER: &str = include_str!("django_runner.py");
 pub struct Python {
     root: PathBuf,
     python: OsString,
+    /// Whether `python` was asked for, which uv is then told too.
+    chosen: bool,
+    uv: OsString,
     commands: Commands,
 }
 
@@ -66,17 +74,19 @@ impl Python {
     /// The adapter for the projects under `root`, using `SPUL_PYTHON`, or
     /// else `python3` (`python` on Windows), to create environments.
     pub fn new(root: impl Into<PathBuf>) -> Python {
-        let python = std::env::var_os("SPUL_PYTHON")
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        let asked = std::env::var_os("SPUL_PYTHON").filter(|p| !p.is_empty());
+        let chosen = asked.is_some();
+        let python =
+            asked.unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
         Python {
             root: root.into(),
             python,
+            chosen,
+            uv: "uv".into(),
             commands: Commands::default(),
         }
     }
 
-    /// Whether any project lives under the root.
     /// Whether any project lives under the root. A `pyproject.toml` that
     /// cannot be read counts, so that its error is reported, not ignored.
     pub fn has_projects(&self) -> bool {
@@ -132,7 +142,11 @@ impl BuildAdapter for Python {
                     },
                     inputs: inputs(&p.dir, &p.nested)?,
                     deps: deps.into_iter().collect(),
-                    stamps: vec![version.clone()],
+                    stamps: vec![if p.locked_by_uv() {
+                        self.uv_version(p)?
+                    } else {
+                        version.clone()
+                    }],
                 })
             })
             .collect()
@@ -189,7 +203,13 @@ impl BuildAdapter for Python {
                 items.push(item(&name, ItemOutcome::Pass, None));
                 continue;
             }
-            let mut cmd = Command::new(&self.python);
+            // uv's project may need a newer Python than the one Spul has.
+            let own = p.venv_python();
+            let mut cmd = if p.locked_by_uv() && own.is_file() {
+                Command::new(own)
+            } else {
+                Command::new(&self.python)
+            };
             cmd.args(["-m", "compileall", "-q"])
                 .args(&sources)
                 .current_dir(&p.dir)
@@ -272,16 +292,21 @@ impl PyProject {
             .collect()
     }
 
+    /// The dependency groups installed for tests.
+    fn test_groups(&self) -> Vec<&str> {
+        TEST_EXTRAS
+            .iter()
+            .copied()
+            .filter(|g| self.groups.contains_key(*g))
+            .collect()
+    }
+
     /// The requirements of the dependency groups installed for tests,
     /// following `include-group`.
     fn test_group_requirements(&self) -> Vec<&str> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut todo: Vec<&str> = TEST_EXTRAS
-            .iter()
-            .copied()
-            .filter(|g| self.groups.contains_key(*g))
-            .collect();
+        let mut todo = self.test_groups();
         while let Some(g) = todo.pop() {
             if !seen.insert(g) {
                 continue;
@@ -341,6 +366,10 @@ impl Project {
             .into_iter()
             .filter_map(requirement_name)
             .any(|n| n == "pytest")
+    }
+
+    fn locked_by_uv(&self) -> bool {
+        self.dir.join("uv.lock").is_file()
     }
 
     /// Whether its tests are Django's: run by `manage.py test`, unless the
@@ -429,9 +458,85 @@ impl Python {
         Ok(text.trim().to_lowercase())
     }
 
+    /// The version of the interpreter uv runs the project with, such as
+    /// `python 3.13.1`: the environment's, or the one it would make it with.
+    fn uv_version(&self, p: &Project) -> ToolResult<String> {
+        let mut cmd = self.uv(p);
+        cmd.args(["python", "find", "--show-version"]);
+        if self.chosen {
+            cmd.arg(&self.python);
+        }
+        let out = self.run_uv(p, &mut cmd)?;
+        // None may be installed yet that fits: uv downloads one to build.
+        let version = String::from_utf8_lossy(&out.stdout);
+        Ok(match out.status.success() {
+            true => format!("python {}", version.trim()),
+            false => "python uv installs".to_string(),
+        })
+    }
+
+    fn uv(&self, p: &Project) -> Command {
+        let mut cmd = Command::new(&self.uv);
+        cmd.current_dir(&p.dir)
+            .stdin(Stdio::null())
+            // The project's own environment, whichever one Spul runs in.
+            .env_remove("VIRTUAL_ENV")
+            .env("UV_PROJECT_ENVIRONMENT", p.dir.join(VENV));
+        cmd
+    }
+
+    fn run_uv(&self, p: &Project, cmd: &mut Command) -> ToolResult<Output> {
+        run(&self.commands, cmd).map_err(|e| {
+            let lock = p.dir.join("uv.lock");
+            internal(format!(
+                "{e} (it is needed for {}: https://docs.astral.sh/uv/)",
+                lock.display()
+            ))
+        })
+    }
+
+    /// Installs what `uv.lock` holds for the project and its tests. uv
+    /// itself sees at once that there is nothing to do.
+    fn sync(&self, p: &Project) -> Result<(), NotInstalled> {
+        let mut cmd = self.uv(p);
+        cmd.args(["sync", "--locked", "--quiet"]);
+        for extra in p.manifest.test_extras() {
+            cmd.args(["--extra", extra]);
+        }
+        for group in p.manifest.test_groups() {
+            cmd.args(["--group", group]);
+        }
+        if self.chosen {
+            cmd.arg("--python").arg(&self.python);
+        }
+        let own_pytest = p.declares_pytest() || p.tested_by_django();
+        if !own_pytest {
+            // Leave the pytest that is added below.
+            cmd.arg("--inexact");
+        }
+        let out = self.run_uv(p, &mut cmd)?;
+        if !out.status.success() {
+            return Err(format!("uv sync failed: {}", failure(&out)).into());
+        }
+        if !own_pytest {
+            let mut cmd = self.uv(p);
+            cmd.args(["pip", "install", "--quiet", "--python"])
+                .arg(p.venv_python())
+                .arg("pytest");
+            let out = self.run_uv(p, &mut cmd)?;
+            if !out.status.success() {
+                return Err(format!("uv pip install failed: {}", failure(&out)).into());
+            }
+        }
+        Ok(())
+    }
+
     /// Creates the project's environment if it has none, and installs into
     /// it what its tests need, unless that is already installed.
     fn install(&self, projects: &[Project], p: &Project) -> Result<(), NotInstalled> {
+        if p.locked_by_uv() {
+            return self.sync(p);
+        }
         let venv = p.dir.join(VENV);
         let python = p.venv_python();
         let version = self.version()?;
@@ -921,7 +1026,7 @@ fn failure(out: &Output) -> String {
         .collect();
     let line = lines
         .iter()
-        .find(|l| l.starts_with("ERROR") || l.contains("Error"))
+        .find(|l| l.starts_with("ERROR") || l.starts_with("error:") || l.contains("Error"))
         .or(lines.first());
     match line {
         Some(l) => format!("exited with {code}: {l}"),
@@ -1226,6 +1331,7 @@ mod tests {
              def test_others():\n    assert not find_spec('attr')\n",
         );
         let mut py = Python::new(t.path());
+        py.uv = uv().clone();
         lock(t.path());
         (t, py)
     }
@@ -1292,6 +1398,7 @@ mod tests {
         write(t.path(), "pyproject.toml", LOCKED);
         write(t.path(), "uv.lock", "");
         let mut py = Python::new(t.path());
+        py.uv = t.path().join("no-uv").into();
         for e in [
             py.targets().unwrap_err(),
             py.build(&["py:app".into()]).unwrap_err(),
