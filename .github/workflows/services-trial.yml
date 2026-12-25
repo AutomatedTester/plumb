@@ -24,36 +24,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { shared-key: spul-windows, save-if: false }
       - uses: taiki-e/install-action@nextest
-      - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm }
-      - run: npm ci
-      - run: |
-          echo "SPUL_POSTGRES_BIN=$PGBIN" >> "$GITHUB_ENV"
-          echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\stage0\\spul.exe" >> "$GITHUB_ENV"
+      - name: Databases built by a command
+        run: |
           mkdir -p out
-          cargo build -p spul && mkdir -p target/stage0 && cp target/debug/spul.exe target/stage0/
-          npm run build -w client/ts -w probe/node -w @spul/sample-express -w @spul/sample-nest
-          for d in probe/python probe/conformance/samples/flask; do
-            (cd $d && python -m venv .venv && .venv/Scripts/python -m pip install -q $(python -c "import tomllib;p=tomllib.load(open('pyproject.toml','rb'))['project'];print(' '.join(x.replace(' ','') for x in p['dependencies']+p['optional-dependencies']['test']))"))
-          done
-      - name: Redis, by a server that works alike
-        continue-on-error: true
-        run: |
-          choco install memurai-developer -y --no-progress > out/choco.log 2>&1 || tail -20 out/choco.log
-          net stop Memurai || true
-          ls "/c/Program Files/Memurai/memurai.exe"
-          echo 'SPUL_REDIS_SERVER=C:\Program Files\Memurai\memurai.exe' >> "$GITHUB_ENV"
-          echo "SPUL_REQUIRE_REDIS=1" >> "$GITHUB_ENV"
-      - name: How long a stopped server answers
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test -p spul-service --test services how_long -- --nocapture > out/late.log 2>&1 || true
-          grep -aE "LATE|panicked|^error" -A2 out/late.log | head -60
-      - name: The Node.js probe with Redis and BullMQ
-        if: ${{ !cancelled() }}
-        run: |
-          (cd probe/conformance && for i in 1 2 3 4 5 6; do node --test --test-timeout=300000 --test-force-exit --test-reporter=tap test/service.test.ts test/redis.test.ts test/bullmq.test.ts >> ../../out/probe-redis.log 2>&1 || true; done; tasklist | grep -c node.exe || true)
-          grep -aE "^ *not ok|error:|^# (pass|fail|skipped)" -A3 out/probe-redis.log | cut -c1-900 | head -120
+          echo "SPUL_POSTGRES_BIN=$PGBIN" >> "$GITHUB_ENV"
+          export SPUL_POSTGRES_BIN="$PGBIN"
+          for i in 1 2 3 4 5; do cargo test -p spul-service --test postgres >> out/pg.log 2>&1 || true; done
+          grep -aE "FAILED|panicked|^error|test result|leaves_running|stopping_ends|dead_link" -A3 out/pg.log | cut -c1-600 | head -150
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: out, path: out }
