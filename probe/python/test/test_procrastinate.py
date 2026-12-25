@@ -280,6 +280,19 @@ def test_a_periodic_job_runs_when_the_clock_passes_its_time(tmp_path, port):  # 
     asyncio.run(main())
 
 
+def test_a_worker_that_hears_of_no_new_jobs_runs_a_periodic_one_at_once(tmp_path, port):  # noqa: F811
+    # It would look again after 5 s. A worker that has just started is one too,
+    # until its connection that listens for jobs is there.
+    async def main():
+        async with Shop(tmp_path, port, "--no-listen-notify") as shop:
+            await shop.order("sent")
+            await until(lambda: len(shop.jobs()) == 3, "the worker to run")
+            await shop.daemon.advance(START + 31 * MINUTES)
+            await until(lambda: len(shop.jobs("app.tidy")) == 3, "the periodic job", timeout=3)
+
+    asyncio.run(main())
+
+
 def test_what_the_clock_passes_is_work_at_once(tmp_path, port):  # noqa: F811
     async def main():
         async with Shop(tmp_path, port) as shop:

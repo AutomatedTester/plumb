@@ -29,6 +29,9 @@ _TRACE = "spul_traceparent"
 #: The run of the job that a task of the worker's is for.
 _run = contextvars.ContextVar("spul_procrastinate_run", default=None)
 
+#: Has the worker look for jobs at once, in the task that queues its periodic
+#: ones.
+_look = contextvars.ContextVar("spul_procrastinate_look", default=None)
 
 #: Whether ``JobManager.retry_job`` is what tries a job again.
 _retrying = contextvars.ContextVar("spul_procrastinate_retrying", default=False)
@@ -121,6 +124,11 @@ def _instrument_manager(probe, Manager):
         id = await defer_periodic_job(self, job, *args, **kwargs)
         if id is not None:  # Not another worker's already.
             report([job.evolve(id=id)])
+            look = _look.get()
+            if look is not None and probe.clock is not None:
+                # The database tells the worker only once it listens, and a
+                # worker may be told not to: it would look seconds from now.
+                look()
         return id
 
     @functools.wraps(fetch_job)
@@ -342,6 +350,7 @@ def _instrument_worker(probe, Worker):
 
     async def _periodic_deferrer(self):
         _clock.own_time.set(False)
+        _look.set(self._new_job_event.set)
         with _db.its_own(False):
             return await periodic_deferrer(self)
 
