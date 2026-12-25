@@ -1011,6 +1011,84 @@ mod tests {
         }
     }
 
+    /// One step of the request `id`, at its `hop`th redirect.
+    fn step(id: &str, hop: u64, phase: &str, method: &str) -> (Stream, Value) {
+        let mut body = json!({"phase": phase, "request": id, "method": method, "url": "/api/pay"});
+        if hop > 0 {
+            body["redirect_count"] = hop.into();
+        }
+        (Stream::Network, body)
+    }
+
+    fn pay(predicate: HistoryPredicate, run: Vec<(Stream, Value)>) -> AssertResult {
+        let mut post = on(Stream::Network);
+        post.method = Some("POST".into());
+        post.url = Some("/api/pay".into());
+        let other = (predicate == HistoryPredicate::Before).then(|| on(Stream::Log));
+        let params = history(predicate, post, other);
+        assert_history(&FakeTimeline::with(run), "r1", &params).unwrap()
+    }
+
+    #[test]
+    fn a_network_request_counts_once_at_its_first_step() {
+        for last in ["response", "error", "refused"] {
+            let run = vec![step("1", 0, "request", "POST"), step("1", 0, last, "POST")];
+            let r = pay(HistoryPredicate::Once, run);
+            assert_eq!(r.outcome, Outcome::Pass, "{last}: {}", r.detail);
+            assert_eq!(r.events, Some(vec![0]), "{last}");
+        }
+        // One the gate refused may have no other step.
+        let r = pay(
+            HistoryPredicate::Once,
+            vec![step("1", 0, "refused", "POST")],
+        );
+        assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
+        let r = pay(
+            HistoryPredicate::Never,
+            vec![step("1", 0, "refused", "POST")],
+        );
+        assert_eq!(r.outcome, Outcome::Fail, "{}", r.detail);
+    }
+
+    #[test]
+    fn requests_and_the_hops_of_a_redirect_count_apart() {
+        // Side by side, so the steps of one are among those of the other.
+        let two = vec![
+            step("1", 0, "request", "POST"),
+            step("2", 0, "request", "POST"),
+            step("1", 0, "response", "POST"),
+            step("2", 0, "response", "POST"),
+        ];
+        let r = pay(HistoryPredicate::Once, two);
+        assert_eq!(r.outcome, Outcome::Fail, "{}", r.detail);
+        assert_eq!(r.events, Some(vec![0, 1]));
+
+        let redirected = vec![
+            step("1", 0, "request", "POST"),
+            step("1", 0, "response", "POST"),
+            step("1", 1, "request", "POST"),
+            step("1", 1, "response", "POST"),
+        ];
+        let r = pay(HistoryPredicate::Once, redirected);
+        assert_eq!(r.outcome, Outcome::Fail, "{}", r.detail);
+        assert_eq!(r.events, Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn before_compares_a_request_by_its_first_step() {
+        let log = || (Stream::Log, json!({"text": "paid"}));
+        let r = pay(
+            HistoryPredicate::Before,
+            vec![
+                step("1", 0, "request", "POST"),
+                log(),
+                step("1", 0, "response", "POST"),
+            ],
+        );
+        assert_eq!(r.outcome, Outcome::Pass, "{}", r.detail);
+        assert_eq!(r.events, Some(vec![0, 1]));
+    }
+
     fn checkout_run_with_node_names() -> FakeTimeline {
         FakeTimeline::with(vec![(
             Stream::Action,
