@@ -181,6 +181,7 @@ def instrument_asyncpg(probe):
 
 def instrument_psycopg(probe):
     """Instruments psycopg (version 3) once it is imported."""
+    after_import("psycopg._connection_base", _instrument_psycopg_connection)
     after_import("psycopg.cursor", lambda module: _instrument_psycopg_cursors(probe, module))
     after_import("psycopg.cursor_async", lambda module: _instrument_psycopg_many_async(probe, module.AsyncCursor))
     # What its pools check a connection with.
@@ -227,6 +228,49 @@ def _unseen(cursor):
 
 def _sent(probe, cursor, query, bound):
     return _Query(probe, cursor._conn.info.dbname or "postgres", _psycopg_statement(cursor, query, bound))
+
+
+def once_committed(report, connection=None, django=None):
+    """Calls ``report`` once what was just done on a connection is committed,
+    and never if it is rolled back: psycopg's ``connection``, or Django's of
+    the alias ``django``. With neither, it is committed already."""
+    # In the trace it was done in, whatever commits it.
+    report = functools.partial(contextvars.copy_context().run, report)
+    if django is not None:
+        from django.db import transaction
+
+        try:
+            transaction.on_commit(report, using=django, robust=True)
+        except transaction.TransactionManagementError:
+            # The application commits by hand, which nothing tells of.
+            report()
+    elif getattr(connection, "pgconn", None) is None or _is_idle(connection):
+        report()
+    else:
+        connection.__dict__.setdefault("_spul_committed", []).append(report)
+
+
+def _is_idle(connection):
+    return connection.pgconn.transaction_status == 0  # PQTRANS_IDLE
+
+
+def _instrument_psycopg_connection(module):
+    BaseConnection = module.BaseConnection
+    exec_command = BaseConnection._exec_command
+
+    # Commits and rolls back, for sync and async connections alike.
+    @functools.wraps(exec_command)
+    def _exec_command(self, *args, **kwargs):
+        result = yield from exec_command(self, *args, **kwargs)
+        if "_spul_committed" in self.__dict__ and _is_idle(self):
+            reports = self.__dict__.pop("_spul_committed")
+            # What failed is rolled back when it is told to commit.
+            if (getattr(result, "command_status", None) or b"").startswith(b"COMMIT"):
+                for report in reports:
+                    report()
+        return result
+
+    BaseConnection._exec_command = _exec_command
 
 
 def _instrument_psycopg_cursors(probe, module):

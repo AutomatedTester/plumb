@@ -26,6 +26,7 @@ moves only when the daemon sends ``clock.advance``. See spec/probe.md,
 
 import asyncio
 import asyncio.base_events
+import contextvars
 import datetime as _datetime
 import gc
 import sys
@@ -48,7 +49,7 @@ _real_call_at = asyncio.base_events.BaseEventLoop.call_at
 
 #: Libraries whose own timers (keep-alive, timeouts) the service does not
 #: wait on: a timer set from their code is the library's, not the service's.
-LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "gunicorn", "httpcore", "httpx", "psycopg", "psycopg_pool", "uvicorn", "websockets")
+LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "gunicorn", "httpcore", "httpx", "procrastinate", "psycopg", "psycopg_pool", "uvicorn", "websockets")
 
 #: Modules of web servers that keep the real clock, since what they time is
 #: themselves and other processes: whether a worker is still alive, and when
@@ -66,6 +67,10 @@ SERVERS = (
     "waitress.channel",
     "waitress.server",
 )
+
+#: Whether a library runs something of its own that keeps real time, such as
+#: a worker that looks for jobs: every timer set in it then does.
+own_time = contextvars.ContextVar("spul_own_time", default=False)
 
 #: What sets a timer on behalf of the code that called it: who that was
 #: decides whose timer it is.
@@ -119,6 +124,8 @@ class VirtualClock:
         self.seed = seed
         #: For ``uuid.uuid4``, apart from the ``random`` module's own stream.
         self.random = _random.Random(seed)
+        #: Called once ``clock.advance`` has moved the clock.
+        self.moved = []
         #: For the timers of ``SERVERS``.
         self.real_timers = _RealTimers()
 
@@ -292,6 +299,8 @@ class VirtualClock:
                 for timer in waiting:
                     heapq.heappush(self._library, (timer.due, timer.seq, timer))
         self._hooks.changed()
+        for moved in list(self.moved):
+            moved()
         return self.state(fired)
 
     def _run_on_loop(self, timer):
@@ -483,7 +492,7 @@ def _install_loop(clock, Loop):
         if self.is_closed():
             raise RuntimeError("Event loop is closed")
         setter = _setter(self)
-        if setter in SERVERS and not clock.released:
+        if (own_time.get() or setter in SERVERS) and not clock.released:
             return clock.real_timers.call_later(self, when - clock.monotonic(), callback, args, context)
         return clock.call_at(self, when, callback, args, context, setter.split(".", 1)[0] in LIBRARIES)
 
