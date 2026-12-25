@@ -469,24 +469,39 @@ function deepElementFromPoint(doc: Document, x: number, y: number): Element | nu
   return e;
 }
 
-const REPLACED = new Set(["img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select"]);
+const DRAWN = new Set([
+  "img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select", "progress", "meter",
+]);
 
 /**
- * Whether an element paints anything of its own over what is behind it:
- * itself, or by a `::before` or `::after`, which hit-tests report as the
- * element. Its text is not counted, as that leaves what is behind it
- * readable.
+ * What an element paints of its own over what is behind it, text aside, as
+ * that leaves what is behind it readable: nothing, its `box` alone, so only
+ * where its client rects are, or `all`, for what may lie outside them or
+ * cannot be told. Hit-tests report a `::before` or `::after` as the element
+ * and nothing says where its box is, so one that paints counts as `all`.
  */
-function paints(el: Element, faded: boolean): boolean {
-  if (faded) return false;
-  if (REPLACED.has(tag(el)) || el instanceof el.ownerDocument.defaultView!.SVGElement) return true;
-  return [undefined, "::before", "::after"].some((pseudo) => {
+type Paint = "nothing" | "box" | "all";
+
+function paintOf(el: Element): Paint {
+  const t = tag(el);
+  if (DRAWN.has(t) || el instanceof el.ownerDocument.defaultView!.SVGElement) return "all";
+  // A custom element may paint in a closed shadow root.
+  if (t.includes("-") && !el.shadowRoot) return "all";
+  for (const pseudo of ["::before", "::after"]) {
     const st = getComputedStyle(el, pseudo);
-    if (pseudo && (st.content === "none" || st.content === "normal" || st.opacity === "0")) return false;
-    // Computed colours are rgb(r, g, b), rgba(r, g, b, a) or color(... / a).
-    const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
-    return !clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none";
-  });
+    if (st.content === "none" || st.content === "normal" || st.opacity === "0") continue;
+    if (st.content.includes("url(") || drawsBox(st)) return "all";
+  }
+  return drawsBox(getComputedStyle(el)) ? "box" : "nothing";
+}
+
+function drawsBox(st: CSSStyleDeclaration): boolean {
+  // Computed colours are rgb(r, g, b), rgba(r, g, b, a) or color(... / a).
+  const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
+  if (!clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none") return true;
+  if (st.boxShadow.includes("inset")) return true;
+  // A thin border is a card's outline; a thick one can fill the box.
+  return [st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth].some((w) => parseFloat(w) > 4);
 }
 
 class Builder {
@@ -495,6 +510,7 @@ class Builder {
   private doc: Document;
   private focused: Element | null;
   private opacity = new Map<Element, boolean>();
+  private paint = new Map<Element, Paint>();
   /** Elements that are nodes of the snapshot; text under any other element belongs to its nearest one. */
   private nodes = new Set<Element>();
   emitted = new Map<Node, string>();
@@ -752,7 +768,9 @@ class Builder {
         if (x < 0 || y < 0 || x >= width || y >= height) continue;
         inView = true;
         const hit = deepElementFromPoint(this.doc, x, y);
-        if (self.some((s) => contains(s, hit)) || this.showsThrough(this.doc, x, y, self)) return false;
+        if (self.some((s) => contains(s, hit))) return false;
+        // Most often the top layer paints, and looking no further is cheap.
+        if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc, x, y, self)) return false;
       }
     }
     // Out of the viewport entirely: scrolling can bring it into view.
@@ -764,16 +782,33 @@ class Builder {
    * such as a link stretched over its card, or an empty layer that catches
    * clicks. Undefined when `root` has nothing there that settles it.
    */
-  private showsThrough(root: Document | ShadowRoot, x: number, y: number, self: Node[]): boolean | undefined {
+  private showsThrough(
+    root: Document | ShadowRoot,
+    x: number,
+    y: number,
+    self: Node[],
+    within: ShadowRoot[] = [],
+  ): boolean | undefined {
     for (const e of root.elementsFromPoint(x, y)) {
-      // A shadow root's list goes on into the document around it.
-      if (e.getRootNode() !== root) continue;
-      const inner = e.shadowRoot ? this.showsThrough(e.shadowRoot, x, y, self) : undefined;
-      if (inner !== undefined) return inner;
+      // In Chrome a shadow root's list has all there is at the point, what
+      // is slotted and what is around it too, in the order it is painted.
+      const shadow = e.shadowRoot;
+      if (shadow && !within.includes(shadow)) {
+        const inner = this.showsThrough(shadow, x, y, self, [...within, shadow]);
+        if (inner !== undefined) return inner;
+      }
       if (self.some((s) => contains(s, e))) return true;
-      if (paints(e, this.transparent(e))) return false;
+      if (this.paintsAt(e, x, y)) return false;
     }
     return undefined;
+  }
+
+  private paintsAt(el: Element, x: number, y: number): boolean {
+    if (this.transparent(el)) return false;
+    let paint = this.paint.get(el);
+    if (paint === undefined) this.paint.set(el, (paint = paintOf(el)));
+    if (paint !== "box") return paint === "all";
+    return [...el.getClientRects()].some((b) => x >= b.left && x < b.right && y >= b.top && y < b.bottom);
   }
 
   /** Whether an overflow-clipping ancestor cuts the box away entirely. */

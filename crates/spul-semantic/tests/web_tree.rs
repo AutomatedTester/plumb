@@ -445,6 +445,8 @@ article ""
         html: r##"<style>
           div { position: relative; width: 200px; height: 20px }
           div > i { position: absolute; inset: 0 }
+          div > .link { inset: auto 0 0 150px; background: red }
+          .link::after { content: ""; position: absolute; inset: 0 0 0 -150px }
           .badge::before { content: ""; position: absolute; inset: 0; background: gold }
         </style>
         <div><b>clear</b><i></i></div>
@@ -452,7 +454,11 @@ article ""
         <div><b>dimmed</b><i style="background: rgb(0 0 0 / 50%)"></i></div>
         <div><b>badged</b><i class="badge"></i></div>
         <div><b>pictured</b><i style="background-image: linear-gradient(red, blue)"></i></div>
-        <div><b>both</b><i style="background: red"></i><i></i></div>"##,
+        <div><b>both</b><i style="background: red"></i><i></i></div>
+        <div><b>shaded</b><i style="box-shadow: inset 0 0 0 50px red"></i></div>
+        <div><b>framed</b><i style="border: 10px solid red"></i></div>
+        <div><b>measured</b><progress aria-hidden="true" style="position: absolute; inset: 0; width: 100%"></progress></div>
+        <div><b>linked</b><i class="link"></i></div>"##,
         tree: r##"
 text "clear"
 text "faded"
@@ -460,6 +466,25 @@ text "dimmed" [hidden]
 text "badged" [hidden]
 text "pictured" [hidden]
 text "both" [hidden]
+text "shaded" [hidden]
+text "framed" [hidden]
+text "measured" [hidden]
+text "linked"
+"##,
+    },
+    Fixture {
+        name: "what is slotted and what is in the shadow root cover each other",
+        html: r##"<style>x-card { display: block; position: relative; width: 200px; height: 20px }</style>
+        <x-card id="over"><i style="position: absolute; inset: 0; z-index: 1; background: red"></i></x-card>
+        <x-card id="under"><b style="position: absolute; z-index: 1">slotted</b></x-card>
+        <script>
+          const layer = (z, bg) => `<i style="position: absolute; inset: 0; z-index: ${z}; background: ${bg}"></i>`;
+          over.attachShadow({ mode: "open" }).innerHTML = `<b>shadow</b><slot></slot>${layer(2, "none")}`;
+          under.attachShadow({ mode: "open" }).innerHTML = `${layer(0, "white")}<slot></slot>${layer(2, "none")}`;
+        </script>"##,
+        tree: r##"
+text "shadow" [hidden]
+text "slotted"
 "##,
     },
     Fixture {

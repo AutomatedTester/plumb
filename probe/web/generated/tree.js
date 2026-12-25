@@ -1848,16 +1848,35 @@ var __spulTree = (() => {
     }
     return e;
   }
-  var REPLACED = /* @__PURE__ */ new Set(["img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select"]);
-  function paints(el, faded) {
-    if (faded) return false;
-    if (REPLACED.has(tag(el)) || el instanceof el.ownerDocument.defaultView.SVGElement) return true;
-    return [void 0, "::before", "::after"].some((pseudo) => {
+  var DRAWN = /* @__PURE__ */ new Set([
+    "img",
+    "video",
+    "canvas",
+    "iframe",
+    "embed",
+    "object",
+    "input",
+    "textarea",
+    "select",
+    "progress",
+    "meter"
+  ]);
+  function paintOf(el) {
+    const t = tag(el);
+    if (DRAWN.has(t) || el instanceof el.ownerDocument.defaultView.SVGElement) return "all";
+    if (t.includes("-") && !el.shadowRoot) return "all";
+    for (const pseudo of ["::before", "::after"]) {
       const st = getComputedStyle(el, pseudo);
-      if (pseudo && (st.content === "none" || st.content === "normal" || st.opacity === "0")) return false;
-      const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
-      return !clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none";
-    });
+      if (st.content === "none" || st.content === "normal" || st.opacity === "0") continue;
+      if (st.content.includes("url(") || drawsBox(st)) return "all";
+    }
+    return drawsBox(getComputedStyle(el)) ? "box" : "nothing";
+  }
+  function drawsBox(st) {
+    const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
+    if (!clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none") return true;
+    if (st.boxShadow.includes("inset")) return true;
+    return [st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth].some((w) => parseFloat(w) > 4);
   }
   var Builder = class {
     ids;
@@ -1865,6 +1884,7 @@ var __spulTree = (() => {
     doc;
     focused;
     opacity = /* @__PURE__ */ new Map();
+    paint = /* @__PURE__ */ new Map();
     /** Elements that are nodes of the snapshot; text under any other element belongs to its nearest one. */
     nodes = /* @__PURE__ */ new Set();
     emitted = /* @__PURE__ */ new Map();
@@ -2087,7 +2107,8 @@ var __spulTree = (() => {
           if (x < 0 || y < 0 || x >= width || y >= height) continue;
           inView = true;
           const hit = deepElementFromPoint(this.doc, x, y);
-          if (self.some((s) => contains(s, hit)) || this.showsThrough(this.doc, x, y, self)) return false;
+          if (self.some((s) => contains(s, hit))) return false;
+          if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc, x, y, self)) return false;
         }
       }
       return inView;
@@ -2097,15 +2118,24 @@ var __spulTree = (() => {
      * such as a link stretched over its card, or an empty layer that catches
      * clicks. Undefined when `root` has nothing there that settles it.
      */
-    showsThrough(root, x, y, self) {
+    showsThrough(root, x, y, self, within = []) {
       for (const e of root.elementsFromPoint(x, y)) {
-        if (e.getRootNode() !== root) continue;
-        const inner = e.shadowRoot ? this.showsThrough(e.shadowRoot, x, y, self) : void 0;
-        if (inner !== void 0) return inner;
+        const shadow = e.shadowRoot;
+        if (shadow && !within.includes(shadow)) {
+          const inner = this.showsThrough(shadow, x, y, self, [...within, shadow]);
+          if (inner !== void 0) return inner;
+        }
         if (self.some((s) => contains(s, e))) return true;
-        if (paints(e, this.transparent(e))) return false;
+        if (this.paintsAt(e, x, y)) return false;
       }
       return void 0;
+    }
+    paintsAt(el, x, y) {
+      if (this.transparent(el)) return false;
+      let paint = this.paint.get(el);
+      if (paint === void 0) this.paint.set(el, paint = paintOf(el));
+      if (paint !== "box") return paint === "all";
+      return [...el.getClientRects()].some((b) => x >= b.left && x < b.right && y >= b.top && y < b.bottom);
     }
     /** Whether an overflow-clipping ancestor cuts the box away entirely. */
     clipped(el, r) {
