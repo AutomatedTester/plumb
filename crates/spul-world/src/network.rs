@@ -625,6 +625,7 @@ impl Interceptor {
             seen: HashMap::new(),
             sizes: HashMap::new(),
             done: HashSet::new(),
+            at_hand: HashMap::new(),
             tape: options.tape,
             tape_path: options.tape_path,
         };
@@ -1068,6 +1069,15 @@ fn escaped(params: &Value) -> bool {
     on_the_network(url) && params["isBlocked"].as_bool() != Some(true)
 }
 
+/// Whether such a request may be for an image the page has already.
+///
+/// Showing one again asks nobody, as HTML has it (its "list of available
+/// images"). Firefox still reports a request, which nothing can hold, and a
+/// response that says where it came from.
+fn may_be_at_hand(params: &Value) -> bool {
+    params["request"]["destination"] == "image"
+}
+
 /// Whether `network.getData` failed because the request has no body: each
 /// browser says so in its own way.
 fn has_no_body(e: &BidiError) -> bool {
@@ -1454,6 +1464,9 @@ struct Task {
     sizes: HashMap<String, usize>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
+    /// What to report of each image that nothing held, unless its response
+    /// says that the page had it already.
+    at_hand: HashMap<String, String>,
 }
 
 /// Marks the task ended when dropped, even by a panic, and wakes whoever
@@ -1534,6 +1547,8 @@ impl Task {
                         let _ = fail.await;
                     }
                     while self.bodies.join_next().await.is_some() {}
+                    let unknown = self.at_hand.drain().map(|(_, error)| error);
+                    lock(&self.state).tool_errors.extend(unknown);
                     return;
                 }
             };
@@ -1546,11 +1561,13 @@ impl Task {
             let result = match event.method.as_str() {
                 "network.beforeRequestSent" => self.before_request(&event.params).await,
                 "network.responseCompleted" => {
+                    self.was_at_hand(&event.params);
                     self.delivered(&event.params).await;
                     self.completed(&event.params).await
                 }
                 "network.responseStarted" => self.started(&event.params).await,
                 "network.fetchError" => {
+                    self.was_at_hand(&event.params);
                     self.failed(&event.params);
                     self.delivered(&event.params).await;
                     Ok(())
@@ -1562,6 +1579,18 @@ impl Task {
             }
         }
         self.progress.notify_waiters();
+    }
+
+    /// Reports an image that nothing held, now that it has ended, unless the
+    /// page had it already.
+    fn was_at_hand(&mut self, params: &Value) {
+        let id = params["request"]["request"].as_str().unwrap_or_default();
+        let Some(error) = self.at_hand.remove(id) else {
+            return;
+        };
+        if params["response"]["fromCache"] != true {
+            lock(&self.state).tool_errors.push(error);
+        }
     }
 
     fn ours(&self, params: &Value) -> bool {
@@ -1610,11 +1639,17 @@ impl Task {
         );
         if escaped(params) {
             let request = &params["request"];
-            lock(&self.state).tool_errors.push(format!(
+            let error = format!(
                 "{} {} reached the network without passing the gate (a browser gap)",
                 request["method"].as_str().unwrap_or_default(),
                 request["url"].as_str().unwrap_or_default(),
-            ));
+            );
+            if may_be_at_hand(params) {
+                let id = request["request"].as_str().unwrap_or_default();
+                self.at_hand.insert(id.to_owned(), error);
+            } else {
+                lock(&self.state).tool_errors.push(error);
+            }
             return Ok(());
         }
         // Snapshot restore answers its own pages with its own intercept;
