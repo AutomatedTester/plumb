@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        work: [child, wait]
+        opener: [warm, cold]
         hogs: [4, 12, 24]
     defaults:
       run:
@@ -28,7 +28,7 @@ jobs:
         with: { shared-key: spul-windows, save-if: false }
       - name: Under load
         run: |
-          if [ ${{ matrix.work }} = child ]; then export CHILD=1; fi
+          if [ ${{ matrix.opener }} = warm ]; then export WARM=1; fi
           cargo test -p spul-engine --test slices --no-run --message-format json > build.json
           exe=$(python -c "import json; print([m['executable'] for m in map(json.loads, open('build.json')) if m.get('executable') and m['target']['name'] == 'slices'][0])")
           echo "$exe"

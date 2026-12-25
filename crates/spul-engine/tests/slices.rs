@@ -39,6 +39,8 @@ def mark(what):
         ms = int(os.popen("date +%s%3N").read())
     with open(os.environ["TRY_LOG"], "a") as f: f.write("%d %s\n" % (ms, what))
 import asyncio, http.client, http.server, json, os, signal, socket, sys, threading, time, urllib.parse, urllib.request
+if "WARM" in os.environ:
+    mark("opener begins"); urllib.request.install_opener(urllib.request.build_opener()); mark("opener built")
 
 loop = asyncio.new_event_loop()
 threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -122,6 +124,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/":
             return self.answer(200, PAGE, "text/html")
         if self.path == "/healthz":
+            mark("healthz at pricing")
             if "NEEDS_SHOP" in os.environ:
                 self.shop("/up")
             if "PEEKS" in os.environ:
