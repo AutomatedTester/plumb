@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use spul_protocol::services::PeriodicWork;
 use spul_protocol::timeline::ClockMode;
-use spul_service::{Hub, HubEvent, SessionClock, TokenKey};
+use spul_service::{Admits, Hub, HubEvent, Member, SessionClock, TokenKey};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -21,15 +21,17 @@ async fn hub() -> (Hub, tokio::sync::mpsc::UnboundedReceiver<HubEvent>, String) 
     let (url, listener) = hub.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     // The listener stops when its handle is dropped: keep it for the test.
     std::mem::forget(listener);
-    let services: BTreeMap<String, Vec<PeriodicWork>> = [
-        (
-            "cart".to_string(),
-            vec![PeriodicWork {
-                name: "sweep".into(),
-                every_ms: 60000,
-            }],
-        ),
-        ("pricing".to_string(), vec![]),
+    let sweep = PeriodicWork {
+        name: "sweep".into(),
+        every_ms: 60000,
+    };
+    let cart = Admits {
+        periodic: vec![sweep],
+        workers: 2,
+    };
+    let services: BTreeMap<String, Admits> = [
+        ("cart".to_string(), cart),
+        ("pricing".to_string(), Admits::default()),
     ]
     .into();
     hub.open(
@@ -73,12 +75,13 @@ fn hello(service: &str, pid: u64, token: &str) -> Value {
 }
 
 async fn connect(url: &str, hub: &Hub, service: &str, pid: u64) -> (Probe, Value) {
+    connect_as(url, hub, Member::start(service), pid).await
+}
+
+async fn connect_as(url: &str, hub: &Hub, member: Member, pid: u64) -> (Probe, Value) {
     let (mut probe, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    send(
-        &mut probe,
-        hello(service, pid, &hub.key().sign("s1", service)),
-    )
-    .await;
+    let token = hub.key().sign("s1", &member);
+    send(&mut probe, hello(&member.service, pid, &token)).await;
     let welcome = next(&mut probe).await.expect("welcome");
     (probe, welcome)
 }
@@ -110,7 +113,7 @@ async fn a_probe_with_its_token_is_welcomed_with_the_session_s_clock_and_its_per
     );
     assert_eq!(
         hub.connected("s1").into_iter().collect::<Vec<_>>(),
-        ["cart"]
+        [Member::start("cart")]
     );
 }
 
@@ -119,9 +122,9 @@ async fn a_wrong_token_or_another_service_s_token_is_refused() {
     let (hub, _events, url) = hub().await;
     for (service, token) in [
         ("cart", "nope".to_string()),
-        ("cart", hub.key().sign("s1", "pricing")),
-        ("cart", hub.key().sign("s2", "cart")),
-        ("billing", hub.key().sign("s1", "billing")),
+        ("cart", hub.key().sign("s1", &Member::start("pricing"))),
+        ("cart", hub.key().sign("s2", &Member::start("cart"))),
+        ("billing", hub.key().sign("s1", &Member::start("billing"))),
     ] {
         let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         send(&mut probe, hello(service, 1, &token)).await;
@@ -137,10 +140,44 @@ async fn a_wrong_token_or_another_service_s_token_is_refused() {
 }
 
 #[tokio::test]
+async fn a_workers_probe_is_told_apart_by_its_token() {
+    let (hub, _events, url) = hub().await;
+    let (start, second) = (Member::start("cart"), Member::worker("cart", 1));
+    let (mut worker, welcome) = connect_as(&url, &hub, second.clone(), 8).await;
+    assert_eq!(welcome["periodic"][0]["name"], "sweep");
+    assert_eq!(hub.connected("s1"), [second.clone()].into());
+    let (_web, _) = connect(&url, &hub, "cart", 7).await;
+    assert_eq!(hub.connected("s1"), [start, second].into());
+
+    // Its work is its service's.
+    let work = json!({ "type": "work", "items": [{ "kind": "job", "id": "mail 1" }], "next_due_ms": null });
+    send(&mut worker, work).await;
+    until(&hub, || {
+        hub.busy("s1")
+            .iter()
+            .any(|(s, w)| s == "cart" && w.id == "mail 1")
+    })
+    .await;
+
+    // A worker the service does not have, or that another service has.
+    for (service, member) in [
+        ("cart", Member::worker("cart", 2)),
+        ("pricing", Member::worker("pricing", 0)),
+        ("pricing", Member::worker("cart", 0)),
+    ] {
+        let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let token = hub.key().sign("s1", &member);
+        send(&mut probe, hello(service, 9, &token)).await;
+        let refused = next(&mut probe).await.unwrap_err();
+        assert!(refused.contains("token"), "{member}: {refused}");
+    }
+}
+
+#[tokio::test]
 async fn a_protocol_the_hub_does_not_speak_is_refused() {
     let (hub, _events, url) = hub().await;
     let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let mut h = hello("cart", 1, &hub.key().sign("s1", "cart"));
+    let mut h = hello("cart", 1, &hub.key().sign("s1", &Member::start("cart")));
     h["protocol"] = json!(2);
     send(&mut probe, h).await;
     assert!(next(&mut probe).await.unwrap_err().contains("protocol 2"));
@@ -150,7 +187,11 @@ async fn a_protocol_the_hub_does_not_speak_is_refused() {
 async fn a_second_hello_is_refused_with_a_reason() {
     let (hub, _events, url) = hub().await;
     let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
-    send(&mut probe, hello("cart", 1, &hub.key().sign("s1", "cart"))).await;
+    send(
+        &mut probe,
+        hello("cart", 1, &hub.key().sign("s1", &Member::start("cart"))),
+    )
+    .await;
     assert!(next(&mut probe).await.unwrap_err().contains("hello"));
 }
 
@@ -379,7 +420,7 @@ async fn a_later_hello_from_the_same_process_replaces_its_connection() {
     until(&hub, || hub.idle("s1")).await;
     assert_eq!(
         hub.connected("s1").into_iter().collect::<Vec<_>>(),
-        ["cart"]
+        [Member::start("cart")]
     );
     drop(service);
     assert!(matches!(

@@ -719,6 +719,77 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
     }
 }
 
+/// What pricing's worker does: asks the shop something a second from now, on
+/// its own clock, then ends if it is told to.
+const WORKER: &str = r#"
+import asyncio, os, sys, urllib.request
+
+async def work():
+    await asyncio.sleep(1)
+    urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + "/up").close()
+    if "ENDS" in os.environ:
+        sys.exit(4)
+    await asyncio.Event().wait()
+
+if "PORT" in os.environ or "FAILS" in os.environ:
+    sys.exit("the queue is not there")
+asyncio.run(work())
+"#;
+
+/// A repository whose pricing service has a worker, and a table that goes on
+/// with `pricing`.
+fn with_worker(pricing: &str) -> tempfile::TempDir {
+    let dir = repo(
+        BOTH,
+        &format!("workers = [[\"python3\", \"worker.py\"]]\n{pricing}"),
+    );
+    std::fs::write(dir.path().join("worker.py"), WORKER).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_worker_runs_beside_its_service_on_the_worlds_clock() {
+    let dir = with_worker("");
+    let api = start(dir.path()).await.unwrap();
+    assert!(service_events(&api).is_empty());
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    let shops = ["service:shop received /up", "service:shop answered /up"];
+    assert_eq!(service_events(&api), shops);
+    let calls = api.events(Stream::Network);
+    assert_eq!(calls[0].origin.as_ref().unwrap().process, "service:pricing");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_worker_that_does_not_start_is_a_tool_error_with_its_output() {
+    for probe in ["", "probe = false\n"] {
+        let dir = with_worker(&format!("{probe}env = {{ FAILS = \"1\" }}"));
+        let error = start(dir.path()).await.err().unwrap();
+        assert_eq!(error.data.kind, ErrorKind::ToolError);
+        for part in ["worker 1 of service pricing", "the queue is not there"] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+        // Its service stopped too.
+        std::fs::write(dir.path().join("worker.py"), WORKER.replace("FAILS", "NO")).unwrap();
+        let api = start(dir.path()).await.unwrap();
+        assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_exits_fails_the_test_and_the_run_says_which() {
+    let dir = with_worker("env = { ENDS = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+    let said = api.events(Stream::Log).pop().unwrap();
+    assert_eq!(said.origin.unwrap().process, "service:pricing");
+    let text = said.body["text"].as_str().unwrap();
+    assert!(text.contains("worker 1") && text.contains('4'), "{text}");
+}
+
 #[tokio::test]
 async fn a_request_doing_real_work_is_waited_for_whatever_timers_are_set() {
     let dir = repo(BOTH, "");
