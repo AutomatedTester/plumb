@@ -144,8 +144,11 @@ class FakeDaemon
     Timeout.timeout(10) { @stdout.read }
   end
 
-  # Asks the program, and so the processes it started, to end.
+  # Asks the program, and so the processes it started, to end. Windows cannot
+  # ask, and a program starts no others there: `stop` ends it.
   def end_politely
+    return if Gem.win_platform?
+
     Process.kill(:TERM, @process.pid)
     @process.join(10)
   rescue Errno::ESRCH
