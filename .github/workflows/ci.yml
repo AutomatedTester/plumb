@@ -82,7 +82,7 @@ jobs:
           path: target/spul/timelines
           key: spul-timelines-${{ matrix.browser }}-${{ github.sha }}
           restore-keys: spul-timelines-${{ matrix.browser }}-
-      - name: "Stage 1: spul builds everything and tests its part"
+      - name: "Stage 1: spul builds and tests its part"
         # A failing test's line names its first divergence from its baseline.
         run: ./target/release/spul ci --filter "$FILTER"
         env:

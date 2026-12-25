@@ -68,7 +68,7 @@ jobs:
           ./target/stage0/spul init --agents agents,claude
           git add --all AGENTS.md CLAUDE.md .agents .claude
           git diff --cached --exit-code -- AGENTS.md CLAUDE.md .agents .claude
-      - name: "Stage 1: spul builds everything and tests its part"
+      - name: "Stage 1: spul builds and tests its part"
         run: ./target/stage0/spul ci --filter "$FILTER"
         env:
           FILTER: ${{ matrix.filter }}
