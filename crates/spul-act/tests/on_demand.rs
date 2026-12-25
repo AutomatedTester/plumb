@@ -543,6 +543,29 @@ async fn what_a_preloaded_module_needs_is_waited_for() {
 }
 
 #[tokio::test]
+async fn what_the_html_preloads_is_waited_for() {
+    // It holds up no load event, and an import of it asks for nothing.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!("<link rel=modulepreload href='/page.js?500'>\
+                       <script>go.onclick = () => import('/page.js?500').then(() => log.push('shown'));</script>"),
+            ),
+            ("/page.js", "log.push('page');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "page,shown");
+    assert_eq!(site.asked("/page.js"), 1);
+    close(browser).await;
+}
+
+#[tokio::test]
 async fn a_bundlers_preloads_are_waited_for() {
     // What Vite makes of import(): it asks for the chunk and its style
     // sheet, and imports the chunk, which is there by then, once the sheet

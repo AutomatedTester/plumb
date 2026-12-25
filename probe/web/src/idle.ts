@@ -234,6 +234,7 @@ interface IdleWindow {
   top?: unknown;
   closed?: boolean;
   location?: { href: string };
+  matchMedia?: (query: string) => { matches: boolean };
   performance?: { getEntriesByType?: (type: string) => Timing[] };
   MutationObserver?: new (
     cb: (
@@ -354,6 +355,13 @@ export const RUN_FRAMES = 2;
  */
 export const AWAIT_FRAMES = 30;
 
+/**
+ * How many frames a page waits after its load event for the modules that its
+ * HTML preloads. Each link says when its own has come or failed: this is for
+ * the few that never fetch one, and so say nothing.
+ */
+export const PRELOAD_FRAMES = 300;
+
 /** What the busy reason of code on demand starts with. */
 const IMPORT = "import ";
 
@@ -370,6 +378,7 @@ interface CodeElement {
   type?: string;
   rel?: string;
   as?: string;
+  media?: string;
   crossOrigin?: string | null;
   textContent?: string | null;
   src?: unknown;
@@ -578,6 +587,37 @@ function trackCode(
     after(RUN_FRAMES, look);
   };
 
+  // What the HTML preloads holds up no load event, and nothing is asked for
+  // when the page imports it on its way: nothing would be pending.
+  const heardOf = new WeakSet<object>();
+  const preloads = new Map<CodeElement, () => void>();
+  const isPreloaded = (link: CodeElement) => {
+    heardOf.add(link);
+    preloads.get(link)?.();
+    preloads.delete(link);
+  };
+  const awaitPreloads = () => {
+    const links = doc?.querySelectorAll?.(
+      ":is(link[rel=modulepreload], link[rel=preload][as=script]):not([href=''])",
+    );
+    for (const link of Array.from(links ?? []) as CodeElement[]) {
+      // One for other screens, or of a kind that is no script, fetches nothing.
+      const applies =
+        (!link.media || win.matchMedia?.(link.media).matches !== false) &&
+        (!link.type || /(java|ecma)script/i.test(link.type));
+      if (heardOf.has(link) || !bare(link.href) || !applies) continue;
+      preloads.set(link, tracker.begin(`preload GET ${bare(link.href)}`));
+      after(PRELOAD_FRAMES, () => isPreloaded(link));
+    }
+  };
+  win.addEventListener(
+    "load",
+    (e) => {
+      if (doc && (e as { target?: unknown } | undefined)?.target === doc) awaitPreloads();
+    },
+    { capture: true },
+  );
+
   /** A style sheet has loaded, or never will. */
   const isStyled = (link: CodeElement, loaded: boolean) => {
     const end = sheets.get(link);
@@ -595,6 +635,7 @@ function trackCode(
     const { target: script, type } = (e ?? {}) as { target?: CodeElement; type?: string };
     if (!script || !isNaming(script)) return;
     name(script);
+    isPreloaded(script);
     isStyled(script, type === "load");
     if (script.localName !== "script") return;
     ran.add(script);
@@ -606,7 +647,10 @@ function trackCode(
   if (doc && win.MutationObserver) {
     const observer = new win.MutationObserver((changes) => {
       for (const { addedNodes, removedNodes } of changes) {
-        for (const node of Array.from(removedNodes)) isStyled(node, false);
+        for (const node of Array.from(removedNodes)) {
+          isPreloaded(node);
+          isStyled(node, false);
+        }
         for (const node of Array.from(addedNodes)) {
           if (!isNaming(node)) continue;
           name(node);
