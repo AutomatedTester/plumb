@@ -1,4 +1,9 @@
+from unittest import mock
+
 from django.test import TestCase
+
+from basket.models import Basket
+from orders.tests.helpers import buy
 
 HTMX = {"HX-Request": "true"}
 
@@ -72,13 +77,43 @@ class BasketPageTests(TestCase):
         self.add("enamel-mug")
         self.assertGreater(self.client.cookies["sessionid"]["max-age"], 60 * 60 * 24 * 30)
 
+    def test_is_kept_from_when_something_was_last_added(self):
+        self.add("enamel-mug")
+        response = self.client.post("/products/enamel-mug", {"quantity": "1"})
+        self.assertIn("sessionid", response.cookies)
+
+    def test_the_browser_keeps_no_copy_of_a_page_to_go_back_to(self):
+        for page in ("/", "/products/enamel-mug", "/basket"):
+            self.assertIn("no-store", self.client.get(page)["Cache-Control"])
+
+    def test_what_is_added_as_the_basket_is_paid_for_goes_into_the_next(self):
+        self.add("enamel-mug")
+        paid = Basket.objects.get()
+        buy(paid)
+        # As the request that adds saw it, just before.
+        with mock.patch("basket.session.current_basket", return_value=paid):
+            self.add("hand-grinder")
+        [line] = self.client.get("/basket").context["lines"]
+        self.assertEqual(str(line), "1 × Hand grinder")
+
+    def test_a_change_to_a_basket_as_it_is_paid_for_changes_nothing(self):
+        self.add("enamel-mug", 2)
+        paid = Basket.objects.get()
+        [line] = paid.lines()
+        buy(paid)
+        with mock.patch("basket.views.current_basket", return_value=paid):
+            for change in ("more", "fewer", "remove"):
+                self.client.post(f"/basket/lines/{line.pk}", {"change": change})
+            self.client.post("/basket/code/remove")
+        self.assertEqual(paid.count(), 2)
+
 
 class DiscountCodeTests(TestCase):
     def setUp(self):
         self.client.post("/products/enamel-mug", {"quantity": "2"})
 
     def apply(self, code):
-        return self.client.post("/basket/code", {"code": code}, follow=True)
+        return self.client.post("/basket", {"code": code}, follow=True)
 
     def test_a_code_is_applied_until_it_is_removed(self):
         response = self.apply(" welcome10 ")

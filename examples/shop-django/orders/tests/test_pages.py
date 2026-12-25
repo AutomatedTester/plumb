@@ -14,7 +14,10 @@ class CheckoutPageTests(TestCase):
         self.cards = {card.last4: card.pk for card in Card.objects.all()}
 
     def pay(self, card="4242", **changes):
-        return self.client.post("/checkout", {**HOME, "card": self.cards.get(card, ""), **changes}, follow=True)
+        """Presses Pay on the page the basket has now, or on one of an earlier ``total``."""
+        page = self.client.get("/checkout", follow=True).context
+        form = {**HOME, "card": self.cards.get(card, ""), "total": page["quote"].total if "quote" in page else ""}
+        return self.client.post("/checkout", form | changes, follow=True)
 
     def test_offers_the_saved_cards_and_the_total(self):
         response = self.client.get("/checkout")
@@ -75,7 +78,18 @@ class CheckoutPageTests(TestCase):
     def test_a_second_press_of_pay_shows_the_same_order(self):
         first = self.pay()
         self.assertRedirects(self.pay(), first.redirect_chain[0][0])
+        self.assertRedirects(self.pay(name=""), first.redirect_chain[0][0])
         self.assertEqual(Order.objects.count(), 1)
+
+    def test_a_total_the_page_did_not_show_is_not_charged(self):
+        self.client.post("/products/enamel-mug", {"quantity": "1"})
+        response = self.pay(total=1020)
+        self.assertContains(
+            response, "<p>Your basket has changed. Check it, and pay the new total.</p>", count=1, html=True
+        )
+        self.assertContains(response, "Pay £24.60")
+        self.assertContains(response, '<input type="hidden" name="total" value="2460">', html=True)
+        self.assertEqual(Order.objects.count(), 0)
 
     def test_there_is_no_checkout_without_a_basket(self):
         self.pay()
@@ -83,13 +97,18 @@ class CheckoutPageTests(TestCase):
 
 
 class OrdersPageTests(TestCase):
+    def buy_a_mug(self):
+        self.client.post("/products/enamel-mug", {"quantity": "1"})
+        card = Card.objects.get(last4="4242")
+        self.client.post("/checkout", {**HOME, "card": card.pk, "total": 1440})
+        return Order.objects.first()
+
     def test_says_when_there_are_none(self):
         self.assertContains(self.client.get("/orders"), "You have not ordered anything yet.")
 
     def test_lists_the_newest_first(self):
         for _ in range(2):
-            self.client.post("/products/enamel-mug", {"quantity": "1"})
-            self.client.post("/checkout", {**HOME, "card": Card.objects.get(last4="4242").pk})
+            self.buy_a_mug()
         Order.objects.update(placed_at=datetime(2026, 1, 1, 23, 59, tzinfo=UTC))
         response = self.client.get("/orders")
         newest, oldest = response.context["orders"]
@@ -98,9 +117,7 @@ class OrdersPageTests(TestCase):
         self.assertContains(response, "£14.40", count=2)
 
     def test_an_order_says_where_its_receipt_is(self):
-        self.client.post("/products/enamel-mug", {"quantity": "1"})
-        self.client.post("/checkout", {**HOME, "card": Card.objects.get(last4="4242").pk})
-        order = Order.objects.get()
+        order = self.buy_a_mug()
         url = order.get_absolute_url()
         self.assertContains(self.client.get(url), "A receipt is on its way to sam@example.com.")
         order.receipt_sent_at = order.placed_at
@@ -108,9 +125,7 @@ class OrdersPageTests(TestCase):
         self.assertContains(self.client.get(url), "A receipt was sent to sam@example.com.")
 
     def test_someone_else_s_order_is_not_there(self):
-        self.client.post("/products/enamel-mug", {"quantity": "1"})
-        self.client.post("/checkout", {**HOME, "card": Card.objects.get(last4="4242").pk})
-        order = Order.objects.get()
+        order = self.buy_a_mug()
         order.customer = Customer.objects.create(name="Ada", email="ada@example.com")
         order.save()
         self.assertEqual(self.client.get(order.get_absolute_url()).status_code, 404)

@@ -20,6 +20,9 @@ class CatalogueTests(TestCase):
         response = self.client.get("/", {"q": "<teapot>"})
         self.assertContains(response, "No products match “&lt;teapot&gt;”.")
 
+    def test_a_search_for_what_no_text_holds_is_no_error(self):
+        self.assertEqual(self.client.get("/", {"q": "mug\0"}).status_code, 200)
+
     def test_a_new_product_has_a_picture_too(self):
         Product.objects.create(sku="NEW", slug="new", name="New", price=1)
         self.assertContains(self.client.get("/products/new"), "<svg")
