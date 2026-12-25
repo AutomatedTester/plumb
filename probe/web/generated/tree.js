@@ -1738,6 +1738,9 @@ var __spulTree = (() => {
     }
     return [...n.childNodes];
   }
+  function isDrawnByPage(el) {
+    return tag(el) === "input" && /^(checkbox|radio)$/.test(el.type);
+  }
   function flatParent(n) {
     const slot = n.assignedSlot;
     if (slot) return slot;
@@ -2072,13 +2075,17 @@ var __spulTree = (() => {
       if (t) this.emitted.set(t, node.id);
       return node;
     }
+    /** Whether a flat-tree ancestor of the element is fully transparent. */
+    inTransparent(el) {
+      const parent = flatParent(el);
+      return parent !== null && isElement2(parent) && this.transparent(parent);
+    }
     /** Whether the element or a flat-tree ancestor is fully transparent. */
     transparent(el) {
       if (!el) return false;
       const cached = this.opacity.get(el);
       if (cached !== void 0) return cached;
-      const parent = flatParent(el);
-      const t = parseFloat(getComputedStyle(el).opacity) === 0 || parent !== null && isElement2(parent) && this.transparent(parent);
+      const t = parseFloat(getComputedStyle(el).opacity) === 0 || this.inTransparent(el);
       this.opacity.set(el, t);
       return t;
     }
@@ -2091,7 +2098,7 @@ var __spulTree = (() => {
     hiddenAt(el, boxes, self) {
       const sized = boxes.filter((b) => b.width > 0 && b.height > 0);
       if (sized.length === 0) return true;
-      if (this.transparent(el)) return true;
+      if (isDrawnByPage(el) ? this.inTransparent(el) : this.transparent(el)) return true;
       if (el.closest("[inert]")) return true;
       const win = this.doc.defaultView;
       const r = union(sized);
