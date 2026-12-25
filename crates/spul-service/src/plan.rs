@@ -190,7 +190,7 @@ fn check_databases(config: &ServicesConfig) -> ToolResult<()> {
     let services = || config.services.iter().flatten();
     let mut on_server: BTreeMap<String, &str> = BTreeMap::new();
     for (name, database) in config.databases.iter().flatten() {
-        if database.built_by().is_none() {
+        if database.engine != DatabaseEngine::Redis && database.built_by().is_none() {
             return Err(bad(unbuilt(name)));
         }
         let env = database.migrate.iter().flat_map(|m| m.env.iter().flatten());
@@ -208,7 +208,7 @@ fn check_databases(config: &ServicesConfig) -> ToolResult<()> {
                     "database {name}: both also and migrate's env set {var}"
                 )));
             }
-            let on_it = services().filter(|(_, s)| s.database.as_ref() == Some(name));
+            let on_it = services().filter(|(_, s)| s.databases().contains(name));
             let sets = |s: &Service| s.env.as_ref().is_some_and(|e| e.contains_key(var));
             if let Some((service, _)) = on_it.clone().find(|(_, s)| sets(s)) {
                 return Err(bad(format!(
@@ -259,8 +259,7 @@ fn check(config: &ServicesConfig) -> ToolResult<()> {
                  migrate, also or seed"
             )));
         }
-        let own = |var: &String| RESERVED.contains(&var.as_str()) || var.starts_with("SPUL_");
-        if let Some(var) = variable.as_ref().filter(|var| own(var)) {
+        if let Some(var) = variable.as_ref().filter(|var| reserved(var)) {
             return Err(bad(format!(
                 "database {name}: variable cannot be {var}, which is Spul's to set"
             )));
