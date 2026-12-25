@@ -612,3 +612,72 @@ async fn a_default_that_is_a_keyword_for_the_time_follows_the_clock() {
     drop(clock);
     pg.stop().await.unwrap();
 }
+
+/// A program of the Postgres that Spul runs.
+fn program(name: &str) -> std::process::Command {
+    let bin = std::env::var_os("SPUL_POSTGRES_BIN").unwrap_or_default();
+    std::process::Command::new(Path::new(&bin).join(name))
+}
+
+#[tokio::test]
+async fn the_clock_is_not_in_the_way_of_what_an_app_does_with_its_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    // As logical replication, a cautious administrator and a library of
+    // types have it.
+    let sql = "CREATE PUBLICATION everything FOR ALL TABLES;
+               CREATE ROLE reader;
+               ALTER DATABASE shop SET default_transaction_read_only = on;
+               ALTER DATABASE shop SET default_transaction_isolation = 'serializable';
+               ALTER DATABASE shop SET role = 'reader';
+               CREATE DOMAIN stamp AS timestamptz DEFAULT CURRENT_TIMESTAMP;
+               CREATE TABLE orders (id int, placed stamp);";
+    write(dir.path(), "001_orders.sql", sql);
+    let database = json!({"engine": "postgres", "migrations": ".", "also": {"QUEUE_URL": "queue"}});
+    let from = recipe(dir.path(), "shop", database);
+    let databases = Databases::default();
+    let Some(pg) = serve(&databases, &from).await else {
+        return;
+    };
+    let mut clock = pg.clock(&from);
+    clock.set(START).await.unwrap();
+    clock.set(START + 1_000.0).await.unwrap();
+    assert_eq!(ask(&pg, &seconds("now()")).await, "946684801");
+    let insert = "SET ROLE NONE; SET TRANSACTION READ WRITE; \
+                  INSERT INTO orders (id) VALUES (1)";
+    ask(&pg, insert).await;
+    let placed = format!("SET ROLE NONE; {} FROM orders", seconds("placed"));
+    assert_eq!(ask(&pg, &placed).await, "946684801");
+
+    let mut dump = program("pg_dump");
+    let dump = dump.args(["--role=postgres", &pg.url("shop")]);
+    let dump = dump.output().unwrap();
+    let text = String::from_utf8_lossy(&dump.stdout);
+    assert!(text.contains("TABLE public.orders"), "{dump:?}");
+    assert!(!text.contains("spul"), "{text}");
+
+    // Between two moves of the clock nothing of Spul's holds a database.
+    clock.rest();
+    let copy = "CREATE DATABASE copied TEMPLATE shop_queue";
+    pg.query("postgres", copy).await.unwrap();
+    let drop_it = "DROP DATABASE shop_queue";
+    pg.query("postgres", drop_it).await.unwrap();
+    // One that has gone has no time to set, until it is there again.
+    clock.set(START + 2_000.0).await.unwrap();
+    assert_eq!(ask(&pg, &seconds("now()")).await, "946684802");
+    let again = "CREATE DATABASE shop_queue TEMPLATE template0";
+    pg.query("postgres", again).await.unwrap();
+    clock.set(START + 3_000.0).await.unwrap();
+    let read = pg.query("shop_queue", &seconds("now()")).await.unwrap();
+    assert_eq!(read, "946684803");
+
+    // However many set it, there is one time to read.
+    let rows = "SELECT count(*) FROM pg_catalog.spul_clock";
+    let mut others: Vec<_> = (0..8).map(|_| pg.clock(&from)).collect();
+    let all = others.iter_mut().map(|other| other.set(START));
+    for set in futures_util::future::join_all(all).await {
+        set.unwrap();
+    }
+    assert_eq!(ask(&pg, rows).await, "1");
+    drop((clock, others));
+    pg.stop().await.unwrap();
+}
