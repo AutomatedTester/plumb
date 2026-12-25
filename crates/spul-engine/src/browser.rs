@@ -47,6 +47,7 @@ use spul_protocol::{
 use spul_semantic::{web::WebTree, TreeSource};
 use spul_service::Databases;
 use spul_timeline::{Hash, RunOptions, Store, TimelineWriter};
+use spul_world::catcher::Catcher;
 
 use crate::{
     components::Built,
@@ -243,6 +244,8 @@ struct Live {
     /// Held by each call on the session, so the engine's own work on it
     /// waits for the call in flight.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// Kept for as long as the page may ask it: see [`Blank::catcher`].
+    _catcher: Option<Catcher>,
     /// How many sessions the tab's browser has served, this one included.
     served: usize,
 }
@@ -492,11 +495,19 @@ struct Blank {
     tree: WebTree,
     /// The idle preload's id.
     idle: String,
+    /// The proxy it asks, for the requests Chrome does not hold for the gate.
+    /// Firefox holds each.
+    catcher: Option<Catcher>,
 }
 
 impl Blank {
     async fn open(browser: &Arc<Browser>) -> ToolResult<Self> {
-        let tab = Arc::new(browser.isolated().await?);
+        let catcher = match browser.kind() {
+            BrowserKind::Chrome => Some(Catcher::start().await?),
+            BrowserKind::Firefox => None,
+        };
+        let proxy = catcher.as_ref().map(Catcher::address);
+        let tab = Arc::new(browser.isolated_behind(proxy).await?);
         // Only once the tab is there, so that no probe runs in its blank
         // page. They run in the order they are asked for in.
         let idle = idle_preload_script();
@@ -506,6 +517,7 @@ impl Blank {
             tree: tree?,
             idle: idle?,
             tab,
+            catcher,
         })
     }
 }
@@ -874,7 +886,13 @@ impl Browsers {
                 "the engine is shutting down: it starts no more sessions",
             ));
         }
-        let (Blank { tab, tree, idle }, served) = self.tab(options).await?;
+        let (blank, served) = self.tab(options).await?;
+        let Blank {
+            tab,
+            tree,
+            idle,
+            catcher,
+        } = blank;
         let browser = tab.browser().clone();
         if let Some(device) = world.as_ref().and_then(|w| w.device.as_ref()) {
             if let Err(e) =
@@ -980,6 +998,9 @@ impl Browsers {
                     services,
                 )
                 .await?;
+                if let Some(catcher) = &catcher {
+                    gate.catch(catcher);
+                }
                 let _ = writer.annotator.set(gate.annotator());
                 // Weak: the writer holds the gate's annotator.
                 let traced = Arc::downgrade(&writer);
@@ -1058,6 +1079,7 @@ impl Browsers {
             open_world,
             framing: Framing::default(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            _catcher: catcher,
             served,
         });
         let late = {
