@@ -92,7 +92,7 @@ class ConnectionTest < Minitest::Test
   def test_a_thread_that_sends_as_the_connection_closes_goes_on
     connected do |connection, _peer|
       connection.instance_variable_get(:@socket).setsockopt(:SOCKET, :SNDBUF, 4096)
-      sending = Thread.new { connection.send("x" * 1_000_000) && sleep(0.05) }
+      sending = Thread.new { connection.send("x" * 1_000_000) }
       sending.report_on_exception = false
       Thread.pass while sending.status == "run"
       connection.drop("the probe stopped")

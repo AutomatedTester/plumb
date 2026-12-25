@@ -73,7 +73,7 @@ module SpulProbe
 
       def take_over(parent, nth)
         @forks = 0
-        parent.connection.drop("forked")
+        parent.connection.leave
         parent.clock&.after_fork
         SeededRandom.after_fork(nth) if parent.clock
         @current = nil
