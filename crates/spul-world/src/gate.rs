@@ -20,7 +20,7 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     /// The fixture of this name.
-    Fixture { name: String, fixture: Fixture },
+    Fixture { name: String, fixture: Box<Fixture> },
     /// The real network, because the pattern `host` names its host. Never
     /// taped.
     PassThrough { host: String },
@@ -199,7 +199,7 @@ impl Gate {
             [(name, fixture)] => {
                 return Ok(Some(Decision::Fixture {
                     name: name.clone(),
-                    fixture: fixture.clone(),
+                    fixture: Box::new(fixture.clone()),
                 }))
             }
             tied => {

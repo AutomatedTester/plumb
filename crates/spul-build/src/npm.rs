@@ -1308,7 +1308,7 @@ mod tests {
         let driver = Driver::for_repo(root);
         let params = BuildRunParams {
             targets: Some(vec![target.into()]),
-            max_bytes: None,
+            ..Default::default()
         };
         driver.build(&params).unwrap().items.remove(0)
     }
