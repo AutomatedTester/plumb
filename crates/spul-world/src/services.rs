@@ -362,16 +362,20 @@ impl State {
         }
     }
 
-    /// The answers the first `reorder` with any holds, by its index.
+    /// The `reorder` whose answers go next, by its index, and all it holds:
+    /// the first whose window is full, or else the first that holds any.
     fn turns(&self) -> Option<(usize, Vec<u64>)> {
-        let turns = self.open.iter().filter_map(|(id, call)| match call.held {
-            Some(Held::Turn(index)) => Some((index, *id)),
-            _ => None,
-        });
-        let turns: Vec<_> = turns.collect();
-        let first = turns.iter().map(|(index, _)| *index).min()?;
-        let its = turns.iter().filter(|(index, _)| *index == first);
-        Some((first, its.map(|(_, id)| *id).collect()))
+        let mut turns = BTreeMap::<usize, Vec<u64>>::new();
+        for (id, call) in &self.open {
+            if let Some(Held::Turn(index)) = call.held {
+                turns.entry(index).or_default().push(*id);
+            }
+        }
+        let full = turns
+            .iter()
+            .find(|(index, held)| held.len() >= self.faults.window(**index));
+        let next = *full.or_else(|| turns.iter().next())?.0;
+        turns.remove_entry(&next)
     }
 
     /// The held calls that wait for the clock, soonest first. Those due
@@ -700,8 +704,8 @@ impl ServiceGate {
     }
 
     /// Lets the next answer a `reorder` holds go, if there is one. Call it
-    /// once the world has otherwise settled: of each `reorder` in turn, up
-    /// to its window go, in an order drawn from the seed. Which go first is
+    /// once the world has otherwise settled: of each `reorder` in turn, those
+    /// with a full window first, up to its window go, in an order drawn from the seed. Which go first is
     /// drawn too, never which came first.
     pub fn release_reordered(&self) -> bool {
         let seed = self.shared.options.world.seed.unwrap_or(0);

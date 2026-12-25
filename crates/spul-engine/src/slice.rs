@@ -85,11 +85,13 @@ const STILL: Duration = Duration::from_millis(100);
 /// request is more likely at work that no probe reports (a file, a child
 /// process, a long computation) than waiting for a timer set before it.
 /// Work of that kind that takes longer than this is taken for waiting.
-///
-/// Also how long the rest must stand still before a `reorder` that holds
-/// fewer answers than its window lets one go: no probe says that a thread
-/// is about to make the call it lacks.
 const STILL_UNSURE: Duration = Duration::from_secs(3);
+
+/// The same, before a `reorder` that holds fewer answers than its window
+/// lets one go. No probe says that a thread is about to make the call it
+/// lacks, so one that takes longer changes the order. Not more than this,
+/// since each call that comes alone waits so long, in real time.
+const STILL_SHORT: Duration = Duration::from_millis(500);
 
 /// How long a request already answered has to say so.
 const ANSWER_CEILING: Duration = Duration::from_secs(5);
@@ -632,10 +634,18 @@ impl Live {
         timers.chain(self.gate.next_due()).reduce(f64::min)
     }
 
+    /// Whether a fault holds an answer that is due by now.
+    fn answer_due(&self) -> bool {
+        match (&self.clock, self.gate.next_due()) {
+            (Some(clock), Some(due)) => due <= clock.now(),
+            _ => false,
+        }
+    }
+
     /// Waits until the slice is idle, or waits for nothing but the clock.
     /// Each answer a `reorder` holds goes out on the way, one at a time,
-    /// whenever the rest has settled. One that holds fewer than its window
-    /// has the rest stand still for longer first.
+    /// whenever the rest has settled, and for longer if a `reorder` holds
+    /// fewer than its window. Where more are sure to come, it holds them.
     pub(crate) async fn settle(&self) -> EngineResult<()> {
         self.settle_for(false).await
     }
@@ -643,7 +653,7 @@ impl Live {
     /// `turn` is for a page's request that waits to go: see
     /// [`Live::under_way`].
     async fn settle_for(&self, turn: bool) -> EngineResult<()> {
-        let mut deadline = tokio::time::Instant::now() + self.settle_within;
+        let deadline = tokio::time::Instant::now() + self.settle_within;
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
         loop {
             // Seen from here on: any later change wakes the waits below.
@@ -673,27 +683,25 @@ impl Live {
             let asked = tokio::time::timeout_at(deadline, self.hub.now(&self.session)).await;
             let states =
                 asked.map_err(|_| internal("the services' probes stopped answering"))??;
+            // What goes on next may lead to the calls it lacks: the request
+            // whose turn it is, or an answer due now.
             let short = self.gate.reorder_short();
+            let more = short && (turn || self.answer_due());
             let still = match standing {
-                Standing::Waiting if short && !turn => STILL_UNSURE,
                 Standing::Waiting if was_still => Duration::ZERO,
-                Standing::Waiting if self.timers_set(&states, turn) => STILL,
-                Standing::Waiting => STILL_UNSURE,
+                Standing::Waiting if !self.timers_set(&states, turn) => STILL_UNSURE,
+                Standing::Waiting if short && !more => STILL_SHORT,
+                Standing::Waiting => STILL,
                 _ => Duration::ZERO,
             };
             if tokio::time::timeout(still, changed).await.is_ok() {
                 continue;
             }
             self.reports.drain();
-            // The request whose turn it is may lead to the call one lacks.
-            if turn && short {
+            if more {
                 return Ok(());
             }
             if self.gate.release_reordered() {
-                // Spul chose to wait: it says nothing of the slice.
-                if short {
-                    deadline += still;
-                }
                 continue;
             }
             if standing == Standing::Idle {

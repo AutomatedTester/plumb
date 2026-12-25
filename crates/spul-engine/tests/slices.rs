@@ -194,7 +194,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/late":
             def late():
                 # Nothing tells Spul that this thread is about to ask.
-                threading.Event().wait(0.5)
+                threading.Event().wait(0.25)
                 self.pricing("/quick")
             asks = [threading.Thread(target=self.pricing, args=["/healthz"]), threading.Thread(target=late)]
             for one in asks: one.start()
@@ -401,12 +401,15 @@ impl Api {
 
     /// The URLs a reorder held, in the order it let their answers go.
     fn reordered(&self) -> Vec<String> {
-        let answers = self
-            .events(Stream::Network)
-            .into_iter()
-            .filter(|e| e.body["phase"] == "response" && e.body["faults"][0]["kind"] == "reorder");
-        let urls = answers.map(|e| e.body["url"].as_str().unwrap().into());
-        urls.collect()
+        let held = |e: &Event| {
+            let mut faults = e.body["faults"].as_array().into_iter().flatten();
+            faults.any(|fault| fault["kind"] == "reorder")
+        };
+        let answers = self.events(Stream::Network).into_iter();
+        let answers = answers.filter(|e| e.body["phase"] == "response" && held(e));
+        answers
+            .map(|e| e.body["url"].as_str().unwrap().into())
+            .collect()
     }
 }
 
@@ -955,18 +958,20 @@ async fn an_answer_a_reorder_holds_waits_for_one_that_comes_late() {
 }
 
 #[tokio::test]
-async fn answers_a_reorder_holds_alone_do_not_use_up_the_time_to_settle() {
-    let world = "faults = [{ kind = \"reorder\", window = 2, match = { url = \"*\" } }]";
+async fn late_answers_due_together_are_reordered_too() {
+    // This seed draws /quick, then /healthz, then /work.
+    let world = "seed = 0\nclock = { start = \"2026-01-01T00:00:00Z\" }\nfaults = [\
+                 { kind = \"latency\", ms = 50, match = { url = \"http://pricing/*\" } }, \
+                 { kind = \"reorder\", window = 3, match = { url = \"http://pricing/*\" } }]";
     let dir = repo(&format!("{BOTH}\n{world}"), "");
-    let engine = Wired::new(Driver::new(dir.path()), dir.path().join(".spul/timelines")).unwrap();
-    // Less than Spul waits for the two of them, one after the other.
-    let engine = engine.settling_services_within(Duration::from_secs(5));
-    let api = start_on(Daemon::new(engine), dir.path()).await.unwrap();
-    let reply = api.send("shop", "GET", "/restock").await;
-    assert_eq!(reply["body"], json!({"stock": 1}), "{reply:#}");
+    let api = start(dir.path()).await.unwrap();
+    api.send("shop", "GET", "/both").await;
+    let params = json!({"to": "next_timer"});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    let paths = ["quick", "healthz", "work"];
     assert_eq!(
         api.reordered(),
-        ["http://shop/count", "http://pricing/stock"]
+        paths.map(|p| format!("http://pricing/{p}"))
     );
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }

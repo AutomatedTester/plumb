@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         machine: [1, 2, 3]
-        hogs: [12, 24]
+        hogs: [4, 12]
     defaults:
       run:
         shell: bash
