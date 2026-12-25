@@ -16,6 +16,8 @@ export interface ProbeUnderTest {
   start: string[];
   /** Whether the fixture answers `/query`, with a Postgres driver the probe records. */
   queries: boolean;
+  /** Whether its clients all go through Spul's proxy, and it refuses other connections to other machines. */
+  outside: boolean;
   /** The variables that load the probe, given the service's own. */
   load(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 }
@@ -27,12 +29,27 @@ export const node: ProbeUnderTest = {
   name: "node",
   runtime: "node",
   queries: true,
+  outside: true,
   start: [process.execPath, fileURLToPath(new URL("node/app.mjs", fixtures))],
   load(env) {
     const probe = import.meta.resolve("@spul/probe-node/probe");
     const options = [env.NODE_OPTIONS, `--import=${JSON.stringify(probe)}`].filter(Boolean).join(" ");
     return { ...env, NODE_OPTIONS: options };
   },
+};
+
+/** The same in an app on Express, whose own code runs in front of the suite's paths. */
+export const express: ProbeUnderTest = {
+  ...node,
+  name: "node (express)",
+  start: [process.execPath, fileURLToPath(new URL("../samples/express/conformance/service.ts", import.meta.url))],
+};
+
+/** The same in an app on NestJS. */
+export const nest: ProbeUnderTest = {
+  ...node,
+  name: "node (nest)",
+  start: [process.execPath, fileURLToPath(new URL("../samples/nest/conformance/dist/conformance/service.js", import.meta.url))],
 };
 
 /** The Python probe's directory, holding `sitecustomize.py`, put first on `PYTHONPATH`. */
@@ -47,6 +64,7 @@ export const python: ProbeUnderTest = {
   name: "python",
   runtime: "python",
   queries: false,
+  outside: false,
   start: [process.env.SPUL_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
   load: loadPython,
 };
@@ -65,8 +83,9 @@ export const pythonAiohttp: ProbeUnderTest = {
   name: "python (aiohttp)",
   runtime: "python",
   queries: true,
+  outside: false,
   start: [venvPython, fileURLToPath(new URL("python-aiohttp/app.py", fixtures))],
   load: loadPython,
 };
 
-export const probes: ProbeUnderTest[] = [node, python, pythonAiohttp];
+export const probes: ProbeUnderTest[] = [node, express, nest, python, pythonAiohttp];

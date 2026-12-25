@@ -69,6 +69,23 @@ names, or else the one whose lockfile it has: `build`, then `test` (or
 `test:unit`), and `typecheck` (or `type-check` or `check-types`). Projects
 below the root that share a name with another are called by their place too, as
 `npm:app@examples/one`.
+A project with a lockfile and nothing installed gets what the lockfile says
+first, with `npm ci` or its like; installing after a later change is yours.
+`node:test`, Vitest, Jest and Angular's `ng test` report each test by name,
+Vitest and Jest as `<package>::<file> > <suite> > <test>`: Spul has them write
+a report beside what they print, whatever the script calls them through, with
+nothing to set up. Where that would take the place of a reporter with options of
+its own, or of a report the project writes, the package passes or fails as a
+whole, as with any other test script.
+
+A package's hash covers its files, less what tools write there: the
+directories frameworks are known for (`dist`, `.next`, `.nuxt`, `.output`,
+`.angular`, `.svelte-kit`, `coverage` and the like) and the directories a
+`.gitignore` names without a pattern (`/build`, `src/generated/`). Those
+count as what its build writes, so a fixture that serves one waits for the
+build. It also covers the files its imports reach elsewhere in the repository by
+path, or by an alias from `paths` in `tsconfig.json` or `imports` in
+`package.json`. Name anything else it reads as `inputs` in `spul.toml`.
 
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
@@ -76,10 +93,12 @@ reads a file outside its package, or an environment variable, needs it
 declared in `spul.toml`. `spul test --filter <package>` builds it anyway.
 
 `--filter` keeps the targets whose id contains its text: several with commas
-between them, less those of a term that starts with `!`. A filter of only
-such terms, such as `!cargo:`, keeps everything else, the static checks
-included, so `spul ci --filter` can split the work between machines and
-leave nothing out.
+between them, less those of a term that starts with `!`. A target's own
+checks, such as a package's `typecheck`, go with it. A filter of only `!`
+terms, such as `!cargo:`, keeps everything else, and also runs the checks that
+are of no one target (`cargo fmt`, clippy and the doctests), so `spul ci
+--filter` can split the work between machines and leave nothing out. It builds only the targets it keeps and what they depend
+on, by the build graph. A filter that keeps no target is a tool error.
 
 A run is recorded as a timeline under `target/spul/timelines`. With
 `SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command
@@ -123,6 +142,14 @@ selects a field's text with Command+A on a Mac.
 `.github/workflows/windows.yml` runs `spul ci` on Windows too, split in much
 the same way, in Chrome for every pull request and in Firefox each night. The
 plays with a step cut out run only on Linux.
+`.github/workflows/shops.yml` gives each `examples/shop-<stack>` jobs of its
+own, on Linux in both browsers and on Windows in Chrome, with Windows in
+Firefox each night. It finds the shops by their directories, and keeps to the
+targets with `shop-<stack>` in their names, which every package of a shop needs.
+What a shop needs from the machine, such as Ruby or pnpm, it reads from the
+shop's files (`.github/actions/setup-shop`). A Postgres is running for the
+shop's own tests, with `PGHOST`, `PGUSER` and `PGPASSWORD` saying how to reach
+it.
 
 ### Speed budgets
 
