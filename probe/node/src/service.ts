@@ -259,11 +259,11 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
   const bossProbe = { ...jobProbe, steps, asking, clock, own, uuid, connected: () => open };
   const managers = new WeakSet<object>();
   onModule("pg-boss", (pgBoss: { systemClock?: object }, load) => {
-    if (!pgBoss.systemClock) throw new Error("this version is too old");
     const { default: Manager } = load<{ default: PgBossModules["Manager"] }>("./manager.js");
+    managers.add(Manager.prototype);
+    if (!pgBoss.systemClock) throw new Error("this version is too old");
     const { default: Telemetry } = load<{ default: NonNullable<PgBossModules["Telemetry"]> }>("./telemetry.js");
     const { systemClock } = pgBoss;
-    managers.add(Manager.prototype);
     const modules = { Manager, Telemetry, isOwnClock: (clock: object) => clock === systemClock };
     instrumentPgBoss(modules, bossProbe);
   });

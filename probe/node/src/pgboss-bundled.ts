@@ -19,6 +19,8 @@ import { CARRIER_KEY, instrumentPgBoss, type BossProbe, type Carrier, type Datab
 const METHODS = ["insert", "fetch", "complete", "fail", "work", "resume", "deleteQueue"];
 /** The part that sets a timer without the clock, for how busy the process is. */
 const REGISTRAR = ["constructor", "getInstances", "start", "stop"].join();
+/** The part that holds its connections, one of which listens for jobs. */
+const DATABASE = ["executeSql", "listen", "withTransaction"];
 /** What pg-boss's own clock has, and no more. */
 const CLOCK = ["clearInterval", "clearTimeout", "now", "setInterval", "setTimeout"].join();
 
@@ -43,6 +45,7 @@ export function findPgBoss(probe: BossProbe, known: WeakSet<object>): void {
     if (!proto) return;
     if (found.has(proto)) setUp(made as Manager);
     if (making && !seen.has(proto) && names(proto) === REGISTRAR) startApart(proto);
+    if (making && DATABASE.every((name) => own(proto, name))) setUpDatabase(made, probe.own);
     // Each kind once, and what it extends: the service can extend `PgBoss`.
     for (let at: object | null = proto; at && at !== EventEmitter.prototype && !seen.has(at); at = Object.getPrototypeOf(at) as object | null) {
       if (isBoss(at) && own(at, "schedule")) bosses.add(at);
@@ -85,31 +88,60 @@ const isPgBossClock = (clock: PgBossClock) =>
 /** The clocks that stand in for pg-boss's own. */
 const ours = new WeakSet<object>();
 
-/** Gives a manager the clock and the database that this needs, once its constructor is done. */
-function setUp(manager: Manager): void {
+/** Does the rest once what is being made is made. */
+function soon(fn: () => void): void {
   queueMicrotask(() => {
     try {
-      stand(manager);
+      fn();
     } catch (e) {
       process.emitWarning(`the Spul service probe could not follow pg-boss: ${String(e)}`);
     }
   });
 }
 
-function stand(manager: Manager): void {
-  const { config, db } = manager;
-  const clock = config?.clock;
+const apart = new WeakMap<object, PgBossClock>();
+/** What pg-boss is to tell the time by in place of `clock`, so that its timers count as its own. */
+function keptApart(clock: PgBossClock): PgBossClock {
   // Whatever else it is told the time by is the application's.
-  if (clock && !ours.has(clock) && isPgBossClock(clock)) {
-    const apart: PgBossClock = {
+  if (ours.has(clock) || !isPgBossClock(clock)) return clock;
+  let it = apart.get(clock);
+  if (!it) {
+    it = {
       ...clock,
       setTimeout: (fn, ms) => inBackground(() => clock.setTimeout(fn, ms)),
       setInterval: (fn, ms) => inBackground(() => clock.setInterval(fn, ms)),
     };
-    ours.add(apart);
-    config.clock = apart;
+    apart.set(clock, it);
+    ours.add(it);
   }
-  if (db) manager.db = carrying(db);
+  return it;
+}
+
+/** Gives a manager the clock and the database that this needs. */
+function setUp(manager: Manager): void {
+  soon(() => {
+    const { config, db } = manager;
+    if (config?.clock) config.clock = keptApart(config.clock);
+    if (db) manager.db = carrying(db);
+  });
+}
+
+/**
+ * Has pg-boss's own connections wait on real time, as a database driver does:
+ * moved on by an hour, the one that listens would be given up for dead.
+ */
+function setUpDatabase(db: { clock?: PgBossClock }, real: BossProbe["own"]): void {
+  soon(() => {
+    const { clock } = db;
+    if (!clock || !isPgBossClock(clock)) return;
+    db.clock = {
+      now: clock.now,
+      setTimeout: (fn, ms) => real.setTimeout(fn, ms),
+      clearTimeout: (handle) => real.clearTimeout(handle as NodeJS.Timeout),
+      setInterval: (fn, ms) => real.setInterval(fn, ms),
+      clearInterval: (handle) => real.clearInterval(handle as NodeJS.Timeout),
+    };
+  });
 }
 
 /** Has what a part sets as it starts count as pg-boss's own. */

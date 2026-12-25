@@ -90,7 +90,7 @@ export interface PgBossModules {
   isOwnClock(clock: object): boolean;
   /** Where the trace is kept with a job. Without it, `carried` and `traceOf` do that. */
   Telemetry?: { prototype: object };
-  /** The arguments of each call to the manager, as it is to have them. */
+  /** The arguments of a call that adds jobs or takes some, as the manager is to have them. */
   carried?(args: unknown[]): unknown[];
   traceOf?(job: object): Trace | undefined;
   /** Whether a manager can be followed at all. */
@@ -98,6 +98,8 @@ export interface PgBossModules {
 }
 
 const MANAGER = ["createJob", "insert", "upsert", "update", "work", "addWorker", "fetch", "complete", "fail"] as const;
+/** The calls that a trace goes with. The rest know a handler's transaction by the very object it was given. */
+const CARRYING: ReadonlySet<string> = new Set(["createJob", "insert", "upsert", "fetch", "flow"]);
 const CHANGES = ["cancel", "deleteJob", "resume", "retry"] as const;
 const CLEARS = ["deleteQueuedJobs", "deleteAllJobs", "deleteQueue"] as const;
 
@@ -311,7 +313,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
     const patched = make((manager, ...args) => original.apply(manager, args));
     proto[name] = function (this: Manager, ...args: unknown[]) {
       if (modules.follows?.(this) === false) return original.apply(this, args);
-      return patched(this, ...(modules.carried?.(args) ?? args));
+      return patched(this, ...((CARRYING.has(name) && modules.carried?.(args)) || args));
     } as Method;
   };
 
@@ -418,6 +420,9 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       return change(manager, all, undefined, () => run(manager, name, ...rest));
     });
   }
+
+  // The jobs of a flow are not followed until they start.
+  if (typeof proto["flow"] === "function") patch("flow", (flow) => flow);
 
   // Running.
 
