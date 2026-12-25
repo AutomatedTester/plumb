@@ -138,7 +138,7 @@ test("a failed job is queued again at once, and then goes where failed ones go",
   await step(conn, "finished", "undelivered");
   await idle(conn);
   assert.deepEqual(said(conn).filter((it) => it.endsWith("receipt")), ["started receipt", "failed receipt", "queued receipt", "started receipt", "failed receipt"]);
-  assert.deepEqual(said(conn).filter((it) => it.endsWith("undelivered")).sort(), ["finished undelivered", "queued undelivered", "started undelivered"]);
+  assert.deepEqual(said(conn).filter((it) => it.endsWith("undelivered")), ["queued undelivered", "started undelivered", "finished undelivered"]);
   assert.equal(steps(conn).find((r) => r.body.phase === "failed")!.body.error, "the mailbox does not exist");
   assert.ok(steps(conn).every((r) => r.origin.trace_id === TRACE_ID), "in the request's trace throughout");
   assert.deepEqual(await rows("SELECT email FROM undelivered"), [{ email: "bounces@example.com" }]);
