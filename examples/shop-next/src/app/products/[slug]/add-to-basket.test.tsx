@@ -35,3 +35,16 @@ test("adding sends the quantity, waits, and reports what was added", async () =>
   ).toHaveRole("status");
   expect(quantity).toHaveValue(1);
 });
+
+test("a quantity that is refused stays, with the shop's own words", async () => {
+  const problem = "Choose a quantity from 1 to 99.";
+  vi.mocked(addToBasket).mockResolvedValue({ quantity: "100", problem });
+  const user = userEvent.setup();
+  render(<AddToBasket slug="enamel-mug" />);
+  const quantity = screen.getByRole("spinbutton", { name: "Quantity" });
+  await user.clear(quantity);
+  await user.type(quantity, "100");
+  await user.click(screen.getByRole("button", { name: "Add to basket" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(problem);
+  expect(quantity).toHaveValue(100);
+});

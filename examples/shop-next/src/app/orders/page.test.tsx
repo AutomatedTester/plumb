@@ -59,6 +59,7 @@ test("an order says how it was paid, and where its receipt is", async () => {
   await buyBeans();
   let page = await renderPage(order("1001"));
   page.getByRole("heading", { name: "Order 1001" });
+  page.getByText("Placed on 1 January 2026.");
   page.getByText("Paid £10.20 with Visa ending 4242.");
   page.getByText("A receipt is on its way to sam@example.com.");
 

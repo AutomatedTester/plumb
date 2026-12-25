@@ -40,6 +40,7 @@ test.each(["0", "100", "1.5", "many", ""])(
   "a quantity of “%s” is refused",
   async (quantity) => {
     expect(await add(quantity)).toEqual({
+      quantity,
       problem: "Choose a quantity from 1 to 99.",
     });
     expect(cookies.has("basket")).toBe(false);
@@ -52,6 +53,7 @@ test("a basket that fills up says how many went in", async () => {
     added: "Added 1 × Enamel mug to your basket. It holds 99 at most.",
   });
   expect(await add("1")).toEqual({
+    quantity: "1",
     problem:
       "Your basket has 99 × Enamel mug, which is as many as it can hold.",
   });
