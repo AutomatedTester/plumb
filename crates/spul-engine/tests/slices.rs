@@ -118,6 +118,11 @@ def on_loop(call, *args):
     async def do(): call(*args)
     asyncio.run_coroutine_threadsafe(do(), loop).result()
 
+def on_loop(call, *args):
+    """Calls this on the loop. It is done once this returns, so before the answer."""
+    async def do(): call(*args)
+    asyncio.run_coroutine_threadsafe(do(), loop).result()
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def answer(self, status, body, kind="application/json"):
