@@ -51,7 +51,7 @@ use tokio::{
 };
 
 use crate::{
-    bidi::{Awaited, BidiClient, BidiError, BidiEvent},
+    bidi::{Awaited, BidiClient, BidiEvent},
     leaving::{self, Navigations},
     on_demand::{self, Imports, News, Round},
     BrowserSession,
@@ -212,6 +212,9 @@ pub struct LaunchOptions {
     pub binary: Option<PathBuf>,
     /// Extra browser arguments, after the ones Spul always passes.
     pub args: Vec<String>,
+    /// The SOCKS 5 proxy, `host:port`, that the browser of its own session
+    /// goes through, if any.
+    pub socks_proxy: Option<String>,
 }
 
 impl LaunchOptions {
@@ -222,6 +225,7 @@ impl LaunchOptions {
             driver: Some(chromedriver.into()),
             binary: None,
             args: Vec::new(),
+            socks_proxy: None,
         }
     }
 
@@ -232,6 +236,7 @@ impl LaunchOptions {
             driver: None,
             binary: Some(binary.into()),
             args: Vec::new(),
+            socks_proxy: None,
         }
     }
 
@@ -292,6 +297,7 @@ impl LaunchOptions {
                 )?),
                 binary: var("SPUL_CHROME").map(PathBuf::from),
                 args: args("SPUL_CHROME_ARGS"),
+                socks_proxy: None,
             },
             BrowserKind::Firefox => Self {
                 browser,
@@ -301,6 +307,7 @@ impl LaunchOptions {
                         .ok_or("no Firefox: set SPUL_FIREFOX to a Firefox binary")?,
                 ),
                 args: args("SPUL_FIREFOX_ARGS"),
+                socks_proxy: None,
             },
         })
     }
@@ -332,6 +339,11 @@ impl LaunchOptions {
                     *capabilities = json!({});
                 }
             }
+        }
+        if let Some(proxy) = &self.socks_proxy {
+            capabilities["alwaysMatch"]["proxy"] = json!({
+                "proxyType": "manual", "socksProxy": proxy, "socksVersion": 5,
+            });
         }
     }
 
@@ -746,7 +758,7 @@ impl Browser {
         let probe =
             Mutex::new(bidi.events_where(|e| is_probe_message_from(e, DEFAULT_USER_CONTEXT)));
         let realms = realms(&bidi, DEFAULT_USER_CONTEXT);
-        let imports = Mutex::new(Imports::of(&bidi, DEFAULT_USER_CONTEXT));
+        let imports = Mutex::new(Imports::of(&bidi, options.browser, DEFAULT_USER_CONTEXT));
         let opened = Opened::of(&bidi, DEFAULT_USER_CONTEXT);
         let input = crate::input::Router::of(&bidi, DEFAULT_USER_CONTEXT);
 
@@ -772,16 +784,11 @@ impl Browser {
             })?
             .to_owned();
         let navigations = Navigations::of_context(&bidi, options.browser, &context);
-        let sign_in = bidi.send("network.addIntercept", json!({"phases": ["authRequired"]}));
         bidi.command(
             "session.subscribe",
             json!({"events": session_events(options.browser), "contexts": [context]}),
         )
         .await?;
-        // Answered by now, as commands are in turn.
-        let sign_in = sign_in.await.unwrap_or(Err(BidiError::Closed))?;
-        let sign_in = sign_in["intercept"].as_str().unwrap_or_default();
-        bidi.answer_events(turn_down(sign_in.to_owned()));
         watch_for_tabs(&bidi, DEFAULT_USER_CONTEXT).await?;
         Ok(Self {
             kind: options.browser,
@@ -928,7 +935,7 @@ impl Browser {
             ),
             navigations: Mutex::new(Navigations::of(&self.bidi, self.kind)),
             realms: realms(&self.bidi, &user_context),
-            imports: Mutex::new(Imports::of(&self.bidi, &user_context)),
+            imports: Mutex::new(Imports::of(&self.bidi, self.kind, &user_context)),
             opened: Opened::of(&self.bidi, &user_context),
             input: crate::input::Router::of(&self.bidi, &user_context),
             user_context,
@@ -1187,37 +1194,12 @@ fn wait_for(done: impl Fn() -> bool, limit: Duration) -> bool {
 /// session drives.
 const DEFAULT_USER_CONTEXT: &str = "default";
 
-/// The event that says that a server wants a page to sign in.
-const AUTH_REQUIRED: &str = "network.authRequired";
-
-/// Answers what the intercept `ours` stops: a server that wants a name and a
-/// password. Nobody sees the browser's box for them, so the request would
-/// wait for ever. The page gets the server's 401, as if a person had closed
-/// the box.
-///
-/// The intercept has another use. With one, Chrome says that a page asked
-/// for something as soon as it did. Without, it says so only once it has
-/// connected to the server, by when the page can have said that it is idle:
-/// see [`on_demand`].
-fn turn_down(ours: String) -> impl Fn(&BidiEvent) -> Option<(&'static str, Value)> {
-    move |event| {
-        let stopped_by = event.params["intercepts"].as_array()?;
-        // Whoever else stopped it answers it.
-        if event.method != AUTH_REQUIRED || !stopped_by.iter().eq([ours.as_str()]) {
-            return None;
-        }
-        let request = &event.params["request"]["request"];
-        let answer = json!({"request": request, "action": "cancel"});
-        Some(("network.continueWithAuth", answer))
-    }
-}
-
 /// The events a session listens to: its probe's messages, what tells that a
-/// page is staying or loads code, [`REALM_CREATED`] and [`AUTH_REQUIRED`].
+/// page is staying or loads code, and [`REALM_CREATED`].
 fn session_events(kind: BrowserKind) -> Vec<&'static str> {
     let mut events = [
-        &["script.message", REALM_CREATED, AUTH_REQUIRED],
-        &on_demand::EVENTS[..],
+        &["script.message", REALM_CREATED],
+        &on_demand::events(kind)[..],
         leaving::events(kind),
     ]
     .concat();
