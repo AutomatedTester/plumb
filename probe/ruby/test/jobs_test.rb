@@ -62,6 +62,31 @@ class JobsTest < Minitest::Test
     end
   end
 
+  def test_a_job_that_is_interrupted_is_over
+    script = <<~RUBY
+      require "timeout"
+      job = SpulProbe.job("mail", "receipt", 7)
+      begin
+        Timeout.timeout(0.05) { job.run { $stdin.read } }
+      rescue Timeout::Error
+        puts "interrupted"
+      end
+      300.times do
+        Timeout.timeout(0.001) { loop { job.run { nil } } }
+      rescue Timeout::Error
+        nil
+      end
+      SpulProbe.declare("end").call
+    RUBY
+    FakeDaemon.run(script) do |daemon, peer|
+      assert_equal "interrupted", daemon.line
+      ended = peer.wait_for("end") { |m| m["items"]&.any? { |i| i["id"] == "end" } }
+      assert_equal 1, ended["items"].size
+      each = phases(peer).map(&:first).tally
+      assert_equal each["started"], each["finished"].to_i + each["failed"]
+    end
+  end
+
   def test_without_a_daemon_the_job_only_runs
     out = IO.popen({ "RUBYLIB" => FakeDaemon::LIB, "RUBYOPT" => "-rspul_probe" }, [RbConfig.ruby, "-e", 'p SpulProbe.job("q", "k", 1).queued.run { 3 }'], &:read)
     assert_equal "3\n", out
