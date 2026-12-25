@@ -455,6 +455,8 @@ pub struct Interceptor {
     intercept: Option<String>,
     collector: Option<String>,
     subscription: Option<String>,
+    /// The parameters that let the browser use its cache again.
+    cache: Option<Value>,
     task: Option<JoinHandle<()>>,
     stop: Option<oneshot::Sender<()>>,
     /// The slice the page is in front of.
@@ -510,6 +512,7 @@ impl Interceptor {
             intercept: None,
             collector: None,
             subscription: None,
+            cache: None,
             task: None,
             stop: None,
             services: services.clone(),
@@ -600,6 +603,16 @@ impl Interceptor {
                 .ok_or_else(|| ToolError::Internal(format!("addIntercept answered {intercept}")))?
                 .to_owned(),
         );
+        // What the browser kept from an earlier page it gives the next one
+        // without asking the gate, and for only as long as its memory allows:
+        // the same test would ask for a stylesheet twice on some runs. In
+        // place before any page asked for after this, so no answer is awaited:
+        // a browser that refuses still has each such file reported.
+        bidi.send_and_forget(
+            "network.setCacheBehavior",
+            scope(json!({"cacheBehavior": "bypass"})),
+        );
+        me.cache = Some(scope(json!({"cacheBehavior": "default"})));
         let (answers, answered) = mpsc::unbounded_channel();
         let task = Task {
             owner,
@@ -964,6 +977,11 @@ impl Interceptor {
                 "network.removeDataCollector",
                 json!({"collector": collector}),
             ));
+        }
+        if let Some(cache) = self.cache.take() {
+            self.owner
+                .bidi()
+                .send_and_forget("network.setCacheBehavior", cache);
         }
         if let Some(subscription) = self.subscription.take() {
             commands.push((
