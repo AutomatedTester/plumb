@@ -45,7 +45,8 @@ are changed.
 ## Running it in production
 
 ```sh
-uv sync --locked --no-dev
+export UV_NO_DEV=1            # or `uv run` installs the tools for working on it
+uv sync --locked
 uv run manage.py collectstatic --noinput
 uv run manage.py migrate
 uv run gunicorn config.wsgi
@@ -58,9 +59,9 @@ uv run manage.py db_worker
 | `DATABASE_URL` | `postgres://user:password@host:5432/shop` |
 | `POSTMARK_SERVER_TOKEN` | The Postmark server that sends receipts. |
 | `ALLOWED_HOSTS` | The names the shop is reached by, with commas between. |
-| `SHOP_HTTPS` | `false` where the shop is reached over plain HTTP. Otherwise it redirects to HTTPS, and its cookies need it. |
+| `SHOP_HTTPS` | `false` where the shop is reached over plain HTTP. Otherwise it redirects to HTTPS, and its cookies need it. The proxy in front has to set `X-Forwarded-Proto`, over anything a browser sent. |
 | `CSRF_TRUSTED_ORIGINS` | Only where a proxy changes the host: the shop's own origin, such as `https://shop.example`. |
-| `CONN_MAX_AGE` | How long, in seconds, a database connection is kept: 60 if not set. |
+| `CONN_MAX_AGE` | How long, in seconds, a database connection is kept for the next request. Not at all if not set; 60 suits gunicorn, but not uvicorn, which would keep too many. |
 
 ## On Windows
 

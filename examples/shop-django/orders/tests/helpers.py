@@ -28,5 +28,7 @@ def basket_of(**quantities):
     return basket
 
 
-def buy(basket, last4="4242"):
-    return place_order(basket, Customer.objects.get(), Card.objects.get(last4=last4), HOME)
+def buy(basket, last4="4242", total=None):
+    if total is None:
+        total = basket.quote().total
+    return place_order(basket, Customer.objects.get(), Card.objects.get(last4=last4), HOME, total)

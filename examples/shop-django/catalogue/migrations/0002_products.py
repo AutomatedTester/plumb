@@ -23,7 +23,9 @@ PRODUCTS = [
 def add_products(apps, schema_editor):
     Product = apps.get_model("catalogue", "Product")
     for sku, slug, name, price, description in PRODUCTS:
-        Product.objects.create(sku=sku, slug=slug, name=name, price=price, description=description)
+        Product.objects.get_or_create(
+            sku=sku, defaults={"slug": slug, "name": name, "price": price, "description": description}
+        )
 
 
 class Migration(migrations.Migration):

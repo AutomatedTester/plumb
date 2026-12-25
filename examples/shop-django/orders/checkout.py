@@ -14,20 +14,26 @@ class NothingToBuy(Exception):
     pass
 
 
+class TotalChanged(Exception):
+    """The basket no longer comes to what the customer was shown."""
+
+
 @transaction.atomic
-def place_order(basket, customer, card, delivery):
-    """Pays for a basket. Paying again, from another tab or by a second
+def place_order(basket, customer, card, delivery, total):
+    """Pays ``total`` for a basket. Paying again, from another tab or by a second
     press of the button, gives the order there is."""
     basket = Basket.objects.select_for_update().get(pk=basket.pk)
     if placed := Order.objects.filter(basket=basket).first():
         return placed
-    lines = basket.lines()
+    lines = list(basket.lines())
     if not lines:
         raise NothingToBuy
     if card.expired:
         raise CardExpired
+    quote = basket.quote(lines)
+    if quote.total != total:
+        raise TotalChanged
 
-    quote = basket.quote()
     order = Order.objects.create(
         customer=customer,
         basket=basket,

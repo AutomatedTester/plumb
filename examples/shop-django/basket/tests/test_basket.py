@@ -1,6 +1,6 @@
 from django.test import TestCase
 
-from basket.models import Basket, TooMany
+from basket.models import Basket, Discount, TooMany
 from catalogue.models import Product
 
 
@@ -40,7 +40,7 @@ class BasketTests(TestCase):
         self.assertEqual(self.lines(), ["99 × Enamel mug"])
 
     def test_a_code_gives_the_discount_its_subtotal_has_earned(self):
-        self.basket.code = "bulk"
+        self.basket.use_code("bulk")
         self.basket.add(self.mug, 4)
         self.assertEqual(self.basket.quote().discount, 0)
         self.basket.add(self.beans)
@@ -49,3 +49,16 @@ class BasketTests(TestCase):
         self.assertEqual(self.basket.quote().discount_percent, 10)
         self.assertEqual(self.basket.quote().subtotal, 13640)
         self.assertEqual(self.basket.quote().discount, 1364)
+
+    def test_a_line_is_removed_with_all_it_holds(self):
+        self.basket.add(self.mug, 3)
+        self.basket.add(self.beans)
+        self.basket.remove(self.mug)
+        self.assertEqual(self.lines(), ["1 × House blend beans, 250 g"])
+
+
+class DiscountTests(TestCase):
+    def test_a_code_is_kept_in_capitals(self):
+        discount = Discount(code="Spring5", percent=5)
+        discount.full_clean()
+        self.assertEqual(discount.code, "SPRING5")

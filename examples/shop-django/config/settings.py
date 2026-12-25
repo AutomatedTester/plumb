@@ -97,7 +97,7 @@ FORM_RENDERER = "config.forms.Renderer"
 
 # Without DATABASE_URL, the server is the one psql would use (PGHOST and so on).
 DATABASES = {"default": env.db("DATABASE_URL", default="postgres:///shop")}
-DATABASES["default"]["CONN_MAX_AGE"] = env.int("CONN_MAX_AGE", default=60)
+DATABASES["default"]["CONN_MAX_AGE"] = env.int("CONN_MAX_AGE", default=0)
 DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
 
 AUTH_PASSWORD_VALIDATORS = [

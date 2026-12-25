@@ -6,7 +6,7 @@ DISCOUNTS = [("WELCOME10", 0, 10), ("BULK", 5000, 5), ("BULK", 10000, 10)]
 def add_discounts(apps, schema_editor):
     Discount = apps.get_model("basket", "Discount")
     for code, minimum, percent in DISCOUNTS:
-        Discount.objects.create(code=code, minimum=minimum, percent=percent)
+        Discount.objects.get_or_create(code=code, minimum=minimum, defaults={"percent": percent})
 
 
 class Migration(migrations.Migration):

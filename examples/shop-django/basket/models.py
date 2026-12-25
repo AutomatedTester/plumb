@@ -31,9 +31,16 @@ class Discount(models.Model):
     def __str__(self):
         return f"{self.code} ({self.percent}%)"
 
+    def clean(self):
+        self.code = self.code.strip().upper()
+
 
 class TooMany(Exception):
     """More of one product than a basket holds."""
+
+
+class BasketPaid(Exception):
+    """An order has been made of the basket, which stays as it is."""
 
 
 class Basket(models.Model):
@@ -46,12 +53,18 @@ class Basket(models.Model):
     def __str__(self):
         return str(self.id)
 
+    def _hold(self):
+        """Until the transaction ends, no other request changes the basket or
+        pays for it."""
+        Basket.objects.select_for_update().get(pk=self.pk)
+        if Basket.objects.filter(pk=self.pk, order__isnull=False).exists():
+            raise BasketPaid
+
     @transaction.atomic
     def add(self, product, quantity=1):
         """Adds to the product's line, or takes from it when ``quantity`` is
         less than nothing. A line of none is removed."""
-        # Two requests at once take turns.
-        Basket.objects.select_for_update().get(pk=self.pk)
+        self._hold()
         item = self.items.filter(product=product).first() or BasketItem(basket=self, product=product, quantity=0)
         item.quantity += quantity
         if item.quantity > MOST_OF_ONE:
@@ -61,19 +74,28 @@ class Basket(models.Model):
         elif item.pk:
             item.delete()
 
+    @transaction.atomic
+    def remove(self, product):
+        self._hold()
+        self.items.filter(product=product).delete()
+
+    @transaction.atomic
+    def use_code(self, code):
+        """Applies a discount code, or none when it is empty."""
+        self._hold()
+        self.code = code
+        self.save(update_fields=["code"])
+
     def lines(self):
         return self.items.select_related("product")
 
     def count(self):
         return self.items.aggregate(count=models.Sum("quantity", default=0))["count"]
 
-    def subtotal(self):
-        return sum(line.total for line in self.lines())
-
-    def quote(self):
-        """What it comes to. Taking things out can leave too little for the
-        discount its code gave."""
-        subtotal = self.subtotal()
+    def quote(self, lines=None):
+        """What it comes to, or what these lines of it do. Taking things out
+        can leave too little for the discount its code gave."""
+        subtotal = sum(line.total for line in (self.lines() if lines is None else lines))
         discount = self.code and Discount.objects.for_code(self.code).filter(minimum__lte=subtotal).last()
         return quote(subtotal, discount.code, discount.percent) if discount else quote(subtotal)
 

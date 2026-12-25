@@ -97,6 +97,11 @@ browser sessions in real Chrome over WebDriver BiDi, and
 `SPUL_BIN=$PWD/target/debug/spul npm run e2e:spul -w e2e` runs the e2e
 suite through it.
 
+CI runs for a pull request against `trunk`. One on top of another waits its
+turn, since GitHub runs only so many jobs at once: it is tested when it is
+retargeted to `trunk` with `trunk` merged in, or when someone runs CI by hand
+on its branch (`gh workflow run ci.yml --ref <branch>`).
+
 CI runs `spul ci` once on Chrome and once on Firefox, both on Linux, each
 split with `--filter` into jobs that run side by side: the Rust tests, the
 skills' scenarios, and everything else. `.github/workflows/ci.yml` lists the
