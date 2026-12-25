@@ -458,3 +458,11 @@ def test_httpx_makes_its_clients_in_an_open_world(proxy):
         print(json.dumps(os.environ["NO_PROXY"]))
     """
     assert run(code, {**proxy.env(), "SPUL_OUTSIDE": "open"}) == "localhost,127.0.0.1,::1"
+
+
+def test_a_no_proxy_of_the_services_own_is_kept(proxy):
+    code = """
+        import urllib.request
+        print(json.dumps(bool(urllib.request.proxy_bypass("internal.shop.test"))))
+    """
+    assert run(code, {"NO_PROXY": "internal.shop.test"}) is True
