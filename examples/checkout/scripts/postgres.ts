@@ -100,12 +100,12 @@ function pause(ms: number): void {
 
 /** Stops the server `pid` of the cluster in `data`, and waits until it has
  * gone. `pg_ctl` can fail to stop it, as on a very slow machine, and then it
- * is ended without it. When `pg_ctl` does stop it, it says so a moment before
- * the process ends. */
+ * is ended without it. When `pg_ctl` does stop it, on Windows it can say so a
+ * moment before the process ends. */
 function end(bin: string, data: string, pid: number | undefined): void {
   const args = ["--pgdata", data, "--mode", "immediate", "--wait", "stop"];
   const { error, status, stderr } = spawnSync(join(bin, "pg_ctl"), args, { encoding: "utf8" });
-  if (pid === undefined) return;
+  if (pid === undefined || (status === 0 && !windows)) return;
   const why = status === 0 ? "pg_ctl said it had stopped" : `pg_ctl did not stop it: ${error?.message ?? stderr.trim()}`;
   if (status !== 0 && runs(pid)) {
     console.warn(`ending the Postgres server ${pid}: ${why}`);
