@@ -280,9 +280,8 @@ async fn typing_waits_out_a_short_debounce_and_leaves_a_long_one_to_the_clock() 
 
 #[tokio::test]
 async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
-    let page = r#"<button onclick="again()">Go</button><script>
+    let page = r#"<button onclick="again()">Go</button><button>Other</button><script>
       let n = 0;
-      // Each is set by an answer, and so begins a chain of its own.
       const again = () => fetch('/').then((r) => r.text()).then(() => {
         say('Asked ' + ++n);
         setTimeout(again, 250);
@@ -303,6 +302,9 @@ async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
         ]
     );
     assert_eq!(app.at().await, 1000.0);
+    // Its second is over, so the next tap leaves it where it is.
+    app.tap("Other").await;
+    assert_eq!(app.at().await, 1000.0);
     app.end().await;
 }
 
@@ -322,11 +324,28 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
       <button onclick="add({ src: 'http://nowhere.test/' })">Broken</button>
       <button onclick="add({ src: '/none' })">None</button>
       <button onclick="add({ src: '/file' })">File</button>
-      <button onclick="add({ src: 'http://other.test/within' })">Within</button>"#;
+      <button onclick="add({ src: 'http://other.test/within' })">Within</button>
+      <button onclick="add({ src: '/seen' })">Seen</button>
+      <button onclick="add({ src: 'http://other.test/seen' })">Seen elsewhere</button>
+      <button onclick="add({ src: '/later' })">Later</button>"#;
+    // Work that begins some tasks after the frame's load event.
+    let seen = "<p>Seen</p><script>onload = () => new IntersectionObserver((_, o) => {
+      o.disconnect();
+      setTimeout(() => {}, 20);
+      }).observe(document.querySelector('p'))</script>";
+    let later = "<script>onload = () => {
+      const { port1, port2 } = new MessageChannel();
+      let left = 3;
+      port1.onmessage = () => --left ? port2.postMessage(0) : setTimeout(() => {}, 20);
+      port2.postMessage(0);
+      }</script>";
     let pages = [
         ("/", page),
         ("/framed", framed),
         ("http://other.test/framed", framed),
+        ("/seen", seen),
+        ("http://other.test/seen", seen),
+        ("/later", later),
         (
             "http://other.test/within",
             "<iframe src='http://app.test/none'></iframe>",
@@ -336,6 +355,9 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
         ("Write", 20.0),
         ("Same", 20.0),
         ("Other", 20.0),
+        ("Seen", 20.0),
+        ("Seen elsewhere", 20.0),
+        ("Later", 20.0),
         // A frame that says nothing, or never loads, holds nothing up.
         ("Empty", 0.0),
         ("Still", 0.0),
@@ -352,6 +374,116 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
         assert_eq!(done["outcome"], "pass", "{button}: {done}");
         assert_eq!(app.at().await, at, "{button}");
         assert_eq!(app.says().await.len(), usize::from(button == "Write"));
+        app.end().await;
+    }
+}
+
+#[tokio::test]
+async fn a_frame_that_a_page_writes_hears_nothing_from_spul() {
+    let page = r#"<button onclick="fill()">Write</button><script>
+      function fill() {
+        const { contentDocument: d } = document.body.appendChild(document.createElement('iframe'));
+        d.open();
+        d.write("<script>addEventListener('message', (e) => parent.say(JSON.stringify(e.data)));" +
+          "setTimeout(() => parent.say('Written'), 20)<" + "/script>");
+        d.close();
+      }
+      </script>"#;
+    let Some(app) = app("", &[("/", page)]).await else {
+        return;
+    };
+    app.tap("Write").await;
+    // The page's own clock follows its frames'.
+    assert_eq!(app.says().await, ["Written at 0"]);
+    assert_eq!(app.at().await, 20.0);
+    app.end().await;
+}
+
+#[tokio::test]
+async fn a_poll_that_the_page_cancels_does_not_keep_later_timers_from_running() {
+    for (ask, cancel) in [
+        (
+            "x = new XMLHttpRequest(); x.open('GET', '/'); x.onload = next; x.send();",
+            "x.abort();",
+        ),
+        (
+            "x = new AbortController(); fetch('/', { signal: x.signal }).then(next, () => {});",
+            "x.abort(); await 0; await 0; await 0; await 0;",
+        ),
+        (
+            "x = new AbortController(); \
+             fetch(new Request('/', { signal: x.signal })).then(next, () => {});",
+            "x.abort(); await 0; await 0; await 0; await 0;",
+        ),
+    ] {
+        let page = format!(
+            r#"<button onclick="again()">Poll</button>
+              <button onclick="setTimeout(save, 250)">Save</button><script>
+              let x;
+              const next = () => setTimeout(again, 200);
+              function again() {{ {ask} }}
+              async function save() {{ {cancel} setTimeout(() => say('Saved'), 100); }}
+              </script>"#
+        );
+        let Some(app) = app("", &[("/", &page)]).await else {
+            return;
+        };
+        app.tap("Poll").await;
+        app.tap("Save").await;
+        assert_eq!(app.says().await, ["Saved at 1350"], "{cancel}");
+        app.end().await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_no_soon_timer_asked_for_joins_no_other_answers_chain() {
+    // The poll's answer keeps the page busy until the other is there too: an
+    // event's time is real.
+    let page = r#"<button onclick="again()">Poll</button>
+      <button onclick="setTimeout(load, 500)">Load</button><button>Other</button><script>
+      const real = () => new Event('now').timeStamp;
+      const again = () => fetch('/').then(() => {
+        setTimeout(again, 250);
+        for (const end = real() + 100; real() < end; );
+      });
+      const load = () => fetch('/').then(() => setTimeout(() => say('Shown'), 100));
+      </script>"#;
+    let Some(app) = app("", &[("/", page)]).await else {
+        return;
+    };
+    app.tap("Poll").await;
+    app.tap("Load").await;
+    app.call(Method::ClockAdvance, json!({"ms": 500}))
+        .await
+        .unwrap();
+    app.tap("Other").await;
+    assert_eq!(app.says().await, ["Shown at 1600"]);
+    app.end().await;
+}
+
+#[tokio::test]
+async fn an_endless_poll_moves_the_clock_for_one_tap() {
+    for ask in [
+        "fetch('/').then((r) => r.json()).catch(() => {}).then(next)",
+        "fetch('/').then(next)",
+        "fetch('http://nowhere.test/').catch(next)",
+        "{ const x = new XMLHttpRequest(); x.open('GET', '/'); x.onload = next; x.send(); }",
+        "{ const x = new XMLHttpRequest(); x.open('GET', '/'); \
+           x.onreadystatechange = () => x.readyState === 4 && next(); x.send(); }",
+    ] {
+        let page = format!(
+            r#"<button onclick="again()">Go</button><button>Other</button><script>
+              const next = () => setTimeout(again, 200);
+              function again() {{ {ask} }}
+              </script>"#
+        );
+        let Some(app) = app("", &[("/", &page)]).await else {
+            return;
+        };
+        app.tap("Go").await;
+        assert_eq!(app.at().await, 1000.0, "{ask}");
+        app.tap("Other").await;
+        assert_eq!(app.at().await, 1000.0, "{ask}");
         app.end().await;
     }
 }
