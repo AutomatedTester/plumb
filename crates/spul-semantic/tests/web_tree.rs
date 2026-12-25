@@ -93,6 +93,59 @@ paragraph ""
 "##,
     },
     Fixture {
+        name: "text split only by comments is one text, as React's server writes it",
+        html: r##"<p>Added <!-- -->2<!-- --> × <!-- -->Mug<!-- -->.</p>"##,
+        tree: r##"
+paragraph ""
+  text "Added 2 × Mug."
+"##,
+    },
+    Fixture {
+        name: "an element between two texts keeps them apart",
+        html: r##"<p>Added <b>2</b> mugs<br>to your basket</p>"##,
+        tree: r##"
+paragraph ""
+  text "Added"
+  text "2"
+  text "mugs"
+  text "to your basket"
+"##,
+    },
+    Fixture {
+        name: "lines that a page keeps apart stay apart",
+        html: "<pre>Paid\n<!-- -->Shipped <!-- -->today</pre>",
+        tree: r##"
+text "Paid"
+text "Shipped today"
+"##,
+    },
+    Fixture {
+        name: "a sentence straight under a shadow root is one text",
+        html: r##"<div id="host"></div><script>
+          host.attachShadow({ mode: "open" }).append("Paid\n", "today");
+        </script>"##,
+        tree: r##"
+text "Paid today"
+"##,
+    },
+    Fixture {
+        name: "texts shown in different slots stay apart",
+        html: r##"<div id="host">One<!-- -->Two<!-- -->Three</div><script>
+          const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+          root.innerHTML = "<p><slot></slot></p><h2><slot></slot></h2>";
+          const [one, two, three] = [...host.childNodes].filter((n) => n.nodeType === 3);
+          const [p, h2] = root.querySelectorAll("slot");
+          p.assign(one, three);
+          h2.assign(two);
+        </script>"##,
+        tree: r##"
+paragraph ""
+  text "One"
+  text "Three"
+heading "Two"
+"##,
+    },
+    Fixture {
         name: "an anchor without href is just text",
         html: r##"<a href="/a">Home</a><a>Not a link</a>"##,
         tree: r##"
@@ -867,6 +920,40 @@ async fn a_changed_attribute_sends_a_change_op() {
         _ => None,
     });
     assert_eq!(states, Some(vec!["disabled".to_string()]), "{d:?}");
+    page.close().await;
+}
+
+/// React and Vue keep a text node for each value in a sentence, so that they
+/// can change one without the rest.
+#[tokio::test]
+async fn a_sentence_in_several_text_nodes_is_one_text_that_changes() {
+    let Some(page) = Page::launch().await else {
+        return;
+    };
+    page.load("<p></p>").await;
+    page.eval(r#"document.querySelector("p").append("Added ", "2", " ", "mugs", ".")"#)
+        .await;
+    let (v, root) = within(page.tree.snapshot()).await.unwrap();
+    assert_eq!(
+        outline_children(&root),
+        "paragraph \"\"\n  text \"Added 2 mugs.\""
+    );
+    let text = find(&root, "text", "Added 2 mugs.").unwrap();
+    let paragraph = find(&root, "paragraph", "").unwrap();
+    assert!(
+        text.bounds.width > 50.0 && text.bounds.width <= paragraph.bounds.width,
+        "the box covers the whole sentence: {:?}",
+        text.bounds
+    );
+    let id = text.id.clone();
+    page.eval(r#"document.querySelector("p").childNodes[1].data = "3""#)
+        .await;
+    let d = diffs_after(&page, v).await.remove(0);
+    let name = d.ops.iter().find_map(|o| match o {
+        TreeOp::Change { id: at, fields } if *at == id => fields.name.clone(),
+        _ => None,
+    });
+    assert_eq!(name.as_deref(), Some("Added 3 mugs."), "{d:?}");
     page.close().await;
 }
 
