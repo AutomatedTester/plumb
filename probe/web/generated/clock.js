@@ -125,7 +125,7 @@ var __spulClock = (() => {
       const nesting = this.#nesting + 1;
       const delay = clampDelay(ms, nesting);
       const id = this.#nextId++;
-      const chain = this.#chain ?? { start: this.#now };
+      const chain = { start: this.#chain?.start ?? this.#now };
       const short = !period && delay <= this.#soonMs;
       const timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, chain, short, idle, run };
       if (period) timer.period = delay;
@@ -264,7 +264,8 @@ var __spulClock = (() => {
         timer.due += timer.period;
         timer.seq = this.#seq++;
       }
-      this.#call(timer.nesting, timer.short ? timer.chain : void 0, timer.run);
+      const chained = timer.short || timer.period !== void 0;
+      this.#call(timer.nesting, chained ? timer.chain : void 0, timer.run);
     }
     /**
      * Runs a frame's callbacks in the order they were asked for, a task

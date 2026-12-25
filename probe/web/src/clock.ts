@@ -222,7 +222,8 @@ export class VirtualClock {
     const nesting = this.#nesting + 1;
     const delay = clampDelay(ms, nesting);
     const id = this.#nextId++;
-    const chain = this.#chain ?? { start: this.#now };
+    // Frames that a timer asks for are no chain with those before it.
+    const chain = { start: this.#chain?.start ?? this.#now };
     const short = !period && delay <= this.#soonMs;
     const timer: Timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, chain, short, idle, run };
     if (period) timer.period = delay;
@@ -372,9 +373,10 @@ export class VirtualClock {
       timer.due += timer.period;
       timer.seq = this.#seq++;
     }
-    // Past its end a chain goes on: one that never stops is not sought out
-    // again. A timer that could not be soon was in none.
-    this.#call(timer.nesting, timer.short ? timer.chain : undefined, timer.run);
+    // Past its end a chain goes on, as an interval's does: one that never
+    // stops is not sought out again. A timer too long to be soon was in none.
+    const chained = timer.short || timer.period !== undefined;
+    this.#call(timer.nesting, chained ? timer.chain : undefined, timer.run);
   }
 
   /**
