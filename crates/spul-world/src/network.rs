@@ -590,7 +590,8 @@ impl Interceptor {
         if options.world.network == Some(NetworkMode::Open) && services.is_none() {
             return Ok(me);
         }
-        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
+        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?
+            .in_repository(&options.root);
         let bidi = owner.bidi();
         let events = bidi.events_where(is_network_event);
         let scope = |mut params: Value| {
@@ -1110,8 +1111,11 @@ struct Fixtures {
 
 impl Fixtures {
     /// A fixture's response as `network.provideResponse` params.
-    fn response(&self, request: &str, fixture: &Fixture) -> Result<Value, String> {
+    fn response(&self, request: &str, method: &str, fixture: &Fixture) -> Result<Value, String> {
         let r = &fixture.response;
+        if let Some(problem) = r.problem() {
+            return Err(problem.into());
+        }
         let mut headers: Vec<(String, String)> = r
             .headers
             .iter()
@@ -1130,6 +1134,9 @@ impl Fixtures {
             let path = self.root.join(file);
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("fixture file {}: {e}", path.display()))?;
+            if method.eq_ignore_ascii_case("HEAD") && !has(&headers, "content-length") {
+                headers.push(("content-length".into(), bytes.len().to_string()));
+            }
             Some((
                 "base64",
                 base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -1137,6 +1144,7 @@ impl Fixtures {
         } else {
             r.body.clone().map(|b| ("string", b))
         };
+        let body = body.filter(|_| !method.eq_ignore_ascii_case("HEAD"));
         Ok(provide(request, r.status.unwrap_or(200), &headers, body))
     }
 }
@@ -1198,6 +1206,11 @@ fn is_restore_page(params: &Value) -> bool {
     let url = params["request"]["url"].as_str().unwrap_or_default();
     let before_query = url.split(['?', '#']).next().unwrap_or_default();
     on_the_network(url) && before_query.ends_with(crate::snapshot::RESTORE_PATH)
+}
+
+/// Whether an event's request is a navigation, of the tab or of a frame.
+fn loads_page(params: &Value) -> bool {
+    params["navigation"].is_string()
 }
 
 /// Whether a request for `url` goes to the network, where the gate applies.
@@ -1869,24 +1882,29 @@ impl Task {
         for (name, fixture) in added {
             self.gate.add_fixture(name, fixture);
         }
+        let navigation = loads_page(params);
         let service = self
             .services
             .clone()
-            // The browser's own favicon request is no part of the page.
+            // The browser's own favicon request is no part of the page, and
+            // a built app's files stand in front of the service that is its
+            // API.
             .filter(|_| !is_browser_favicon(params))
+            .filter(|_| !self.gate.serves_file(&method, &url, navigation))
             .and_then(|s| s.names(&url).map(|named| (s, named)));
         let (mut differs, mut unread) = (None, false);
         let decision = match &service {
             // Nothing else answers for it.
             Some(_) => Ok(Decision::Open),
-            None if self.gate.asks_tape(&method, &url) => {
+            None if self.gate.asks_tape(&method, &url, navigation) => {
                 let key = (id.clone(), redirect_count);
                 lock(&self.state).reading.insert(key);
                 let sent = self.sent(params, &method, &url).await;
                 unread = sent.is_none();
-                self.gate.decide_sent(&method, &url, sent.as_ref())
+                self.gate
+                    .decide_sent(&method, &url, navigation, sent.as_ref())
             }
-            None => self.gate.decide(&method, &url),
+            None => self.gate.decide_sent(&method, &url, navigation, None),
         };
         let favicon = is_browser_favicon(params)
             && matches!(decision, Ok(Decision::Refused | Decision::Record));
@@ -1897,7 +1915,7 @@ impl Task {
                 provide(&id, 404, &[], None),
             ),
             Ok(Decision::Fixture { name, fixture }) => {
-                match self.fixtures.response(&id, &fixture) {
+                match self.fixtures.response(&id, &method, &fixture) {
                     Ok(params) => (
                         Verdict::Answered(Some(AnsweredBy::Fixture { name })),
                         "network.provideResponse",
@@ -2013,7 +2031,6 @@ impl Task {
         }
         // A document's own response is never queued: a navigation replaces
         // the page the queue was for.
-        let navigation = params["navigation"].is_string();
         let key = (id, redirect_count);
         if let Some((services, named)) = service.clone() {
             if navigation {
@@ -2021,7 +2038,7 @@ impl Task {
             }
             // One a fixture answers in replay is not for the tape.
             let taped = self.recording
-                && match self.gate.decide(&asked.0, &asked.1) {
+                && match self.gate.decide_sent(&asked.0, &asked.1, navigation, None) {
                     Ok(decision) => decision == Decision::Record,
                     Err(e) => {
                         let e = format!("{what}: {e}");
@@ -2378,8 +2395,10 @@ impl Task {
             body,
             reply,
         } = missed;
-        let request = json!({"method": method, "url": url});
-        if self.held_back(&method, &url).is_none() || self.to_record(&request) {
+        // Nothing says whether it loads a page, so it is stopped if it would
+        // be as one: a directory may answer it.
+        let asked = json!({"request": {"method": method, "url": url}, "navigation": ""});
+        if self.held_back(&method, &url, true).is_none() || self.to_record(&asked) {
             let _ = reply.send(Reply::Forward);
             return;
         }
@@ -2653,30 +2672,33 @@ impl Task {
         let mut named = named.into_iter().filter_map(|url| url.as_str());
         let target = named.find(|url| !url.is_empty() && bare(url) != bare(announced))?;
         let status = params["response"]["status"].as_u64()?;
-        self.held_back(next_method(status, method), target)
+        self.held_back(next_method(status, method), target, loads_page(params))
     }
 
     /// `METHOD url`, unless the gate would have let that request go to the
-    /// network too.
-    fn held_back(&self, method: &str, url: &str) -> Option<String> {
+    /// network too. `page` says whether it loads a page.
+    fn held_back(&self, method: &str, url: &str, page: bool) -> Option<String> {
         if !on_the_network(url) {
             return None;
         }
         let service = self.services.as_ref().and_then(|s| s.names(url));
         // A copy, so asking uses up no tape entry.
-        let decision = self.gate.clone().decide(method, url);
+        let decision = self.gate.clone().decide_sent(method, url, page, None);
         let open = matches!(decision, Ok(Decision::Open | Decision::PassThrough { .. }));
         (service.is_some() || !open).then(|| format!("{method} {url}"))
     }
 
-    /// Whether the gate records a request like `request`, from the network.
-    fn to_record(&self, request: &Value) -> bool {
+    /// Whether the gate records the request of an event, from the network.
+    fn to_record(&self, params: &Value) -> bool {
+        let request = &params["request"];
         let (Some(method), Some(url)) = (request["method"].as_str(), request["url"].as_str())
         else {
             return false;
         };
         let service = self.services.as_ref().and_then(|s| s.names(url));
-        service.is_none() && matches!(self.gate.clone().decide(method, url), Ok(Decision::Record))
+        let mut gate = self.gate.clone();
+        let decision = gate.decide_sent(method, url, loads_page(params), None);
+        service.is_none() && matches!(decision, Ok(Decision::Record))
     }
 
     /// The name of a redirect's next hop that the browser never announced
@@ -2705,7 +2727,11 @@ impl Task {
             return None;
         }
         let request = &params["request"];
-        self.held_back(request["method"].as_str()?, request["url"].as_str()?)
+        self.held_back(
+            request["method"].as_str()?,
+            request["url"].as_str()?,
+            loads_page(params),
+        )
     }
 
     /// A response to a request the gate never saw. Chrome sometimes
@@ -2742,7 +2768,10 @@ impl Task {
         let decision = match &self.services {
             // It went there without its services knowing.
             Some(services) if services.names(&url).is_some() => Ok(Decision::Refused),
-            _ => self.gate.clone().decide(&method, &url),
+            _ => self
+                .gate
+                .clone()
+                .decide_sent(&method, &url, loads_page(params), None),
         };
         match decision {
             // The gate would have sent it to the network as well.
@@ -2826,7 +2855,7 @@ impl Task {
         // and no next hop.
         let key = (id.to_owned(), redirect_count);
         let hidden = self.hidden_failure(&key, params);
-        let to_record = self.to_record(&params["request"]);
+        let to_record = self.to_record(params);
         let decided = {
             let mut state = lock(&self.state);
             state.waiting.remove(&key);

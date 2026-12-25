@@ -466,7 +466,8 @@ impl ServiceGate {
     /// can call every other through the world.
     pub async fn start(options: Options, sink: Sink) -> ToolResult<ServiceGate> {
         check_faults(&options)?;
-        let gate = Gate::new(&options.world, options.mode, options.tape.as_ref())?;
+        let gate =
+            Gate::new(&options.world, options.mode, options.tape.as_ref())?.between_services();
         let (changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -997,7 +998,9 @@ impl Target {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+        // `OPTIONS *` asks of no path.
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        format!("{}{slash}{path}", self.base)
     }
 }
 
@@ -1036,16 +1039,7 @@ impl Shared {
             .map_or("/", |p| p.as_str())
             .to_owned();
         let method = parts.method.as_str().to_owned();
-        let (trace_id, span_id) = parts
-            .headers
-            .get("traceparent")
-            .and_then(trace_and_span)
-            .unzip();
-        let origin = Origin {
-            trace_id,
-            span_id,
-            ..Origin::process(format!("service:{from}"))
-        };
+        let origin = called_by(&from, &parts.headers);
         let socket = target.outside.is_some() && wants_websocket(&parts.headers);
         let mut url = target.url(&path);
         if socket {
@@ -1089,7 +1083,7 @@ impl Shared {
             }
             if !in_slice {
                 let sent = taped_request(&asked, &url);
-                return gate.decide_sent(&asked.method, &url, Some(&sent));
+                return gate.decide_sent(&asked.method, &url, false, Some(&sent));
             }
             // It answers for itself, and the tape keeps the answer, unless
             // something else gives it in replay.
@@ -1259,6 +1253,17 @@ async fn exchange(
         headers: parts.headers,
         body,
     })
+}
+
+/// Who makes a call: the service `from`, in the trace its headers name.
+fn called_by(from: &str, headers: &HeaderMap) -> Origin {
+    let traced = headers.get("traceparent").and_then(trace_and_span);
+    let (trace_id, span_id) = traced.unzip();
+    Origin {
+        trace_id,
+        span_id,
+        ..Origin::process(format!("service:{from}"))
+    }
 }
 
 /// Whether a request asks to go on as a WebSocket.
@@ -1494,11 +1499,11 @@ impl<'a> Call<'a> {
         self.shared.tell(self.base.clone());
     }
 
-    /// Ends such a one that was let through.
-    fn opened(mut self) {
+    /// Ends such a one that was let through, once its answer begins.
+    fn opened(mut self, status: u16) {
         let step = Step {
             phase: NetworkPhase::Response,
-            status: Some(200),
+            status: Some(status),
             ..self.base.clone()
         };
         self.end(step, |_| {});
@@ -1600,6 +1605,9 @@ fn respond(method: &str, answer: Answer) -> Response<Body> {
 /// A fixture's response.
 fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
     let r = &fixture.response;
+    if let Some(problem) = r.problem() {
+        return Err(problem.into());
+    }
     let pairs = r.headers.iter().flatten();
     let mut headers = header_map(pairs.map(|(k, v)| (k.as_str(), v.as_str())))?;
     let body = if let Some(json) = &r.json {

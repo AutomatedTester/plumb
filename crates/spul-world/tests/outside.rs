@@ -349,6 +349,24 @@ async fn an_http_host_is_answered_in_a_tunnel_and_by_whole_url() {
 }
 
 #[tokio::test]
+async fn a_client_can_say_that_it_leaves_once_it_is_answered() {
+    let mut world = mail_fixture();
+    let fixture = world.fixtures.as_mut().unwrap().get_mut("mail").unwrap();
+    fixture.matches.url = "http://api.mail.test:8025/email".into();
+    let its = replay(world).await;
+    let mut tunnel = its.tunnel("api.mail.test:8025").await;
+    let answer = ask(&mut tunnel, &post("")).await;
+    assert!(answer.ends_with("sent"), "{answer}");
+    // As TLS does. A proxy that has gone by then has the connection reset,
+    // and on Windows what its client has yet to read is lost with it.
+    for _ in 0..2 {
+        tunnel.write_all(b"bye").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tunnel.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn what_nothing_answers_is_refused_once_it_is_read() {
     let its = replay(World::default()).await;
     assert_eq!(its.https(&post("")).await, "");
@@ -484,6 +502,14 @@ async fn a_tunnel_with_nothing_to_read_in_it_is_refused() {
         its.at_rest().await;
         assert_eq!(its.gate.refused()[before..], [refused]);
     }
+    // One that looks at the certificate only once TLS is done, as Node.js
+    // does, and leaves without a word.
+    let before = its.gate.refused().len();
+    let to = "api.mail.test:443";
+    let secured = its.secured(to, "api.mail.test", &ours, b"http/1.1").await;
+    drop(secured.unwrap());
+    its.at_rest().await;
+    assert_eq!(its.gate.refused()[before..], [refused]);
     // Neither HTTP nor TLS.
     let tunnel = its.tunnel("api.mail.test:5000").await;
     ask(tunnel, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
@@ -496,6 +522,106 @@ async fn a_tunnel_with_nothing_to_read_in_it_is_refused() {
     );
     assert_eq!(connection_url("2001:db8::7", 25), "tcp://[2001:db8::7]:25");
     assert_eq!(its.told().last().unwrap(), &format!("Refused {last}"));
+}
+
+#[tokio::test]
+async fn a_client_that_waits_for_its_host_to_speak_is_refused() {
+    let its = replay(mail_fixture()).await;
+    let mut plain = its.tunnel("smtp.mail.test:587").await;
+    let ours = its.authority.certificate();
+    let secured = its.secured("smtp.mail.test:2465", "smtp.mail.test", ours, b"http/1.1");
+    let mut secured = secured.await.unwrap();
+    let (mut one, mut other) = (Vec::new(), Vec::new());
+    let _ = tokio::join!(plain.read_to_end(&mut one), secured.read_to_end(&mut other));
+    assert_eq!((one, other), (vec![], vec![]));
+    its.at_rest().await;
+    let mut refused = its.gate.refused();
+    refused.sort();
+    assert_eq!(
+        refused,
+        [
+            "CONNECT tcp://smtp.mail.test:2465",
+            "CONNECT tcp://smtp.mail.test:587"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_host_reached_by_address_goes_by_the_name_its_client_means() {
+    let its = replay(mail_fixture()).await;
+    let ours = its.authority.certificate();
+    let secured = its.secured("203.0.113.7:443", "api.mail.test", ours, b"http/1.1");
+    let answer = ask(secured.await.unwrap(), &post("")).await;
+    assert!(answer.ends_with("sent"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_request_of_no_path_has_a_url() {
+    let its = replay(World::default()).await;
+    its.https("OPTIONS * HTTP/1.1\r\nhost: api.mail.test\r\n\r\n")
+        .await;
+    assert_eq!(its.gate.refused(), ["OPTIONS https://api.mail.test/*"]);
+}
+
+#[tokio::test]
+async fn an_open_world_passes_a_whole_url_on_as_it_comes() {
+    // The machine's proxy, which gives one event of a stream, and goes on
+    // in another protocol where it is asked to.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let through = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let head = head(&mut stream).await;
+                let answer = if head.contains("upgrade: websocket") {
+                    "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
+                     upgrade: websocket\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: 1\n\n"
+                };
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                // What the client says from there on comes back.
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    let world = World {
+        network: Some(NetworkMode::Open),
+        ..Default::default()
+    };
+    let its = setup(world, Mode::Replay, None, &through).await;
+
+    let mut events = its.proxy().await;
+    let request = "GET http://live.test/events HTTP/1.1\r\nhost: live.test\r\n\r\n";
+    events.write_all(request.as_bytes()).await.unwrap();
+    head(&mut events).await;
+    let mut first = [0; 12];
+    events.read_exact(&mut first).await.unwrap();
+    // As one chunk of eleven bytes.
+    assert!(first.starts_with(b"9\r\ndata: 1"), "{first:?}");
+    its.at_rest().await;
+
+    let mut socket = its.proxy().await;
+    let request = "GET http://live.test/chat HTTP/1.1\r\nhost: live.test\r\n\
+                   connection: upgrade\r\nupgrade: websocket\r\n\r\n";
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let answer = head(&mut socket).await;
+    assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
+    socket.write_all(b"hello").await.unwrap();
+    let mut echo = [0; 5];
+    socket.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"hello");
+    assert_eq!(
+        its.told(),
+        [
+            "Request GET http://live.test/events",
+            "Response GET http://live.test/events",
+            "Request GET ws://live.test/chat",
+            "Response GET ws://live.test/chat"
+        ]
+    );
+    its.at_rest().await;
 }
 
 #[tokio::test]

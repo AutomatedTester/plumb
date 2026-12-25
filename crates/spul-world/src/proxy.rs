@@ -5,11 +5,13 @@
 //! owner closes it without an answer.
 
 use std::{
+    future::poll_fn,
     io::Cursor,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -22,13 +24,24 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
-use tokio::{io::AsyncReadExt, net::TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 use tokio_rustls::TlsAcceptor;
 
 use crate::internet::{Host, Io};
 
 /// How a TLS connection starts.
 const TLS_HANDSHAKE: u8 = 0x16;
+
+/// How long a client says nothing in its tunnel before the proxy takes it
+/// to wait for the host to speak first, as one for mail does.
+const SILENCE: Duration = Duration::from_secs(5);
+
+/// How long a client that has its answer may take to leave.
+const LEAVING: Duration = Duration::from_secs(1);
 
 /// Closes a connection without an answer: to its client, a reset.
 #[derive(Debug, thiserror::Error)]
@@ -72,9 +85,9 @@ pub(crate) trait Answers: Send + Sync + 'static {
     /// `None` closes it.
     fn answers_as(&self, host: &Host) -> Option<Arc<ServerConfig>>;
 
-    /// A tunnel to `host` brought something, and no request that can be
-    /// read: its client does not take the certificate, or does not speak
-    /// HTTP/1.1.
+    /// A tunnel to `host` was used, and brought no request that can be
+    /// read: its client does not take the certificate, does not speak
+    /// HTTP/1.1, or waits for the host to speak first.
     fn unreadable(&self, host: &Host);
 }
 
@@ -169,9 +182,11 @@ async fn read<A: Answers>(
     opening: A::Opening,
 ) {
     let mut first = [0];
-    // One the client closes unused asked nothing.
-    if !matches!(client.read(&mut first).await, Ok(1)) {
-        return;
+    match timeout(SILENCE, client.read(&mut first)).await {
+        Ok(Ok(1)) => {}
+        // One the client closes unused asked nothing.
+        Ok(_) => return,
+        Err(_) => return answers.unreadable(&host),
     }
     let (rest, write) = tokio::io::split(client);
     let client = tokio::io::join(Cursor::new(first).chain(rest), write);
@@ -183,7 +198,16 @@ async fn read<A: Answers>(
         return;
     };
     match TlsAcceptor::from(config).accept(client).await {
-        Ok(client) => converse(answers, client, host, opening).await,
+        Ok(client) => {
+            // A client that looks up an address itself says here what it
+            // looked up.
+            if let Some(name) = client.get_ref().1.server_name() {
+                if host.name.parse::<std::net::IpAddr>().is_ok() {
+                    host.name = name.to_ascii_lowercase();
+                }
+            }
+            converse(answers, client, host, opening).await;
+        }
         Err(e) if in_tls(&e) => answers.unreadable(&host),
         // Its client went away.
         Err(_) => {}
@@ -208,7 +232,9 @@ fn in_tls(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Takes the one request a client sends in its tunnel.
+/// Takes the one request a client sends in its tunnel. One that leaves
+/// without it may have looked at the certificate only once TLS was done, as
+/// Node.js does, and says nothing of why it left.
 async fn converse<A: Answers>(
     answers: &A,
     client: impl Io + 'static,
@@ -222,13 +248,32 @@ async fn converse<A: Answers>(
         let opening = opening.lock().unwrap_or_else(|e| e.into_inner()).take();
         answers.answer(request, host.clone(), opening)
     });
-    let served = hyper::server::conn::http1::Builder::new()
+    let mut serving = hyper::server::conn::http1::Builder::new()
         .keep_alive(false)
-        .serve_connection(TokioIo::new(client), service)
-        .await;
-    if let Err(e) = served {
-        if !heard.load(Ordering::SeqCst) && (e.is_parse() || in_tls(&e)) {
-            answers.unreadable(&host);
+        .serve_connection(TokioIo::new(client), service);
+    let silent = async {
+        tokio::time::sleep(SILENCE).await;
+        if heard.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
+    };
+    let answered = tokio::select! {
+        served = poll_fn(|cx| serving.poll_without_shutdown(cx)) => served.is_ok(),
+        () = silent => false,
+    };
+    if !heard.load(Ordering::SeqCst) {
+        answers.unreadable(&host);
+    } else if answered {
+        let _ = timeout(LEAVING, leave(serving.into_parts().io.into_inner())).await;
+    }
+}
+
+/// Ends a connection, and hears its client out: a client of TLS says that it
+/// leaves. A connection closed before that is reset, and on Windows what its
+/// client has yet to read is then lost.
+async fn leave(mut client: impl Io) {
+    if client.shutdown().await.is_ok() {
+        let mut rest = [0; 1024];
+        while client.read(&mut rest).await.is_ok_and(|read| read > 0) {}
     }
 }
