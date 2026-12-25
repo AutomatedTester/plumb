@@ -22,6 +22,7 @@ var __spulIdle = (() => {
   // src/idle.ts
   var idle_exports = {};
   __export(idle_exports, {
+    FRAME_ANSWER_MS: () => FRAME_ANSWER_MS,
     FRAME_LOAD_MS: () => FRAME_LOAD_MS,
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
@@ -274,6 +275,9 @@ var __spulIdle = (() => {
     doc.addEventListener?.("error", settled, { capture: true });
   }
   var REPORT_CHECKS = 3;
+  var ASK = { spulAsk: true };
+  var ANSWER = { spulAnswer: true };
+  var FRAME_ANSWER_MS = 500;
   var FRAME_LOAD_MS = 2e3;
   var LOADING = /* @__PURE__ */ new Set([LOAD, "navigation"]);
   var BRINGS_A_FRAME = /^(https?|blob|data|about|javascript):/i;
@@ -287,6 +291,18 @@ var __spulIdle = (() => {
       { capture: true }
     );
   }
+  function onMessage(win, kind, heard) {
+    win.addEventListener(
+      "message",
+      (e) => {
+        const event = e;
+        if (event?.data?.[kind] !== true) return;
+        event.stopImmediatePropagation?.();
+        if (event.source) heard(event.source);
+      },
+      { capture: true }
+    );
+  }
   function trackAddedFrames(win, tracker, later, setTimeout, gaveUp) {
     const seen = /* @__PURE__ */ new WeakSet();
     const started = /* @__PURE__ */ new WeakSet();
@@ -296,7 +312,12 @@ var __spulIdle = (() => {
       started.add(frame);
       tracker.recheck();
     };
-    const loaded = (frame) => tracker.after(REPORT_CHECKS, () => start(frame));
+    const loaded = (frame) => {
+      if (started.has(frame)) return;
+      frame.postMessage?.(ASK, "*");
+      setTimeout(() => start(frame), FRAME_ANSWER_MS);
+    };
+    onMessage(win, "spulAnswer", start);
     if (doc?.readyState === "complete") {
       for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
     }
@@ -687,6 +708,10 @@ var __spulIdle = (() => {
       trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
       trackLeaving(win, tracker, setTimeout);
     } else {
+      onMessage(win, "spulAsk", (page) => {
+        tracker.report();
+        page.postMessage?.(ANSWER, "*");
+      });
       trackAddedFrames(win, tracker, later, setTimeout, () => {
       });
     }

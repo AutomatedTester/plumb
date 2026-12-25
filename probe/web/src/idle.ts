@@ -248,6 +248,7 @@ interface IdleWindow {
   MessageChannel?: typeof MessageChannel;
   top?: unknown;
   closed?: boolean;
+  postMessage?: (data: unknown, origin: string) => void;
   location?: { href: string };
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
   History?: { prototype: Moves };
@@ -359,13 +360,24 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
 }
 
 /**
- * How many checks after a frame's load event its report on the loaded page
- * has arrived. The frame says how it stands as it loads, and looks again
- * after a drawn frame, as a page does: nothing orders its tasks and those of
- * the page it is in. A frame with no probe never reports, so there is no
- * answer to wait for.
+ * How many checks after its load event a frame that said it was loading has
+ * said how it stands since. A frame with no probe never does.
  */
 const REPORT_CHECKS = 3;
+
+/**
+ * What a page posts to a frame it added once that has loaded, and what the
+ * frame's probe answers after it has reported to the top window. Nothing
+ * else orders the frame's tasks and those of the page it is in.
+ */
+const ASK = { spulAsk: true } as const;
+const ANSWER = { spulAnswer: true } as const;
+
+/**
+ * How long a frame has to answer. One with no probe never does: a sandboxed
+ * one that runs no scripts, say, or an error page.
+ */
+export const FRAME_ANSWER_MS = 500;
 
 /**
  * How long a frame that was just added has to load. Nothing says that some
@@ -396,8 +408,29 @@ function onFrameLoad(win: IdleWindow, loaded: (frame: IdleWindow) => void): void
   );
 }
 
+/** Calls `heard` with each message of this kind that another window posts here. */
+function onMessage(
+  win: IdleWindow,
+  kind: "spulAsk" | "spulAnswer",
+  heard: (from: IdleWindow) => void,
+): void {
+  win.addEventListener(
+    "message",
+    (e?: unknown) => {
+      const event = e as
+        | { data?: Record<string, unknown> | null; source?: unknown; stopImmediatePropagation?: () => void }
+        | undefined;
+      if (event?.data?.[kind] !== true) return;
+      event.stopImmediatePropagation?.();
+      if (event.source) heard(event.source as IdleWindow);
+    },
+    { capture: true },
+  );
+}
+
 /**
- * Keeps the page busy from when an iframe is added until its load event, or
+ * Keeps the page busy from when an iframe is added until it has loaded and
+ * said how it stands, or for FRAME_ANSWER_MS after its load event, or
  * until the daemon says that no page is coming for it, or for FRAME_LOAD_MS.
  * That it reports does not end the wait: Firefox shows a blank page in it
  * first, whose probe has nothing to wait for. A lazy one may never load. An
@@ -420,7 +453,12 @@ function trackAddedFrames(
     started.add(frame);
     tracker.recheck();
   };
-  const loaded = (frame: object) => tracker.after(REPORT_CHECKS, () => start(frame));
+  const loaded = (frame: IdleWindow) => {
+    if (started.has(frame)) return;
+    frame.postMessage?.(ASK, "*");
+    setTimeout(() => start(frame), FRAME_ANSWER_MS);
+  };
+  onMessage(win, "spulAnswer", start);
   // The load events of those in a page that has loaded are past.
   if (doc?.readyState === "complete") {
     for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
@@ -439,7 +477,7 @@ function trackAddedFrames(
           start(frame);
         }, FRAME_LOAD_MS);
         // The document's own listener goes when the page writes it anew.
-        iframe.addEventListener?.("load", () => loaded(frame));
+        iframe.addEventListener?.("load", () => loaded(frame as IdleWindow));
       }
       reasons.push(`iframe ${shortened(src || "about:blank")}`);
     }
@@ -1012,6 +1050,10 @@ function installInputs(
     trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
     trackLeaving(win, tracker, setTimeout);
   } else {
+    onMessage(win, "spulAsk", (page) => {
+      tracker.report();
+      page.postMessage?.(ANSWER, "*");
+    });
     // What those within it report goes to the top.
     trackAddedFrames(win, tracker, later, setTimeout, () => {});
   }
