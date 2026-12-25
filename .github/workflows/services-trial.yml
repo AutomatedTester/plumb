@@ -2,7 +2,7 @@
 name: Services trial on Windows
 on:
   push:
-    branches: [claude/project-thread-szlayo-windows-trial]
+    branches: [claude/project-thread-szlayo-windows-trial2]
 permissions:
   contents: read
 concurrency:
