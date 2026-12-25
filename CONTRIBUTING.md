@@ -70,6 +70,15 @@ a report beside what they print, whatever the script calls them through, with
 nothing to set up. A script that says itself where to write one (`--outputFile`)
 passes or fails as a whole, as any other test script does.
 
+A package's hash covers its files, less what tools write there: the
+directories frameworks are known for (`dist`, `.next`, `.nuxt`, `.output`,
+`.angular`, `.svelte-kit`, `coverage` and the like) and the directories a
+`.gitignore` names without a pattern (`/build`, `src/generated/`). Those
+count as what its build writes, so a fixture that serves one waits for the
+build. It also covers the files its imports reach elsewhere in the repository by
+path, or by an alias from `paths` in `tsconfig.json` or `imports` in
+`package.json`. Name anything else it reads as `inputs` in `spul.toml`.
+
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
 reads a file outside its package, or an environment variable, needs it

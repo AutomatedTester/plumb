@@ -31,7 +31,7 @@ use spul_protocol::{
 };
 
 use crate::aliases::Aliases;
-use crate::npm::{imports, package_of, SOURCE_EXTENSIONS};
+use crate::npm::{imports, package_of, writes, SOURCE_EXTENSIONS};
 use crate::{Target, TargetKind};
 
 /// The id prefix of a snapshot's node.
@@ -168,8 +168,8 @@ pub fn used_by(world: &World, target: &str) -> Vec<String> {
 }
 
 /// The known npm target (`npm:<name>`) whose package builds `path`: the
-/// nearest package directory above it, below the repository root, when
-/// `path` sits in its `dist/` output.
+/// nearest package directory above it, when `path` is in what its build
+/// writes, such as its `dist/`, or is that directory.
 pub(crate) fn building_package(
     root: &Path,
     path: &Path,
@@ -177,25 +177,21 @@ pub(crate) fn building_package(
 ) -> Option<String> {
     let root = normalize(root);
     let path = normalize(path);
-    let mut dir = path.parent()?;
-    while dir.starts_with(&root) && dir != root {
-        let manifest = dir.join("package.json");
-        if manifest.is_file() {
-            let text = std::fs::read_to_string(&manifest).ok()?;
-            let name = serde_json::from_str::<serde_json::Value>(&text).ok()?["name"]
-                .as_str()?
-                .to_owned();
-            let id = format!("npm:{name}");
-            let output = path
-                .strip_prefix(dir)
-                .ok()
-                .and_then(|rest| rest.components().next())
-                .is_some_and(|first| matches!(first, Component::Normal(n) if n == "dist"));
-            return (known.contains(&id) && output).then_some(id);
-        }
-        dir = dir.parent()?;
+    let above = path.ancestors().skip(1);
+    let mut above = above.take_while(|dir| dir.starts_with(&root));
+    let dir = above.find(|dir| dir.join("package.json").is_file())?;
+    if !writes(&root, dir, &path) {
+        return None;
     }
-    None
+    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let name = manifest["name"].as_str().filter(|name| !name.is_empty());
+    let name = name.map(str::to_owned).or_else(|| {
+        let name = dir.file_name()?;
+        Some(name.to_string_lossy().into_owned())
+    })?;
+    let id = format!("npm:{name}");
+    known.contains(&id).then_some(id)
 }
 
 /// Each fixture answered from a file, by name, with every file the table

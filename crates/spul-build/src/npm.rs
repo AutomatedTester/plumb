@@ -18,6 +18,7 @@ use spul_protocol::{
 use crate::aliases::Aliases;
 use crate::built::{Built, Files};
 use crate::driver::Config;
+use crate::output::Written;
 use crate::projects::{self, Manager, Package};
 use crate::world::{closure, normalize, resolve};
 use crate::{files, junit, one_by_one, runners, BuildAdapter, Commands, Target, TargetKind, Timed};
@@ -185,6 +186,12 @@ impl BuildAdapter for Npm {
 
 pub(crate) const PREFIX: &str = "npm:";
 
+/// Whether the build of the package at `dir`, in the repository at `root`,
+/// writes `path`, which need not be there yet.
+pub(crate) fn writes(root: &Path, dir: &Path, path: &Path) -> bool {
+    Written::of(root, dir).holds(dir, path)
+}
+
 /// The package `path` is in, the innermost of them.
 fn holding<'p>(packages: &'p [Package], path: &Path) -> Option<&'p Package> {
     let around = packages
@@ -194,13 +201,6 @@ fn holding<'p>(packages: &'p [Package], path: &Path) -> Option<&'p Package> {
 }
 
 impl Package {
-    /// Whether `path`, in this package, is what its build writes.
-    fn writes(&self, path: &Path) -> bool {
-        let rest = path.strip_prefix(normalize(&self.dir)).ok();
-        let first = rest.and_then(|rest| rest.components().next());
-        first.is_some_and(|first| first.as_os_str() == "dist")
-    }
-
     /// The files of the package, and the targets among `packages` that it declares or its sources import.
     fn reads(
         &self,
@@ -222,7 +222,16 @@ impl Package {
         names.extend(all.filter(|name| linked.contains(name)));
 
         // A Python project inside a package is the Python adapter's.
-        let mut files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
+        let output = Written::of(root, &self.dir);
+        let written = |path: &Path, dir: bool| {
+            if dir {
+                output.is_dir(path)
+            } else {
+                Written::is_file(path)
+            }
+        };
+        let markers = ["package.json", "pyproject.toml"];
+        let mut files = files::walk_but(&self.dir, &markers, &written)?;
         let mut deps: BTreeSet<String> = self
             .manifest
             .declared()
@@ -249,7 +258,11 @@ impl Package {
                 }
                 for path in &paths {
                     let of = holding(packages, path);
-                    if let Some(built) = of.filter(|of| of.writes(path)) {
+                    let mine = of.is_some_and(|of| of.dir == self.dir);
+                    if mine && output.holds(&self.dir, path) {
+                        break;
+                    }
+                    if let Some(built) = of.filter(|of| !mine && writes(root, &of.dir, path)) {
                         deps.insert(format!("{PREFIX}{}", built.name));
                         break;
                     }
