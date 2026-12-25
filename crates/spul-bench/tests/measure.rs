@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use spul_bench::{
-    machine,
+    checkout, machine,
     measure::{Dirs, Kept, Measure, Samples},
     result,
     spul::Spul,
@@ -16,10 +16,7 @@ use spul_protocol::{
 };
 
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    checkout::dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
 /// The binary SPUL_BIN names; none, and the test is skipped, when nothing

@@ -1,6 +1,12 @@
 //! Which changed functions a node's tests notice going wrong.
 
-use std::{fs, path::Path, path::PathBuf, process::Command, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use spul_build::{
     driver::Driver,
@@ -198,7 +204,7 @@ fn a_dependents_tests_see_a_corrupted_build_and_never_an_old_one() {
         ),
         ("node_modules/.cache/x", ""),
     ]);
-    make_link("../lib", project.0.path().join("node_modules/lib")).unwrap();
+    link("../lib", &project.0.path().join("node_modules/lib"));
     let found = project.check("lib/main.js");
     assert_eq!(found[0], ("f".into(), Verdict::Noticed));
     let Verdict::Unnoticed { passed, .. } = &found[1].1 else {
@@ -230,7 +236,6 @@ fn a_function_that_never_ends_when_wrong_is_noticed() {
     assert_eq!(found, [("next".into(), Verdict::Noticed)]);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_build_that_goes_by_dates_builds_each_corruption() {
     let dir = tempfile::tempdir().unwrap();
@@ -254,11 +259,10 @@ fn a_build_that_goes_by_dates_builds_each_corruption() {
 
 /// A copied environment leads to the copy: what an editable install names
 /// is the original's place.
-#[cfg(unix)]
 #[test]
 fn a_copied_python_environment_imports_the_copy() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = whole(dir.path());
     let out = Command::new("python3")
         .args(["-m", "venv", "--without-pip", ".venv"])
         .current_dir(&root)
@@ -267,11 +271,15 @@ fn a_copied_python_environment_imports_the_copy() {
     assert!(out.status.success(), "{out:?}");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/app.py"), "HERE = 'original'\n").unwrap();
-    let lib = fs::read_dir(root.join(".venv/lib"))
-        .unwrap()
-        .next()
-        .unwrap();
-    let packages = lib.unwrap().path().join("site-packages");
+    let (scripts, python) = match cfg!(windows) {
+        true => (".venv/Scripts", ".venv/Scripts/python.exe"),
+        false => (".venv/bin", ".venv/bin/python"),
+    };
+    let mut packages = root.join(".venv/Lib/site-packages");
+    if !cfg!(windows) {
+        let mut lib = fs::read_dir(root.join(".venv/lib")).unwrap();
+        packages = lib.next().unwrap().unwrap().path().join("site-packages");
+    }
     // The second is another place, whose name only starts the same.
     let editable = format!(
         "{}\n{}-lib/src\n",
@@ -279,16 +287,29 @@ fn a_copied_python_environment_imports_the_copy() {
         root.display()
     );
     fs::write(packages.join("__editable__.app-1.pth"), &editable).unwrap();
-    let script = format!("#!{}\n", root.join(".venv/bin/python").display());
-    fs::write(root.join(".venv/bin/app"), script).unwrap();
+    // On Windows, tools may write it in lower case, or not in UTF-8.
+    let old = root.join("src").to_string_lossy().to_lowercase();
+    if cfg!(windows) {
+        fs::write(packages.join("easy-install.pth"), &old).unwrap();
+        fs::write(packages.join("other.pth"), b"C:\\Jos\xe9\n").unwrap();
+    }
+    let script = format!("#!{}\n", root.join(python).display());
+    fs::write(root.join(scripts).join("app"), &script).unwrap();
+    // On Windows a script is a program with that line in it.
+    for (name, line) in [("app.exe", &*script), ("other.exe", "#!python\n")] {
+        let program = [b"MZ\xff", line.as_bytes()].concat();
+        fs::write(root.join(scripts).join(name), program).unwrap();
+    }
 
     // An environment kept elsewhere is copied too, with the links in it.
     let elsewhere = tempfile::tempdir().unwrap();
-    let kept = elsewhere.path().canonicalize().unwrap().join("env");
+    let kept = whole(elsewhere.path()).join("env");
     fs::rename(root.join(".venv"), &kept).unwrap();
     let packages = kept.join(packages.strip_prefix(root.join(".venv")).unwrap());
-    let _ = make_link("lib", kept.join("lib64"));
-    make_link(&kept, root.join(".venv")).unwrap();
+    if !kept.join("lib64").exists() {
+        link("lib", &kept.join("lib64"));
+    }
+    link(&kept, &root.join(".venv"));
 
     // The `editables` package finds a project from a module of its own.
     let finder = format!("HERE = {:?}\n", root.join("src"));
@@ -298,7 +319,7 @@ fn a_copied_python_environment_imports_the_copy() {
     let lib64 = copy.root().join(".venv/lib64").canonicalize().unwrap();
     assert_eq!(lib64, copy.root().join(".venv/lib").canonicalize().unwrap());
     copy.write("src/app.py", "HERE = 'copy'\n").unwrap();
-    let out = Command::new(copy.root().join(".venv/bin/python"))
+    let out = Command::new(copy.root().join(python))
         .args(["-c", "import app; print(app.HERE)"])
         .output()
         .unwrap();
@@ -307,20 +328,33 @@ fn a_copied_python_environment_imports_the_copy() {
         "copy",
         "{out:?}"
     );
-    let script = fs::read_to_string(copy.root().join(".venv/bin/app")).unwrap();
+    let in_scripts = |name: &str| copy.root().join(scripts).join(name);
+    let script = fs::read_to_string(in_scripts("app")).unwrap();
     assert!(script.contains(&*copy.root().to_string_lossy()), "{script}");
-    let in_copy = lib64.join(packages.strip_prefix(kept.join("lib")).unwrap());
+    // It would run the original.
+    assert_eq!(in_scripts("app.exe").exists(), !cfg!(windows));
+    assert!(in_scripts("other.exe").exists());
+    let in_lib = packages.strip_prefix(kept.join(match cfg!(windows) {
+        true => "Lib",
+        false => "lib",
+    }));
+    let in_copy = lib64.join(in_lib.unwrap());
     let finder = fs::read_to_string(in_copy.join("_editable_impl_app.py")).unwrap();
-    assert!(finder.contains(&*copy.root().to_string_lossy()), "{finder}");
+    let named = format!("{:?}", copy.root().join("src"));
+    assert!(finder.contains(&named), "{finder}");
+    if cfg!(windows) {
+        let easy = fs::read_to_string(in_copy.join("easy-install.pth")).unwrap();
+        assert_eq!(Path::new(&easy), copy.root().join("src"));
+        assert!(!in_copy.join("other.pth").exists());
+    }
     let path_file = |at: &Path| fs::read_to_string(at.join("__editable__.app-1.pth")).unwrap();
     let sibling = format!("\n{}-lib/src\n", root.display());
     assert!(path_file(&in_copy).ends_with(&sibling), "it is not copied");
     assert_eq!(path_file(&packages), editable);
 }
 
-#[cfg(unix)]
-fn soon() -> std::time::Instant {
-    std::time::Instant::now() + LONG
+fn soon() -> Instant {
+    Instant::now() + LONG
 }
 
 const LONG: Duration = Duration::from_secs(600);
@@ -417,13 +451,12 @@ fn what_cannot_be_told_is_unknown_and_never_unnoticed() {
 
     // Passes here and fails in the copy: failing there says nothing.
     let here = repo.0.path().canonicalize().unwrap();
-    let only_here = format!("import os\nassert os.getcwd() == {here:?}\n");
+    let only_here = format!("import os\nassert os.path.samefile(os.getcwd(), {here:?})\n");
     fs::write(repo.0.path().join("check.py"), only_here).unwrap();
     repo.test();
     assert!(why(&repo, LONG).contains("fail in a copy"));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_copy_keeps_workspace_links_inside_it_and_leaves_out_the_cargo_target() {
     let dir = tempfile::tempdir().unwrap();
@@ -439,8 +472,8 @@ fn a_copy_keeps_workspace_links_inside_it_and_leaves_out_the_cargo_target() {
     }
     fs::write(at("lib/main.js"), "here").unwrap();
     fs::write(at("node_modules/dep/index.js"), "dep").unwrap();
-    make_link("../../lib", at("node_modules/@own/lib")).unwrap();
-    make_link(at("lib"), at("absolute")).unwrap();
+    link("../../lib", &at("node_modules/@own/lib"));
+    link(at("lib"), &at("absolute"));
     let copy = Copy::of(dir.path(), soon()).unwrap();
     copy.write("lib/main.js", "wrong").unwrap();
     let read = |p: &str| fs::read_to_string(copy.root().join(p)).unwrap();
@@ -542,7 +575,6 @@ fn code_broken_on_purpose_records_no_tapes() {
     assert!(matches!(found[0].1, Verdict::Unnoticed { .. }), "{found:?}");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_file_that_is_a_link_out_of_the_repository_is_never_written() {
     let elsewhere = tempfile::tempdir().unwrap();
@@ -553,7 +585,7 @@ fn a_file_that_is_a_link_out_of_the_repository_is_never_written() {
         "assert.equal(tax(), 1);",
     );
     let project = app(NODE_TEST, TAX, &test);
-    make_link(&shared, project.0.path().join("app/shared.js")).unwrap();
+    link(&shared, &project.0.path().join("app/shared.js"));
     let date = || fs::metadata(&shared).unwrap().modified().unwrap();
     let before = date();
     let found = project.check("app/shared.js");
@@ -703,7 +735,6 @@ fn what_a_test_that_passed_leaves_behind_is_not_taken_for_noticing() {
 }
 
 /// Whatever a build in the copy writes, it writes there.
-#[cfg(unix)]
 #[test]
 fn a_build_never_writes_broken_code_where_the_original_leads() {
     let elsewhere = tempfile::tempdir().unwrap();
@@ -726,8 +757,8 @@ fn a_build_never_writes_broken_code_where_the_original_leads() {
     let root = project.0.path();
     fs::create_dir_all(root.join("node_modules/generated")).unwrap();
     fs::write(root.join("node_modules").join(client), TAX).unwrap();
-    make_link(&www, root.join("app/dist")).unwrap();
-    make_link(&one, root.join("app/one.js")).unwrap();
+    link(&www, &root.join("app/dist"));
+    link(&one, &root.join("app/one.js"));
     assert_eq!(
         project.check("app/main.js"),
         [("tax".into(), Verdict::Noticed)]
@@ -776,16 +807,15 @@ fn a_copy_is_private_bounded_and_ends_where_links_go_round() {
     assert!(!whole.exists());
 
     let why = |until| Copy::of(dir.path(), until).err().unwrap().to_string();
-    assert!(why(std::time::Instant::now()).contains("too long"));
+    assert!(why(Instant::now()).contains("too long"));
     // A file of holes takes no room here, and would in a copy.
     let huge = fs::File::create(at("huge")).unwrap();
     huge.set_len(1 << 40).unwrap();
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     assert!(why(soon()).contains("too large"));
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_copy_left_behind_is_removed_once_no_check_can_be_using_it() {
     let left = |name: &str, age: u64, marked: bool| {
@@ -795,7 +825,15 @@ fn a_copy_left_behind_is_removed_once_no_check_can_be_using_it() {
             fs::write(at.join(".made-by-spul-gaps"), "").unwrap();
         }
         let made = std::time::SystemTime::now() - Duration::from_secs(age);
-        fs::File::open(&at).unwrap().set_modified(made).unwrap();
+        let mut open = fs::File::options();
+        open.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // A directory opens only with FILE_FLAG_BACKUP_SEMANTICS.
+            open.write(true).custom_flags(0x0200_0000);
+        }
+        open.open(&at).unwrap().set_modified(made).unwrap();
         at
     };
     let old = left("spul-gaps-old-", 7200, true);
@@ -810,25 +848,55 @@ fn a_copy_left_behind_is_removed_once_no_check_can_be_using_it() {
     assert_eq!(still, [false, true, true]);
 }
 
+/// `dir` without links, as people write it: Windows puts `\\?\` before it.
+fn whole(dir: &Path) -> PathBuf {
+    let dir = dir.canonicalize().unwrap();
+    let text = dir.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .map_or(dir.clone(), PathBuf::from)
+}
+
+/// Makes the link `at` to `to`. On Windows, one to a file takes Developer
+/// Mode or an administrator.
+fn link(to: impl AsRef<Path>, at: &Path) {
+    let to = to.as_ref();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+    #[cfg(windows)]
+    {
+        let to = PathBuf::from(to.to_string_lossy().replace('/', "\\"));
+        let there = at.parent().unwrap().join(&to);
+        if there.is_dir() {
+            junction::create(there, at).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(to, at).unwrap();
+        }
+    }
+}
+
 /// Files at these paths, and links, whose text follows an arrow.
-#[cfg(unix)]
 fn lay_out(at: &Path, files: &[&str]) {
+    let mut links = Vec::new();
     for file in files {
         let (path, to) = file.split_once(" -> ").unwrap_or((file, ""));
         let path = at.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         match to {
             "" => fs::write(&path, *file).unwrap(),
-            to => make_link(to, &path).unwrap(),
+            to => links.push((to, path)),
         }
+    }
+    // Windows makes another kind of link to a directory, so it is to be
+    // there by now.
+    for (to, path) in links {
+        link(to, &path);
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn what_links_lead_to_keeps_what_is_around_it() {
     let dir = tempfile::tempdir().unwrap();
-    let all = dir.path().canonicalize().unwrap();
+    let all = whole(dir.path());
     lay_out(
         &all,
         &[
@@ -878,14 +946,13 @@ fn what_links_lead_to_keeps_what_is_around_it() {
     fs::write(root.join("yet.log"), "new").unwrap();
     assert!(!all.join("out/yet.log").exists());
     // `/` holds the copy itself: nothing more of it is copied.
-    assert!(!root.join("temp/etc").exists());
+    assert!(!root.join("temp/etc").exists() && !root.join("temp/Windows").exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_python_environment_leads_out_only_to_its_interpreter() {
     let dir = tempfile::tempdir().unwrap();
-    let all = dir.path().canonicalize().unwrap();
+    let all = whole(dir.path());
     lay_out(
         &all,
         &[
@@ -902,18 +969,23 @@ fn a_python_environment_leads_out_only_to_its_interpreter() {
     let lib = all.join("lib").display().to_string();
     let pth = all.join("repo").join(packages).join("lib.pth");
     fs::write(&pth, &lib).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
+    let mut mode = fs::metadata(&pth).unwrap().permissions();
+    mode.set_readonly(true);
     fs::set_permissions(&pth, mode).unwrap();
     let copy = Copy::of(&all.join("repo"), soon()).unwrap();
     let real = |p: &str| copy.root().join(p).canonicalize().unwrap();
-    assert_eq!(real("env/bin/python"), all.join("python/bin/python3"));
+    assert_eq!(
+        real("env/bin/python"),
+        all.join("python/bin/python3").canonicalize().unwrap()
+    );
     fs::write(real(packages).join("package/new"), "").unwrap();
     assert!(!all.join("cache/package/new").exists());
     let path = fs::read_to_string(real(packages).join("lib.pth")).unwrap();
-    assert_eq!(Path::new(&path), real("lib"));
+    let path = Path::new(&path);
+    assert!(path.starts_with(copy.root().parent().unwrap()), "{path:?}");
+    assert_eq!(path.canonicalize().unwrap(), real("lib"));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_repository_named_through_a_link_is_copied_the_same() {
     let dir = tempfile::tempdir().unwrap();
@@ -945,19 +1017,4 @@ fn a_changed_return_no_test_reaches_is_told_from_the_others() {
     assert!(matches!(new.verdict, Verdict::Unnoticed { .. }), "{new:?}");
     assert_eq!((new.line, new.returns), (3, true));
     assert_eq!(of(4).verdict, Verdict::Noticed);
-}
-
-/// A link to a file or a directory, on any system.
-fn make_link(target: impl AsRef<Path>, at: impl AsRef<Path>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    return std::os::unix::fs::symlink(target, at);
-    #[cfg(windows)]
-    {
-        let (target, at) = (target.as_ref(), at.as_ref());
-        if at.parent().unwrap().join(target).is_dir() {
-            std::os::windows::fs::symlink_dir(target, at)
-        } else {
-            std::os::windows::fs::symlink_file(target, at)
-        }
-    }
 }

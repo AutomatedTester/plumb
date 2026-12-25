@@ -18,6 +18,8 @@ use spul_bench::{
 use spul_protocol::performance::BudgetResult;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, Signal, SignalKind};
+#[cfg(windows)]
+use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, CtrlBreak, CtrlC, CtrlClose};
 
 const BAD_REQUEST: u8 = 2;
 
@@ -101,17 +103,30 @@ async fn main() -> ExitCode {
 }
 
 /// The signals that stop a program, listened for from when it is made.
-struct Signals(#[cfg(unix)] [(Signal, u8); 3]);
+#[cfg(unix)]
+struct Signals([(Signal, u8); 3]);
 
-#[cfg(not(unix))]
+/// The same on Windows: Ctrl-C, Ctrl-Break, and the console being closed.
+#[cfg(windows)]
+struct Signals(CtrlC, CtrlBreak, CtrlClose);
+
+#[cfg(windows)]
 impl Signals {
     fn new() -> Self {
-        Self()
+        let why = "a console event can be listened for";
+        Self(
+            ctrl_c().expect(why),
+            ctrl_break().expect(why),
+            ctrl_close().expect(why),
+        )
     }
 
     async fn next(&mut self) -> u8 {
-        let _ = tokio::signal::ctrl_c().await;
-        130
+        tokio::select! {
+            _ = self.0.recv() => 130,
+            _ = self.1.recv() => 143,
+            _ = self.2.recv() => 129,
+        }
     }
 }
 
@@ -156,7 +171,7 @@ async fn measure(args: MeasureArgs) -> Result<u8, String> {
     spul_bench::known(&config, &ids)?;
     let run = Run {
         commit: checkout::commit(&tested).await?,
-        measured_at: spul_bench::now(args.at, &ours).await?,
+        measured_at: spul_bench::now(args.at)?,
         machine: machine::here()?,
     };
     let mut kept = Kept::default();

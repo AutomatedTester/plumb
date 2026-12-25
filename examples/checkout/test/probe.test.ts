@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, before, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { findPostgres, startPostgres, type Postgres } from "../scripts/postgres.ts";
@@ -98,7 +98,7 @@ before(async () => {
   if (typeof address !== "object" || !address) throw new Error("the daemon has no address");
   pricing = await startPricing(pg.url("pricing"));
   const probeEnv = {
-    NODE_OPTIONS: [process.env["NODE_OPTIONS"], `--import=${JSON.stringify(PROBE)}`].filter(Boolean).join(" "),
+    NODE_OPTIONS: [process.env["NODE_OPTIONS"], `--import=${pathToFileURL(PROBE).href}`].filter(Boolean).join(" "),
     SPUL_PROBE_URL: `ws://127.0.0.1:${address.port}/probe`,
     SPUL_PROBE_TOKEN: "token-1",
     SPUL_SERVICE: "cart",

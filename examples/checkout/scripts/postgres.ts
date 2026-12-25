@@ -4,12 +4,15 @@
 //
 // Postgres is found through SPUL_POSTGRES_BIN (its bin directory), then
 // `pg_config --bindir`, then /usr/lib/postgresql/<version>/bin. It will not
-// run as root.
+// run as root, but on Windows an administrator can start it: pg_ctl gives up
+// those rights for it.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const windows = process.platform === "win32";
 
 export const DB = join(import.meta.dirname, "../db");
 
@@ -26,7 +29,8 @@ export function findPostgres(): { bin: string } | { missing: string } {
     const versions = readdirSync(lib).filter((v) => /^\d+$/.test(v)).sort((a, b) => Number(b) - Number(a));
     candidates.push(...versions.map((v) => join(lib, v, "bin")));
   }
-  const bin = candidates.find((dir) => existsSync(join(dir, "initdb")) && existsSync(join(dir, "pg_ctl")));
+  const has = (dir: string, program: string) => existsSync(join(dir, windows ? `${program}.exe` : program));
+  const bin = candidates.find((dir) => has(dir, "initdb") && has(dir, "pg_ctl"));
   return bin ? { bin } : { missing: "no Postgres found: set SPUL_POSTGRES_BIN to its bin directory" };
 }
 
@@ -57,6 +61,21 @@ function run(program: string, args: string[], env: NodeJS.ProcessEnv = process.e
   return result.stdout;
 }
 
+/** Starts the server of the cluster in `data` with `pg_ctl`, whose output is
+ * not read: on Windows the server keeps it open for as long as it runs. */
+function start(bin: string, data: string, log: string, options: string): void {
+  const args = ["--pgdata", data, "--log", log, "--options", options, "--wait", "start"];
+  const { error, status } = spawnSync(join(bin, "pg_ctl"), args, { stdio: "ignore" });
+  if (error) throw new Error(`cannot run pg_ctl: ${error.message}`);
+  if (status !== 0) throw new Error(`Postgres did not start; its log:\n${existsSync(log) ? readFileSync(log, "utf8") : "(none)"}`);
+}
+
+/** Deletes a server's directory. On Windows its last processes can hold files
+ * there for a moment after it has stopped. */
+function remove(dir: string): void {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
 /** Starts a fresh server. Stop it when done; it is deleted with its data. */
 export async function startPostgres(bin: string): Promise<Postgres> {
   const dir = mkdtempSync(join(tmpdir(), "checkout-pg-"));
@@ -64,12 +83,14 @@ export async function startPostgres(bin: string): Promise<Postgres> {
   const port = await freePort();
   try {
     run(join(bin, "initdb"), ["--pgdata", data, "--username", "postgres", "--auth", "trust", "--no-sync", "--encoding", "UTF8", "--locale", "C"]);
-    const options = `-p ${port} -k '${dir}' -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
-    run(join(bin, "pg_ctl"), ["--pgdata", data, "--log", join(dir, "log"), "--options", options, "--wait", "start"]);
+    // On Windows it listens on no socket file unless told to.
+    const socket = windows ? "" : `-k '${dir}'`;
+    const options = `-p ${port} ${socket} -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off -c full_page_writes=off`;
+    start(bin, data, join(dir, "log"), options);
   } catch (error) {
     // A server that started but did not answer in time is stopped too.
     spawnSync(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
-    rmSync(dir, { recursive: true, force: true });
+    remove(dir);
     throw error;
   }
   const url = (database: string) => `postgres://postgres@127.0.0.1:${port}/${database}`;
@@ -91,7 +112,7 @@ export async function startPostgres(bin: string): Promise<Postgres> {
       try {
         run(join(bin, "pg_ctl"), ["--pgdata", data, "--mode", "immediate", "--wait", "stop"]);
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        remove(dir);
       }
     },
   };

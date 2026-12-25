@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { Project } from "../harness/project.ts";
 
 const repo = resolve(import.meta.dirname, "../../..");
@@ -51,12 +52,25 @@ test("what is built in a project is its own", { skip: existsSync(join(repo, "pro
   }
 });
 
+test("a project that goes leaves what it links to", { skip: existsSync(join(repo, "node_modules/pg")) ? false : "install the packages" }, async () => {
+  const project = Project.make();
+  const copy = project.copy();
+  for (const { dir } of [project, copy]) assert.ok(existsSync(join(dir, "node_modules/pg/package.json")));
+  await project.remove();
+  await copy.remove();
+  assert.ok(!existsSync(project.dir) && !existsSync(copy.dir));
+  assert.ok(existsSync(join(repo, "node_modules/pg/package.json")));
+});
+
 test("a project goes when it cannot be made, and when its process is stopped", () => {
   const tmp = mkdtempSync(join(tmpdir(), "checkout-tmp-"));
   try {
-    for (const code of ["Project.make({ suites: ['nonesuch.e2e.ts'] })", "Project.make(); process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000)"]) {
-      const module = join(import.meta.dirname, "../harness/project.ts");
-      const { status } = spawnSync(process.execPath, ["--input-type=module", "-e", `const { Project } = await import(${JSON.stringify(module)}); ${code}`], { env: { ...process.env, TMPDIR: tmp } });
+    const codes = ["Project.make({ suites: ['nonesuch.e2e.ts'] })"];
+    // Windows has no signal that asks: SIGTERM ends a process there and then.
+    if (process.platform !== "win32") codes.push("Project.make(); process.kill(process.pid, 'SIGTERM'); setInterval(() => {}, 1000)");
+    for (const code of codes) {
+      const module = pathToFileURL(join(import.meta.dirname, "../harness/project.ts")).href;
+      const { status } = spawnSync(process.execPath, ["--input-type=module", "-e", `const { Project } = await import(${JSON.stringify(module)}); ${code}`], { env: { ...process.env, TMPDIR: tmp, TEMP: tmp, TMP: tmp } });
       assert.equal(status, 1);
       assert.deepEqual(readdirSync(tmp), []);
     }

@@ -11,9 +11,9 @@
     "lint": "node ../../e2e/src/lint.ts suite harness/harness.ts harness/checkout.ts snapshots",
     "test": "npm run lint && node --test --test-force-exit \"test/**/*.test.ts\" && npm run e2e",
     "contracts": "node --test --test-timeout=300000 --test-force-exit suite/contracts.e2e.ts",
-    "e2e": "npm run contracts && node --test ${SPUL_RECORD_TAPES:+--test-concurrency=1} --test-timeout=300000 --test-force-exit \"suite/!(contracts).e2e.ts\"",
+    "e2e": "npm run contracts && node ../../e2e/src/run-suite.ts --test-timeout=300000 --test-force-exit \"suite/!(contracts).e2e.ts\"",
     "live": "node live/live.ts",
-    "record": "SPUL_RECORD_TAPES=1 npm run e2e"
+    "record": "node ../../e2e/src/run-suite.ts SPUL_RECORD_TAPES=1 --test-timeout=300000 --test-force-exit \"suite/!(contracts).e2e.ts\""
   },
   "dependencies": {
     "@spul/probe-node": "0.1.0",

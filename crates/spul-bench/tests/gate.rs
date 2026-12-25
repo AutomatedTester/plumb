@@ -1,10 +1,7 @@
 //! What a pull request is told of its speed, from the outside: the exit code
 //! CI goes by, and the report people read.
 
-#![cfg(unix)]
-
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -124,20 +121,33 @@ fn spul() -> Option<PathBuf> {
     binary
 }
 
-/// A program at `name` in `bin`.
-fn program(bin: &Path, name: &str, text: String) -> PathBuf {
+/// A program at `name` in `bin`: a script for sh, or for cmd.exe on Windows.
+fn program(bin: &Path, name: &str, sh: &str, cmd: &str) -> PathBuf {
+    let (name, text) = match cfg!(windows) {
+        true => (format!("{name}.cmd"), format!("@echo off\r\n{cmd}\r\n")),
+        false => (name.to_owned(), format!("#!/bin/sh\n{sh}\n")),
+    };
     let path = bin.join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, text).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     path
 }
 
 /// `spul` by another name: a debug build would be refused, though nothing is
 /// timed here for its own sake.
 fn wrapped(bin: &Path, spul: &Path) -> PathBuf {
-    let text = format!("#!/bin/sh\nexec '{}' \"$@\"\n", spul.display());
-    program(bin, "same", text)
+    let spul = spul.display();
+    program(
+        bin,
+        "same",
+        &format!("exec '{spul}' \"$@\""),
+        &format!("\"{spul}\" %*"),
+    )
 }
 
 #[test]
@@ -150,16 +160,17 @@ fn a_slower_edit_fails_and_the_same_one_does_not() {
     program(
         bin.path(),
         "late/npm",
-        format!("#!/bin/sh\nsleep 0.5\nPATH='{path}' exec npm \"$@\"\n"),
+        &format!("sleep 0.5\nPATH='{path}' exec npm \"$@\""),
+        // Without a console there is no `timeout`; a second ping is a second later.
+        &format!("ping -n 2 127.0.0.1 >nul\r\nset \"PATH={path}\"\r\nnpm %*"),
     );
+    let late = bin.path().join("late");
+    let (late, spul) = (late.display(), spul.display());
     let slow = program(
         bin.path(),
         "slow",
-        format!(
-            "#!/bin/sh\nPATH='{}':\"$PATH\" exec '{}' \"$@\"\n",
-            bin.path().join("late").display(),
-            spul.display()
-        ),
+        &format!("PATH='{late}':\"$PATH\" exec '{spul}' \"$@\""),
+        &format!("set \"PATH={late};%PATH%\"\r\n\"{spul}\" %*"),
     );
     let (ours, base) = (checkout(8), checkout(8));
     let (out, report) = compare("edit", (ours.path(), &slow), (base.path(), &same));
@@ -178,7 +189,7 @@ fn a_base_that_cannot_be_measured_is_an_error_unless_the_budget_is_new() {
     let Some(spul) = spul() else { return };
     let bin = tempfile::tempdir().unwrap();
     let same = wrapped(bin.path(), &spul);
-    let broken = Path::new("/bin/false");
+    let broken = &program(bin.path(), "broken", "exit 1", "exit /b 1");
     let (ours, base) = (checkout(8), checkout(8));
     let (out, report) = compare("edit", (ours.path(), &same), (base.path(), broken));
     assert_eq!(out.status.code(), Some(3), "{report}{out:?}");
