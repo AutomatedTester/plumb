@@ -1,9 +1,10 @@
-import { useId, useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router'
 import { useApplyCode, useBasket, useRemoveCode, useSetQuantity } from '../api/basket'
 import { ApiError, type Refusal } from '../api/client'
 import type { Basket, QuoteLine } from '../api/types'
 import { Button } from '../components/Button'
+import { EmptyBasket } from '../components/EmptyBasket'
 import { Loading, SomethingWentWrong } from '../components/Notice'
 import { PageTitle, Panel } from '../components/Page'
 import { FieldError, TextField } from '../components/TextField'
@@ -30,29 +31,56 @@ export function Component() {
   )
 }
 
-export function EmptyBasket() {
-  return (
-    <>
-      <p className="mb-4">Your basket is empty.</p>
-      <Link to="/" className="font-semibold text-pine-700 underline">
-        Find something to brew
-      </Link>
-    </>
-  )
-}
-
 function FullBasket({ basket }: { basket: Basket }) {
+  const setQuantity = useSetQuantity()
+  const applyCode = useApplyCode()
+  const removeCode = useRemoveCode()
+  const refusal = applyCode.error ? explainRefusal(applyCode.error) : undefined
+  const failed = setQuantity.isError || removeCode.isError || (applyCode.isError && refusal === undefined)
+
+  // A change can take away the button that made it, and the keyboard's focus
+  // with it. What is left there takes the focus instead.
+  const lines = useRef<HTMLDivElement>(null)
+  const discount = useRef<HTMLDivElement>(null)
+  const focusDiscount = { onSuccess: () => discount.current?.focus() }
+
   return (
     <div className="grid items-start gap-10 lg:grid-cols-[1fr_22rem]">
-      <div className="divide-y divide-pine-100">
-        {basket.quote.lines.map((line) => (
-          <Line key={line.sku} line={line} />
-        ))}
+      <div ref={lines} tabIndex={-1} className="outline-none">
+        {failed && <SomethingWentWrong />}
+        <div className="divide-y divide-pine-100">
+          {basket.quote.lines.map((line) => (
+            <Line
+              key={line.sku}
+              line={line}
+              isBusy={setQuantity.isPending}
+              onChange={(quantity) =>
+                setQuantity.mutate(
+                  { sku: line.sku, quantity },
+                  { onSuccess: () => quantity === 0 && lines.current?.focus() },
+                )
+              }
+            />
+          ))}
+        </div>
       </div>
       <Panel>
         <Totals quote={basket.quote} caption="Order summary" />
-        <div className="my-6 border-y border-pine-900/20 py-6">
-          {basket.code === null ? <CodeForm /> : <AppliedCode code={basket.code} refused={basket.code_refused} />}
+        <div ref={discount} tabIndex={-1} className="my-6 border-y border-pine-900/20 py-6 outline-none">
+          {basket.code === null ? (
+            <CodeForm
+              refusal={refusal}
+              isBusy={applyCode.isPending}
+              onApply={(code) => applyCode.mutate(code, focusDiscount)}
+            />
+          ) : (
+            <AppliedCode
+              code={basket.code}
+              refusal={basket.code_refused}
+              isBusy={removeCode.isPending}
+              onRemove={() => removeCode.mutate(undefined, focusDiscount)}
+            />
+          )}
         </div>
         <Link
           to="/checkout"
@@ -65,10 +93,8 @@ function FullBasket({ basket }: { basket: Basket }) {
   )
 }
 
-function Line({ line }: { line: QuoteLine }) {
+function Line({ line, isBusy, onChange }: { line: QuoteLine; isBusy: boolean; onChange: (quantity: number) => void }) {
   const nameId = useId()
-  const setQuantity = useSetQuantity()
-  const change = (quantity: number) => setQuantity.mutate({ sku: line.sku, quantity })
   return (
     <div role="group" aria-labelledby={nameId} className="flex flex-wrap items-center gap-x-6 gap-y-3 py-5">
       <div className="flex-1 basis-52">
@@ -80,76 +106,89 @@ function Line({ line }: { line: QuoteLine }) {
         </p>
       </div>
       <div className="flex gap-2">
-        <Button look="quiet" aria-label="One fewer" disabled={setQuantity.isPending} onClick={() => change(line.quantity - 1)}>
+        <Button look="quiet" aria-label="One fewer" isBusy={isBusy} onClick={() => onChange(line.quantity - 1)}>
           −
         </Button>
         <Button
           look="quiet"
           aria-label="One more"
-          disabled={setQuantity.isPending || line.quantity >= 99}
-          onClick={() => change(line.quantity + 1)}
+          isBusy={isBusy}
+          disabled={line.quantity >= 99}
+          onClick={() => onChange(line.quantity + 1)}
         >
           +
         </Button>
-        <Button look="quiet" disabled={setQuantity.isPending} onClick={() => change(0)}>
+        <Button look="quiet" isBusy={isBusy} onClick={() => onChange(0)}>
           Remove
         </Button>
       </div>
       <p className="w-20 text-right font-semibold tabular-nums">{formatMoney(line.line_cents)}</p>
-      {setQuantity.isError && (
-        <div className="basis-full">
-          <SomethingWentWrong />
-        </div>
-      )}
     </div>
   )
 }
 
-function CodeForm() {
+interface CodeFormProps {
+  refusal: string | undefined
+  isBusy: boolean
+  onApply: (code: string) => void
+}
+
+function CodeForm({ refusal, isBusy, onApply }: CodeFormProps) {
   const [code, setCode] = useState('')
-  const applyCode = useApplyCode()
+  const field = useRef<HTMLInputElement>(null)
+  // Reads out why the code was refused, and is where to type another.
+  useEffect(() => {
+    if (refusal !== undefined) field.current?.focus()
+  }, [refusal])
 
   function apply(event: FormEvent) {
     event.preventDefault()
-    applyCode.mutate(code)
+    if (!isBusy) onApply(code)
   }
 
   return (
     <form noValidate onSubmit={apply} className="flex items-start gap-2">
       <TextField
+        ref={field}
         label="Discount code"
         autoComplete="off"
         autoCapitalize="characters"
         className="min-w-0 flex-1"
         value={code}
         onChange={(event) => setCode(event.target.value)}
-        error={applyCode.error ? explainCode(applyCode.error) : undefined}
+        error={refusal}
       />
-      <Button type="submit" look="quiet" className="mt-6 py-2.5" disabled={applyCode.isPending}>
+      <Button type="submit" look="quiet" className="mt-6 py-2.5" isBusy={isBusy}>
         Apply
       </Button>
     </form>
   )
 }
 
-function AppliedCode({ code, refused }: { code: string; refused: Refusal | null }) {
-  const removeCode = useRemoveCode()
+interface AppliedCodeProps {
+  code: string
+  refusal: Refusal | null
+  isBusy: boolean
+  onRemove: () => void
+}
+
+function AppliedCode({ code, refusal, isBusy, onRemove }: AppliedCodeProps) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      {refused ? <FieldError>{explainRefusedCode(refused)}</FieldError> : <p role="status">{code} applied.</p>}
-      <Button look="quiet" disabled={removeCode.isPending} onClick={() => removeCode.mutate()}>
+      {refusal ? <FieldError>{codeRefusal(refusal)}</FieldError> : <p>{code} applied.</p>}
+      <Button look="quiet" isBusy={isBusy} onClick={onRemove}>
         Remove {code}
       </Button>
-      {removeCode.isError && <SomethingWentWrong />}
     </div>
   )
 }
 
-function explainCode(error: Error): string {
-  return error instanceof ApiError ? explainRefusedCode(error.body) : wentWrong
+/** What is wrong with a code, or undefined when something else went wrong. */
+function explainRefusal(error: Error): string | undefined {
+  return error instanceof ApiError ? codeRefusal(error.body) : undefined
 }
 
-function explainRefusedCode(refusal: Refusal): string {
+function codeRefusal(refusal: Refusal): string | undefined {
   switch (refusal.error) {
     case 'unknown_code':
       return `${refusal.code} is not a discount code.`
@@ -157,9 +196,5 @@ function explainRefusedCode(refusal: Refusal): string {
       return `${refusal.code} needs a subtotal of ${formatMoney(Number(refusal.min_subtotal_cents))} or more.`
     case 'bad_code':
       return 'Enter a discount code.'
-    default:
-      return wentWrong
   }
 }
-
-const wentWrong = 'Something went wrong. Try again in a moment.'
