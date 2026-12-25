@@ -99,15 +99,18 @@ export class VirtualTimer {
   #clock: VirtualClock;
   #timer: Timer;
   /**
-   * When it was started, on the runtime's clock in Node.js. Nothing here
-   * reads it, since timers due together run together. Next.js looks for it,
+   * When a timeout or an interval was started, as Node.js's own say. Nothing
+   * here reads it, since timers due now run together. Next.js looks for it,
    * and sets it, to be sure that they do.
    */
-  _idleStart: number;
+  declare _idleStart?: number;
   constructor(clock: VirtualClock, timer: Timer) {
     this.#clock = clock;
     this.#timer = timer;
-    this._idleStart = Math.trunc(clock.now - clock.start);
+    if (timer.kind !== "setImmediate") this.#start();
+  }
+  #start(): void {
+    this._idleStart = Math.trunc(this.#clock.now - this.#clock.start);
   }
   ref(): this {
     this.#clock.setRef(this.#timer, true);
@@ -121,6 +124,7 @@ export class VirtualTimer {
     return this.#timer.ref;
   }
   refresh(): this {
+    this.#start();
     this.#clock.refresh(this.#timer);
     return this;
   }
@@ -492,7 +496,7 @@ export function virtualDate(RealDate: DateConstructor, now: () => number): DateC
   // Its own properties too, and not only by inheritance: Next.js copies them
   // to a Date of its own.
   const own = Object.getOwnPropertyDescriptors(RealDate) as PropertyDescriptorMap;
-  own.now = { ...own.now, value: () => now() };
+  own.now = { ...own.now, value: { now: () => now() }.now };
   delete own.prototype;
   Object.defineProperties(VirtualDate, own);
   VirtualDate.prototype = RealDate.prototype;
