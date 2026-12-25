@@ -187,36 +187,57 @@ payment provider. Its libraries know their addresses, and it needs no setting
 to be tested: a request to any other host passes through the world as every
 request does ([`world.md`](world.md), "Services in the world"). A fixture or
 the test's tape answers it by its own URL, such as
-`https://api.postmarkapp.com/email`, a `pass_through` host reaches the real
-network, and any other is refused, which fails the test and names it. A test
-run never sends a customer an email.
+`https://api.postmarkapp.com/email`, and any other is refused, which fails
+the test and names it. So a replayed test sends no customer an email. Only a
+`pass_through` host and record mode reach the real network, each with the
+capability it needs ([`agents.md`](agents.md)). The check for drift sends a
+request a service made to the outside again only when it is a `GET` or
+`HEAD`, and says which it left out.
 
-- Spul runs an HTTP proxy for each session and tells the service of it
-  through the variables above, which the HTTP libraries of most languages
-  read. Requests to the machine itself, such as those to
-  `SPUL_SERVICE_<NAME>_URL`, do not go through it.
+- Spul runs an HTTP proxy with an address of its own for each service, so it
+  knows who called, and tells the service of it through the variables above,
+  which the HTTP libraries of most languages read. It removes `ALL_PROXY`.
+  What Spul sends on to the real network goes as the machine's own settings
+  say.
 - For `https`, the proxy answers in the host's name with a certificate signed
   by one that Spul makes afresh each time it starts, keeps in memory and
   never adds to what the machine trusts: only what Spul starts is told of it.
-  The certificates are valid at any time a virtual clock can show. The
-  request that the world then sends on, to a `pass_through` host or as a tape
-  is recorded, checks the real host's certificate as usual.
-- A library may ask for a tunnel for plain `http` too. The proxy tells which
-  it carries by its first bytes.
-- A probe sets the proxy itself where its language's own library does not
-  read the variables, as Node.js before 22.21 does not.
-- A request's `origin` is the service, and it joins the trace it was made in,
-  by the headers it carries, or else by the probe's record of it.
-- The workers, and the commands that build the databases, have the same
-  variables. While a database is built there is no test, so every request to
-  the outside is refused and the build fails with the request's name.
+  The certificates are valid at any time a virtual clock can show. The file
+  the variables name also has what the machine trusts and what the
+  `NODE_EXTRA_CA_CERTS` that Spul was started with names. The real host's
+  certificate is checked as usual when the world sends the request on.
+- The proxy takes requests in tunnels, for `http` as well as `https`, and
+  requests that name the whole URL. It speaks HTTP/1.1 and offers nothing
+  else. A WebSocket to the outside is refused.
+- It always accepts a tunnel, and refuses once it has read the request, by
+  closing the connection. A library may try a tunnel that is refused again
+  without end, and the refusal could not name the request.
+- A service is not settled from when it asks for a tunnel until the first
+  request in it is answered. A tunnel kept open afterwards is no work.
+- A request joins the trace that its `traceparent` header names, which a
+  probe adds.
+- Some clients do not follow the variables: one that is given its own agent
+  in Node.js, or its own file of certificates, as some payment libraries do.
+  A probe makes its language's own HTTP library and the common clients use
+  the proxy and trust its certificate then, too.
+- The workers have the same variables. The commands that build the databases
+  have a proxy that refuses everything. As their exit code says whether they
+  worked, a refusal alone does not fail them, and the error of one that
+  failed lists what was refused.
+- `npm_config_update_notifier=false` and `NO_UPDATE_NOTIFIER=1` are set where
+  they are not, so tools do not ask for news of themselves in a test.
 
-What does not speak HTTP, such as SMTP, does not pass, nor does a library
-that ignores the variables or trusts only certificates of its own. A probe
-sees a connection its process opens to another machine by any other way than
-the proxy, refuses it unless `pass_through` names the host, and reports it as
-`escaped` with the host and port. In a service with no probe such a
-connection is made.
+Requests to the machine itself do not go through the proxy, as they include
+those to `SPUL_SERVICE_<NAME>_URL`. One to another local port is not seen by
+the world.
+
+Any other connection to another machine, by SMTP or by a client that goes
+past the proxy, does not pass the world. A probe refuses it and sends
+`blocked` with the host and port, which the daemon records as a `refused`
+request, with the method `CONNECT` and the URL `tcp://<host>:<port>`: it
+fails the test as any refused request does. `pass_through` does not open
+these. In a service with no probe such a connection is made and nobody sees
+it, which is among what the run's `service:<name> has no probe` declares.
 
 ## One causal timeline
 

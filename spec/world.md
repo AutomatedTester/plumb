@@ -234,8 +234,8 @@ overridden.
 from another service, passes through the world as a client's request does:
 a service in the slice answers it; any other is answered by a fixture or
 the test's tape, or refused. A call a service makes to the outside world
-is gated the same way, whatever host it names (`services.md`, "Requests to
-the outside").
+is gated the same way, whatever other machine it names
+([`services.md`](services.md), "Requests to the outside").
 
 A test that replays what services answered runs without them, so its `slice`
 does not say where its tape came from. `tapes.slice` does. The *recording
