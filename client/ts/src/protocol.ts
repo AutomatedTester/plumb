@@ -86,7 +86,9 @@ export interface Bounds {
   height: number;
 }
 
-/** Find an element by meaning: a role and name, or a declared test handle. */
+/** Find an element by meaning: a role and name, or a declared test handle.
+ * When several elements match and exactly one of them is not hidden, it is
+ * that one; otherwise several matches are ambiguous. */
 export type Locator =
   | { role: string; name?: string; within?: Locator }
   | { handle: string; within?: Locator };
