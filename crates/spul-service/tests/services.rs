@@ -107,6 +107,8 @@ fn environment() -> Environment {
                 "--max-old-space-size=512".to_string(),
             ),
             ("PYTHONPATH".to_string(), "/site".to_string()),
+            ("RUBYLIB".to_string(), "/more".to_string()),
+            ("RUBYOPT".to_string(), "-W0".to_string()),
         ]
         .into(),
     };
@@ -115,6 +117,7 @@ fn environment() -> Environment {
             url: "ws://127.0.0.1:7777/probe".into(),
             node: PathBuf::from("/spul/probe/node/dist/probe.js"),
             python: PathBuf::from("/spul/probe/python/src"),
+            ruby: PathBuf::from("/spul/probe/ruby/lib"),
         },
         TokenKey::from_bytes([7; 32]),
         "s1",
@@ -175,6 +178,28 @@ fn a_python_service_gets_the_probe_first_on_pythonpath() {
 }
 
 #[test]
+fn a_ruby_service_gets_the_probe_first_on_rubylib_and_required_last() {
+    let c = config(
+        r#"{ "services": { "shop": { "start": ["bin/rails", "server"], "runtime": "ruby", "port": 4014 } } }"#,
+    );
+    let planned = plan(&c, None, Path::new("/repo")).unwrap();
+    let mut env = environment();
+    let vars = env.for_service(&planned[0]).unwrap();
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    assert_eq!(
+        vars["RUBYLIB"],
+        format!("/spul/probe/ruby/lib{separator}/more")
+    );
+    assert_eq!(vars["RUBYOPT"], "-W0 -rspul_probe");
+    assert_eq!(vars["SPUL_SERVICE"], "shop");
+
+    env.inherited.clear();
+    let vars = env.for_service(&planned[0]).unwrap();
+    assert_eq!(vars["RUBYLIB"], "/spul/probe/ruby/lib");
+    assert_eq!(vars["RUBYOPT"], "-rspul_probe");
+}
+
+#[test]
 fn a_service_without_a_probe_gets_no_probe_variables() {
     let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
     let legacy = planned.iter().find(|p| p.name == "legacy-billing").unwrap();
@@ -185,6 +210,8 @@ fn a_service_without_a_probe_gets_no_probe_variables() {
         "SPUL_SERVICE",
         "NODE_OPTIONS",
         "PYTHONPATH",
+        "RUBYLIB",
+        "RUBYOPT",
     ] {
         assert!(!vars.contains_key(name), "{name}");
     }
