@@ -154,7 +154,11 @@ Requests made before the first `app.open`, and requests to any other
 origin, are taped as they are, and an entry that names the app's URL as it
 was still answers that URL. Divergence compares URLs the same way. The
 drift job skips `{app}` entries: the app is the code under test, not a
-source that drifts.
+source that drifts. It sends only `GET` and `HEAD` requests again, and says
+which entries it left out: a `POST` to a payment or mail provider would
+charge or write to someone, whether a page or a service recorded it. The job
+has no keys, so an entry taped with a 2xx that now gets a 401 or 403 is
+named as one that needs a key and could not be checked, not as drift.
 
 A tape (`Tape`) lists its exchanges in the order they were recorded. A body
 is UTF-8 text unless `encoding` is `base64`. A header sent more than once,
@@ -234,7 +238,8 @@ overridden.
 from another service, passes through the world as a client's request does:
 a service in the slice answers it; any other is answered by a fixture or
 the test's tape, or refused. A call a service makes to the outside world
-is gated the same way.
+is gated the same way, whatever other machine it names
+([`services.md`](services.md), "Requests to the outside").
 
 A test that replays what services answered runs without them, so its `slice`
 does not say where its tape came from. `tapes.slice` does. The *recording
