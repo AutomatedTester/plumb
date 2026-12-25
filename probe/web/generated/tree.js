@@ -2151,7 +2151,7 @@ var __spulTree = (() => {
           inView = true;
           const hit = deepElementFromPoint(this.doc, x, y);
           if (self.some((s) => contains(s, hit))) return false;
-          if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc, x, y, self)) return false;
+          if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc.elementsFromPoint(x, y), x, y, self)) return false;
         }
       }
       return inView;
@@ -2159,14 +2159,20 @@ var __spulTree = (() => {
     /**
      * Whether `self` can be seen at a point through what lies over it there,
      * such as a link stretched over its card, or an empty layer that catches
-     * clicks. Undefined when `root` has nothing there that settles it.
+     * clicks. Undefined when `there`, topmost first, has nothing that settles it.
      */
-    showsThrough(root, x, y, self, within = []) {
-      for (const e of root.elementsFromPoint(x, y)) {
+    showsThrough(there, x, y, self, within = []) {
+      const inside = /* @__PURE__ */ new Map();
+      for (const [i, e] of there.entries()) {
         const shadow = e.shadowRoot;
         if (shadow && !within.includes(shadow)) {
-          const inner = this.showsThrough(shadow, x, y, self, [...within, shadow]);
+          let left = inside.get(shadow);
+          if (!left) inside.set(shadow, left = shadow.elementsFromPoint(x, y));
+          const more = left.every((l) => l.getRootNode() === shadow) && there.includes(e, i + 1);
+          const run = left.splice(0, more ? 1 : left.length);
+          const inner = this.showsThrough(run, x, y, self, [...within, shadow]);
           if (inner !== void 0) return inner;
+          if (more) continue;
         }
         if (self.some((s) => contains(s, e))) return true;
         if (this.paintsAt(e, x, y)) return false;

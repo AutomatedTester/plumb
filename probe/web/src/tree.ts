@@ -827,7 +827,7 @@ class Builder {
         const hit = deepElementFromPoint(this.doc, x, y);
         if (self.some((s) => contains(s, hit))) return false;
         // Most often the top layer paints, and looking no further is cheap.
-        if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc, x, y, self)) return false;
+        if (hit && !this.paintsAt(hit, x, y) && this.showsThrough(this.doc.elementsFromPoint(x, y), x, y, self)) return false;
       }
     }
     // Out of the viewport entirely: scrolling can bring it into view.
@@ -837,22 +837,29 @@ class Builder {
   /**
    * Whether `self` can be seen at a point through what lies over it there,
    * such as a link stretched over its card, or an empty layer that catches
-   * clicks. Undefined when `root` has nothing there that settles it.
+   * clicks. Undefined when `there`, topmost first, has nothing that settles it.
    */
-  private showsThrough(
-    root: Document | ShadowRoot,
-    x: number,
-    y: number,
-    self: Node[],
-    within: ShadowRoot[] = [],
-  ): boolean | undefined {
-    for (const e of root.elementsFromPoint(x, y)) {
-      // In Chrome a shadow root's list has all there is at the point, what
-      // is slotted and what is around it too, in the order it is painted.
+  private showsThrough(there: Element[], x: number, y: number, self: Node[], within: ShadowRoot[] = []): boolean | undefined {
+    // What each shadow root has at the point and has not been looked at.
+    const inside = new Map<ShadowRoot, Element[]>();
+    for (const [i, e] of there.entries()) {
       const shadow = e.shadowRoot;
       if (shadow && !within.includes(shadow)) {
-        const inner = this.showsThrough(shadow, x, y, self, [...within, shadow]);
+        let left = inside.get(shadow);
+        if (!left) inside.set(shadow, (left = shadow.elementsFromPoint(x, y)));
+        // No standard says what a shadow root's list has (w3c/csswg-drafts
+        // issue 556). In Chrome it is all there is at the point, what is
+        // slotted and what is around the host too. In Firefox it is what is in
+        // the root alone, and the host stands in the outer list for each run
+        // of that between what is slotted. How long a run is cannot be told:
+        // each is taken to be one element and the last the rest, since what a
+        // card draws most often lies under what is slotted in it.
+        const more = left.every((l) => l.getRootNode() === shadow) && there.includes(e, i + 1);
+        const run = left.splice(0, more ? 1 : left.length);
+        const inner = this.showsThrough(run, x, y, self, [...within, shadow]);
         if (inner !== undefined) return inner;
+        // The host's own box is under all of them.
+        if (more) continue;
       }
       if (self.some((s) => contains(s, e))) return true;
       if (this.paintsAt(e, x, y)) return false;
