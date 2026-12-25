@@ -587,7 +587,6 @@ fn card(framework: &str, module: &str, wrapper: Option<&str>) -> tempfile::TempD
             "@vitejs/plugin-vue": "6", "@sveltejs/vite-plugin-svelte": "7"}}"#,
     );
     if framework == "angular" {
-        // npm keeps those that fit nothing else here in the sample's own.
         let own = here.join("../spul-build/tests/samples/angular/node_modules");
         for package in [
             "build",
@@ -602,13 +601,11 @@ fn card(framework: &str, module: &str, wrapper: Option<&str>) -> tempfile::TempD
         .chain(["rxjs", "tslib", "typescript"].map(str::to_owned))
         {
             let installed = own.join(&package).canonicalize();
-            let installed = installed.or_else(|_| {
-                let ours = here.join("../../node_modules");
-                ours.join(&package).canonicalize()
-            });
+            let installed =
+                installed.expect("run npm ci --prefix crates/spul-build/tests/samples/angular");
             let at = shop.join("node_modules").join(&package);
             fs::create_dir_all(at.parent().unwrap()).unwrap();
-            make_link(installed.expect("run npm ci at the repository root"), at).unwrap();
+            make_link(installed, at).unwrap();
         }
         return t;
     }

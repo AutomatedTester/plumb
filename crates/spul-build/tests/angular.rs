@@ -45,16 +45,14 @@ fn shop() -> tempfile::TempDir {
     let shop = t.path().join("shop");
     copy_dir(&sample, &shop);
     write(t.path(), "spul.toml", TOML);
-    write(t.path(), "shop/package-lock.json", "{}");
     for package in PACKAGES {
-        // npm keeps those that fit nothing else here in the sample's own.
-        let own = sample.join("node_modules").join(package);
-        let installed = own
-            .canonicalize()
-            .or_else(|_| here.join("../../node_modules").join(package).canonicalize());
+        let installed = sample.join("node_modules").join(package).canonicalize();
         let at = shop.join("node_modules").join(package);
         fs::create_dir_all(at.parent().unwrap()).unwrap();
-        link(&installed.expect("run npm ci at the repository root"), &at);
+        link(
+            &installed.expect("run npm ci --prefix crates/spul-build/tests/samples/angular"),
+            &at,
+        );
     }
     t
 }
