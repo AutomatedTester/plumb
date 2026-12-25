@@ -277,6 +277,9 @@ impl Driver {
     /// build from the same inputs left it is skipped, where its adapter can
     /// tell.
     pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
+        if params.filter.is_some() {
+            return Err(ToolError::NotImplemented("a build's filter"));
+        }
         let (graph, owner) = self.plan()?;
         let targets: Vec<String> = match &params.targets {
             Some(named) => {
@@ -685,7 +688,7 @@ impl<'a> Watcher<'a> {
         };
         let build = self.driver.build(&BuildRunParams {
             targets: Some(change.targets.clone()),
-            max_bytes: None,
+            ..Default::default()
         })?;
         let test = self.driver.test(&TestRunParams {
             selection: Selection::Affected,
@@ -1470,7 +1473,7 @@ mod tests {
         let r = d
             .build(&BuildRunParams {
                 targets: Some(vec!["fake:tool".into()]),
-                max_bytes: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r.outcome, Outcome::Fail);
@@ -1484,7 +1487,7 @@ mod tests {
             .driver()
             .build(&BuildRunParams {
                 targets: Some(vec!["fake:ghost".into()]),
-                max_bytes: None,
+                ..Default::default()
             })
             .unwrap_err();
         assert!(matches!(err, ToolError::Internal(m) if m.contains("fake:ghost")));
@@ -1911,7 +1914,7 @@ mod tests {
         let r = d
             .build(&BuildRunParams {
                 targets: Some(vec!["world:snapshot:base".into(), "fake:app".into()]),
-                max_bytes: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(outcomes(&r), [("fake:app", ItemOutcome::Pass)]);
