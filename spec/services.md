@@ -190,9 +190,9 @@ function's body, and a connection that sets a `search_path` of its own.
 Postgres itself always runs on real time, so its timeouts, locks and vacuum
 work as ever. A database that Spul did not make is left alone.
 
-The time a queue reads is only half of what it needs. A worker that polls
-does so on a timer, which waits on the virtual clock; how the probe wakes it
-when a job is due, and says which job runs, is in [`probe.md`](probe.md).
+The time a queue reads is only half of what it needs. A worker that looks for
+jobs over and over goes on doing so on real time, and the probe says which
+job is queued and which runs ([`probe.md`](probe.md)).
 
 ### What Spul sets in a service
 
