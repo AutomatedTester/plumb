@@ -73,8 +73,10 @@ class FakeDaemon
     def read
       while (head = @socket.read(2))
         length = head.getbyte(1) & 0x7F
-        length = @socket.read(2).unpack1("n") if length == 126
-        length = @socket.read(8).unpack1("Q>") if length == 127
+        case length
+        when 126 then length = @socket.read(2).unpack1("n")
+        when 127 then length = @socket.read(8).unpack1("Q>")
+        end
         key = @socket.read(4).unpack1("L")
         text = @socket.read(length).ljust(length + 3, "\0").unpack("L*").map { |word| word ^ key }.pack("L*")[0, length]
         break unless head.getbyte(0) == 0x81
