@@ -18,3 +18,5 @@ gem "pg", "~> 1.6"
 gem "puma", "~> 8.0"
 gem "solid_queue", "~> 1.2"
 gem "stripe", ">= 13"
+# Windows has no time zones that Ruby can read.
+gem "tzinfo-data", platforms: %i[windows]
