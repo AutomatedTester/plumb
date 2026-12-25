@@ -351,9 +351,26 @@ interface Timing {
 interface CodeElement {
   localName?: string;
   type?: string;
+  rel?: string;
+  as?: string;
+  crossOrigin?: string | null;
   textContent?: string | null;
   src?: unknown;
   href?: unknown;
+}
+
+/**
+ * Whether an element is a link that Vite's build adds for a chunk, or for
+ * what one needs, just before its `import()` of the chunk. To the browser the
+ * request is then the link's, and nothing says that the page called for it.
+ */
+function isVites(e: CodeElement): boolean {
+  return (
+    e.localName === "link" &&
+    e.rel === "modulepreload" &&
+    e.as === "script" &&
+    e.crossOrigin === "anonymous"
+  );
 }
 
 /** What `trackCode` is told, by the daemon. */
@@ -390,8 +407,9 @@ interface Asked {
  * the code that the daemon has not told of. It would also run
  * what the page only had fetched, so it is only for what the page called
  * `import()` for, as far as the browser can tell, and never for the URL of
- * an element there has been or one an import map would change. After anything
- * else the page has RUN_FRAMES to go on in.
+ * an element there has been or one an import map would change. The exception
+ * is a link that Vite's build adds: it imports what that names right after.
+ * After anything else the page has RUN_FRAMES to go on in.
  *
  * Code can await what no work here brings: a timer of the virtual clock, or
  * nothing at all. So it is let go after AWAIT_FRAMES of nothing else.
@@ -412,6 +430,8 @@ function trackCode(
   const timings = win.performance?.getEntriesByType?.bind(win.performance);
   /** The URLs that scripts and links have had: theirs, not an `import()`'s. */
   const named = new Set<string>();
+  /** The URLs of links that Vite's build has added. */
+  const bundled = new Set<string>();
   /**
    * Whether a script has added an inline module since the last code was over.
    * Gecko reports what one needs just as it does an `import()`.
@@ -432,6 +452,9 @@ function trackCode(
     const url = bare(element.src ?? element.href);
     if (url) named.add(url);
   };
+  /** Whether the page called `import()` for some code, as far as can be told. */
+  const isCalled = ({ url, called }: Asked) =>
+    bundled.has(bare(url)!) || (called && !named.has(bare(url)!));
   const isOver = (code: Asked) => {
     if (asked.delete(code)) code.end();
     if (asked.size === 0) inline = false;
@@ -463,17 +486,17 @@ function trackCode(
    */
   const isBehind = () => {
     const fetched = (timings?.("resource") ?? [])
-      .filter((one) => one.initiatorType === "script")
-      .map((one) => ({ file: bare(one.name)!, at: one.startTime }));
-    return [...asked].some(({ url, called }) => {
-      const own = called && fetched.find((one) => one.file === bare(url));
+      .map((one) => ({ file: bare(one.name)!, at: one.startTime, by: one.initiatorType }))
+      .filter((one) => one.by === "script" || bundled.has(one.file));
+    return [...asked].some((code) => {
+      const own = isCalled(code) && fetched.find((one) => one.file === bare(code.url));
       if (!own) return false;
       const since = new Set(fetched.filter((one) => one.at >= own.at).map((one) => one.file));
       return [...since].some(
         (file) =>
           fetched.filter((one) => one.file === file).length > (told.get(file) ?? 0) &&
-          !named.has(file) &&
-          elements("script, link", file).length === 0,
+          (bundled.has(file) ||
+            (!named.has(file) && elements("script, link", file).length === 0)),
       );
     });
   };
@@ -499,7 +522,7 @@ function trackCode(
       return;
     }
     elements("script, link", file).forEach(name);
-    const mayRun = code.called && !named.has(file) && !isMapped(url);
+    const mayRun = isCalled(code) && !isMapped(url);
     if (!mayRun || code.broken || again.has(url)) {
       letGo(code, RUN_FRAMES);
       return;
@@ -549,6 +572,7 @@ function trackCode(
         for (const node of Array.from(addedNodes)) {
           if (!isNaming(node)) continue;
           name(node);
+          if (isVites(node) && doc.readyState !== "loading") bundled.add(bare(node.href)!);
           if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
         }
       }
