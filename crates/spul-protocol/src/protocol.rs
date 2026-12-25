@@ -1033,6 +1033,9 @@ pub enum HistoryPredicate {
     Before,
 }
 
+/// Which events a history assertion counts: those on `stream` that match
+/// every field given. A network request counts once, at its first step, and
+/// each hop of a redirect is one of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventMatcher {
