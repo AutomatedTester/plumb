@@ -273,6 +273,12 @@ without a probe.
   next timer goes there, and a longer advance stops there. The probe leaves
   it out of `next_due_ms`, as only the daemon knows when another process has
   taken the job.
+- A job taken off its queue before it started, as when a shop calls off a
+  reminder, is recorded as `cancelled`. It ends the oldest `queued` record of
+  that job that has neither started nor been cancelled, as `started` does,
+  whether that one was due yet or not, and no run follows it. A probe records
+  it only once the queue says that it removed the job, and for each job by
+  id: one cancelled while it runs ends as `finished` or `failed`.
 - A queue library that looks for work over and over does so on real time, a
   different number of times in each run. The statements it runs to look for
   jobs, to claim them and to say it is alive are not recorded as queries:
