@@ -316,11 +316,16 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
       <button onclick="add({ src: '/framed' }); document.querySelector('iframe').remove()">Gone</button>
       <button onclick="add({ src: 'http://nowhere.test/' })">Broken</button>
       <button onclick="add({ src: '/none' })">None</button>
-      <button onclick="add({ src: '/file' })">File</button>"#;
+      <button onclick="add({ src: '/file' })">File</button>
+      <button onclick="add({ src: 'http://other.test/within' })">Within</button>"#;
     let pages = [
         ("/", page),
         ("/framed", framed),
         ("http://other.test/framed", framed),
+        (
+            "http://other.test/within",
+            "<iframe src='http://app.test/none'></iframe>",
+        ),
     ];
     for (button, at) in [
         ("Write", 20.0),
@@ -333,6 +338,7 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
         ("Broken", 0.0),
         ("None", 0.0),
         ("File", 0.0),
+        ("Within", 0.0),
     ] {
         let Some(app) = app("", &pages).await else {
             return;
