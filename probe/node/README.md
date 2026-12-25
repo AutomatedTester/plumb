@@ -136,9 +136,13 @@ recorded as queries: `HSET cart:1`, with the keys and never a value.
   A script made with `defineCommand` goes by its name: `EVALSHA admit
   visits:ada`. What Redis answers with an error is not recorded.
 - A read that waits (`BLPOP`, `XREAD` with `BLOCK` and the like) is not work,
-  and its timeout is on the session's clock. So nothing tells Spul that
+  and its timeout is on the session's clock, as are those that `ioredis` itself
+  puts on such a read (`commandTimeout`, `blockingTimeout`). So nothing tells Spul that
   another process is about to take what was pushed to a list or published: if
   those are your jobs, report them with `job`.
+- To end a read, the probe opens a connection for a moment, with the client's
+  own options, and asks `CLIENT LIST` and `CLIENT UNBLOCK`: a user of Redis
+  that may not ask that waits on, with a warning.
 - What BullMQ asks, also on a connection that it shares with the service, is
   left out, as is what the client asks to set up its connection.
 

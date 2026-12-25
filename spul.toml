@@ -77,6 +77,7 @@ env = [
 # The service probe conformance suite runs its aiohttp service in the
 # Python probe's environment (probe/python/.venv), and the samples as built.
 [build.targets."npm:@spul/probe-conformance"]
+env = ["SPUL_REDIS_SERVER", "SPUL_REQUIRE_REDIS"]
 deps = ["py:spul-probe", "npm:@spul/sample-express", "npm:@spul/sample-nest"]
 
 # Its test measures the spul binary, with a browser too where there is one, and
