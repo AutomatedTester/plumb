@@ -166,7 +166,10 @@ fn is_loaded(params: &Value) -> bool {
 }
 
 /// Whether another origin has not let the page have its answer. Firefox
-/// reports one as if it had come.
+/// reports one as if it had come, not as a `network.fetchError`:
+/// <https://bugzilla.mozilla.org/show_bug.cgi?id=2110234>. Once the Firefox
+/// versions that Spul supports have the fix, remove this and its use in
+/// [`is_loaded`].
 fn is_refused(params: &Value) -> bool {
     let (request, response) = (&params["request"], &params["response"]);
     let mode = header(request, "sec-fetch-mode");
