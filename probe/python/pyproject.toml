@@ -35,6 +35,8 @@ test = [
   "procrastinate==3.12.0; python_version >= '3.11'",
   "psycopg[binary,pool]==3.3.11",
   "requests==2.34.2",
+  "stripe==17.2.0",
+  "trustme==1.2.1",
   "uvicorn==0.58.0; python_version >= '3.11'",
   "uvloop==0.24.0; sys_platform != 'win32'",
   "waitress==3.0.2",
