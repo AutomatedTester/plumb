@@ -45,6 +45,6 @@ test("another program in a server's directory does not fail the tests that used 
   } finally {
     other.stdin.end();
     await once(other, "exit");
-    rmSync(dirname(data), { recursive: true, force: true });
+    rmSync(dirname(data), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
