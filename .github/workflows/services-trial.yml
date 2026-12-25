@@ -50,6 +50,11 @@ jobs:
           cargo nextest run -p spul-service --test redis --stress-count 5 --no-fail-fast > out/redis.log 2>&1 < /dev/null || true
           cargo nextest run -p spul-engine --test slices --stress-count 4 --no-fail-fast bullmq at_once > out/bullmq.log 2>&1 < /dev/null || true
           grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" -A3 out/redis.log out/bullmq.log | cut -c1-600 | head -80
+      - name: The Node.js probe with Redis and BullMQ
+        if: ${{ !cancelled() }}
+        run: |
+          (cd probe/conformance && node --test --test-timeout=300000 --test-force-exit --test-reporter=tap test/redis.test.ts test/bullmq.test.ts > ../../out/probe-redis.log 2>&1 || true)
+          grep -aE "^ *not ok|error:|^# (pass|fail|skipped)" -A3 out/probe-redis.log | cut -c1-900 | head -120
       - name: The service tests, again and again
         if: ${{ !cancelled() }}
         run: |
