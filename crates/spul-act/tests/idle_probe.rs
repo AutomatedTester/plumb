@@ -320,3 +320,33 @@ async fn an_image_a_click_adds_is_waited_for() {
     assert_eq!(done, json!(true), "settled before the image loaded");
     within(browser.close()).await.unwrap();
 }
+
+/// A page can put its work off to tasks it posts itself on a MessageChannel,
+/// as React's scheduler does: one to render, one to run the effects, one that
+/// fetches. None is a timer, and the page settles only after the last.
+#[tokio::test]
+async fn tasks_a_page_posts_itself_are_waited_for() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open(
+        &browser,
+        "<script>\
+           let left = 200;\
+           const { port1, port2 } = new MessageChannel();\
+           port1.onmessage = () => {\
+             const until = performance.now() + 2;\
+             while (performance.now() < until);\
+             if (--left > 0) port2.postMessage(null);\
+           };\
+           port2.postMessage(null);\
+           __spulProbe.handlers.left = () => left;\
+         </script>",
+    )
+    .await;
+    let left = within(browser.probe_call(json!({"type": "left"})))
+        .await
+        .unwrap();
+    assert_eq!(left, json!(0), "settled with tasks still to run");
+    within(browser.close()).await.unwrap();
+}
