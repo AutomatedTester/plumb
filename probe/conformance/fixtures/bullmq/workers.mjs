@@ -32,7 +32,8 @@ async function packGift(job, token) {
   }
   if (await job.moveToWaitingChildren(token)) throw new WaitingChildrenError();
 }
-const wrapped = new QueueEvents("orders", { connection });
+// From the first event on: one that comes just before BullMQ begins to listen is lost otherwise.
+const wrapped = new QueueEvents("orders", { connection, lastEventId: "0" });
 const packer = new Worker(
   "orders",
   async (job, token) => {

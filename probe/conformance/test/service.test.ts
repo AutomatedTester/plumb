@@ -25,9 +25,10 @@ test("stopping a service ends what it started too", { timeout: 15_000 }, async (
   const started = await Service.start({ ...node, start: [process.execPath, "-e", service] }, {}, { probe: false });
   const [held] = await connected;
   t.after(() => held.destroy());
+  // Windows resets the connection of a process that is ended.
   held.on("error", () => {}).resume();
 
-  const closed = once(held, "close");
+  const closed = new Promise((resolve) => held.once("close", resolve));
   await started.stop();
   await closed;
   assert.ok(held.destroyed);
