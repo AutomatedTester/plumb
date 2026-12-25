@@ -212,6 +212,9 @@ pub struct LaunchOptions {
     pub binary: Option<PathBuf>,
     /// Extra browser arguments, after the ones Spul always passes.
     pub args: Vec<String>,
+    /// The SOCKS 5 proxy, `host:port`, that the browser of its own session
+    /// goes through, if any.
+    pub socks_proxy: Option<String>,
 }
 
 impl LaunchOptions {
@@ -222,6 +225,7 @@ impl LaunchOptions {
             driver: Some(chromedriver.into()),
             binary: None,
             args: Vec::new(),
+            socks_proxy: None,
         }
     }
 
@@ -232,6 +236,7 @@ impl LaunchOptions {
             driver: None,
             binary: Some(binary.into()),
             args: Vec::new(),
+            socks_proxy: None,
         }
     }
 
@@ -292,6 +297,7 @@ impl LaunchOptions {
                 )?),
                 binary: var("SPUL_CHROME").map(PathBuf::from),
                 args: args("SPUL_CHROME_ARGS"),
+                socks_proxy: None,
             },
             BrowserKind::Firefox => Self {
                 browser,
@@ -301,6 +307,7 @@ impl LaunchOptions {
                         .ok_or("no Firefox: set SPUL_FIREFOX to a Firefox binary")?,
                 ),
                 args: args("SPUL_FIREFOX_ARGS"),
+                socks_proxy: None,
             },
         })
     }
@@ -332,6 +339,11 @@ impl LaunchOptions {
                     *capabilities = json!({});
                 }
             }
+        }
+        if let Some(proxy) = &self.socks_proxy {
+            capabilities["alwaysMatch"]["proxy"] = json!({
+                "proxyType": "manual", "socksProxy": proxy, "socksVersion": 5,
+            });
         }
     }
 
