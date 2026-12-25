@@ -859,15 +859,15 @@ impl Live {
     /// due or before it, and lets the slice settle there. Gives how many
     /// timers ran.
     pub(crate) async fn step_to(&self, stop: f64) -> EngineResult<u64> {
+        // First of all, so that a timer that runs finds its database there.
+        if let Some(databases) = self.database_clock.lock().await.as_mut() {
+            databases.set(stop).await?;
+        }
         // Before the probes: what their timers do happens at `stop`.
         if let Some(clock) = &self.clock {
             clock.set(stop);
         }
         self.gate.set_now(stop);
-        // A timer that runs then finds its database there.
-        if let Some(databases) = self.database_clock.lock().await.as_mut() {
-            databases.set(stop).await?;
-        }
         let states = self.hub.advance(&self.session, stop).await?;
         let mut fired = self.combined(&states).0;
         if fired > 0 {
@@ -880,6 +880,15 @@ impl Live {
             self.settle_for(Next::Due(stop)).await?;
         }
         Ok(fired)
+    }
+
+    /// Lets go of the services' databases once the clock has moved, so that
+    /// an app may drop or copy one.
+    pub(crate) fn clock_rests(&self) {
+        // One that is being set is in use, and rests after that.
+        if let Ok(mut databases) = self.database_clock.try_lock() {
+            databases.iter_mut().for_each(DatabaseClock::rest);
+        }
     }
 
     /// How many timers wait for the clock, and when the next is due.
@@ -955,6 +964,7 @@ impl Live {
                 break;
             }
         }
+        self.clock_rests();
         // The clock moved, whether or not the slice then settled.
         let (from, to) = (clock.t(from_ms), clock.t(clock.now()));
         let body = ClockBody::Advance {
@@ -2203,6 +2213,7 @@ impl Prepared {
             (Some(postgres), Some(clock)) => {
                 let mut databases = postgres.clock(&recipes);
                 databases.set(clock.now()).await?;
+                databases.rest();
                 Some(databases)
             }
             _ => None,
