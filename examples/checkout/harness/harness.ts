@@ -27,11 +27,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SpulClient, Session, type Caller, type Methods, type SessionSnapshot } from "../../../client/ts/src/index.ts";
-import { onInputs, startDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
+import { onInputs, startDaemon, stopDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
 import { evidenceNote, evidenceOf, toolErrorOf } from "../../../e2e/src/outcome.ts";
 import { Checkout } from "./checkout.ts";
 import { startApp, type App } from "./app.ts";
-import { ended, link } from "./project.ts";
+import { link } from "./project.ts";
 
 const bin = process.env["SPUL_BIN"];
 const recording = process.env["SPUL_RECORD_TAPES"] === "1";
@@ -174,7 +174,7 @@ export function checkoutSuite(): () => Promise<Checkout> {
       client?.close();
       await stopApp();
     } finally {
-      for (const child of children) child.kill();
+      await Promise.all(children.map(stopDaemon));
     }
   });
 
@@ -270,7 +270,7 @@ export function apiSuite(): ApiSuite {
     client?.close();
     for (const client of clients) client.close();
     // Windows keeps the directory a daemon runs in until it has ended.
-    await Promise.all(children.map(ended));
+    await Promise.all(children.map(stopDaemon));
     // What it started can hold it for a moment more.
     for (const dir of dirs) rmSync(dir, { recursive: true, maxRetries: 10, retryDelay: 100 });
   });
