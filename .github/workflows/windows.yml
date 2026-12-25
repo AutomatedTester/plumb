@@ -8,6 +8,11 @@ on:
   schedule:
     - cron: "43 1 * * *" # nightly, 01:43 UTC
   workflow_dispatch:
+    inputs:
+      browser:
+        description: Which browser
+        type: choice
+        options: [firefox, chrome]
   workflow_call:
     inputs:
       browser:
@@ -90,6 +95,14 @@ jobs:
           cargo build -p spul
           mkdir -p target/stage0
           cp target/debug/spul.exe target/stage0/
+      # As ci.yml does on Linux: it writes the same files here, too.
+      - name: Spul's files for agents are up to date
+        if: matrix.part == 'spul ci'
+        run: |
+          rm -rf .agents/skills/spul-* .claude/skills/spul-* .claude/agents/spul-*
+          ./target/stage0/spul init --agents agents,claude
+          git add --all AGENTS.md CLAUDE.md .agents .claude
+          git diff --cached --exit-code -- AGENTS.md CLAUDE.md .agents .claude
       # The Rust cache restores target/, which holds Spul's own state; start
       # clean so this run tests everything.
       - name: "Stage 1: spul builds everything and tests its part"
@@ -99,7 +112,7 @@ jobs:
         env:
           FILTER: ${{ matrix.filter }}
           # The plays with a step cut out run on Linux.
-          SPUL_SKILL_REPLAYS: "0"
+          SPUL_SKILL_REPLAYS: ${{ matrix.part == 'skills' && '0' || '' }}
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
