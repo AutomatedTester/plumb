@@ -13,6 +13,7 @@ pub enum Language {
     JavaScript,
     TypeScript,
     Tsx,
+    Ruby,
 }
 
 impl Language {
@@ -26,6 +27,7 @@ impl Language {
             _ if path.ends_with(".d.ts") => return None,
             "ts" | "mts" | "cts" => Language::TypeScript,
             "tsx" => Language::Tsx,
+            "rb" | "rake" => Language::Ruby,
             _ => return None,
         })
     }
@@ -36,6 +38,7 @@ impl Language {
             Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Language::Ruby => tree_sitter_ruby::LANGUAGE.into(),
         }
     }
 }
@@ -107,6 +110,7 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
     let is_constructor = |f: &Node| match f.kind() {
         "method_definition" => named(*f, source) == Some("constructor"),
         "function_definition" => matches!(named(*f, source), Some("__init__" | "__new__")),
+        "method" => named(*f, source) == Some("initialize"),
         _ => false,
     };
     // The changed lines that hold code.
@@ -169,14 +173,15 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
         // `return { go: () => 1 }` is a line of both.
         let mut returned = Vec::new();
         if let Some(body) = around.and_then(|f| f.child_by_field_name("body")) {
-            returns(body, &mut returned);
+            returns(language, source, body, &mut returned);
         }
-        let starts_here = |v: &Node| v.parent().is_some_and(|r| r.start_position().row == i);
+        let starts_here = |v: &Node| returned_from(*v) == i;
         let of_line: Vec<Node> = match starts.is_empty() || returned.iter().any(starts_here) {
             true => around.copied().into_iter().chain(starts).collect(),
             false => starts,
         };
-        let does_something = of_line.is_empty() && node.is_some_and(|n| runs(n, root));
+        let does_something =
+            of_line.is_empty() && node.is_some_and(|n| runs(language, source, n, root));
         if does_something || of_line.iter().any(is_constructor) {
             outside = outside.or(Some(number));
         }
@@ -199,11 +204,20 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
 /// Whether the code at `node`, outside any function, does something when it
 /// runs: not an import, a type, a function's or class's own line, or a
 /// closing bracket.
-fn runs(node: Node, root: Node) -> bool {
+fn runs(language: Language, source: &str, node: Node, root: Node) -> bool {
+    // Words that are methods in Ruby and that only declare.
+    if language == Language::Ruby
+        && matches!(
+            &source[node.byte_range()],
+            "private" | "protected" | "public" | "module_function" | "require" | "require_relative"
+        )
+    {
+        return false;
+    }
     if !node.is_named()
         && matches!(
             node.kind(),
-            "}" | ")" | "]" | "};" | ";" | "class" | "abstract" | "@"
+            "}" | ")" | "]" | "};" | ";" | "class" | "abstract" | "@" | "module" | "end"
         )
     {
         return false;
@@ -307,6 +321,8 @@ fn is_function(node: Node) -> bool {
             | "function_expression"
             | "generator_function"
             | "lambda"
+            | "method"
+            | "singleton_method"
     )
 }
 
@@ -348,7 +364,10 @@ fn only_uses(call: Node, source: &str) -> bool {
 /// The name a function has: its own, or that of the variable, property or
 /// class field it is the value of. `None` for any other node.
 fn named<'a>(node: Node, source: &'a str) -> Option<&'a str> {
-    if !is_function(node) || node.kind() == "lambda" {
+    if node.kind() == "lambda" {
+        return named_by_symbol(node, source);
+    }
+    if !is_function(node) {
         return None;
     }
     let own = node.child_by_field_name("name");
@@ -385,6 +404,15 @@ fn named<'a>(node: Node, source: &'a str) -> Option<&'a str> {
     source.get(name.byte_range())
 }
 
+/// `scope :paid, -> { ... }` makes a method called `paid` of Ruby's lambda.
+fn named_by_symbol<'a>(lambda: Node, source: &'a str) -> Option<&'a str> {
+    let arguments = lambda.parent().filter(|p| p.kind() == "argument_list")?;
+    let first = arguments
+        .named_child(0)
+        .filter(|n| n.kind() == "simple_symbol")?;
+    source.get(first.start_byte() + 1..first.end_byte())
+}
+
 /// Text to put at a place in the source, instead of what is there.
 struct Edit {
     from: usize,
@@ -408,20 +436,19 @@ fn corrupt(
     if is_expression {
         returned.push(body);
     } else {
-        returns(body, &mut returned);
+        returns(language, source, body, &mut returned);
     }
     let is_changed = |value: &Node| {
-        // From its `return`, which can be on a line before it.
-        let of = value.parent().unwrap_or(*value);
-        let (from, to) = (of.start_position().row + 1, value.end_position().row + 1);
+        let (from, to) = (returned_from(*value) + 1, value.end_position().row + 1);
         changed.iter().any(|line| (from..=to).contains(line))
     };
     let mut line = function.start_position().row + 1;
     let new: Vec<Node> = returned.iter().copied().filter(is_changed).collect();
-    let yields = holds_yield(body);
+    // Ruby's calls the block it was given.
+    let yields = language != Language::Ruby && holds_yield(body);
     let whole = yields || new.is_empty() || new.len() == returned.len();
     if !whole {
-        line = new[0].parent().unwrap_or(new[0]).start_position().row + 1;
+        line = returned_from(new[0]) + 1;
         returned = new;
     }
     let with = |edits: Vec<Edit>| {
@@ -435,7 +462,7 @@ fn corrupt(
         let edit = |value: &Node| Edit {
             from: value.start_byte(),
             to: value.end_byte(),
-            text: made(&source[value.byte_range()]),
+            text: made(&value_of(*value, source)),
         };
         with(returned.iter().map(edit).collect())
     };
@@ -443,12 +470,18 @@ fn corrupt(
     let gives = !returned.is_empty() && !yields;
     let (corrupted, same, silent) = if gives {
         let mut at_once = Vec::new();
+        // `def total = 1` has no statements to put one before.
+        let is_expression =
+            is_expression || (language == Language::Ruby && body.kind() != "body_statement");
         for value in nothing(language) {
             at_once.push(match is_expression || !whole {
                 // What it holds stays, or a compiler may say a name in it
                 // is not used.
                 true if language == Language::Python => {
                     each(&|v| format!("({value} if True else ({v}))"))
+                }
+                true if language == Language::Ruby => {
+                    each(&|v| format!("(true ? {value} : ({v}))"))
                 }
                 true => each(&|v| format!("(Number(\"1\") ? {value} : ({v}))")),
                 false => with(vec![first(language, source, body, true, value)?]),
@@ -477,7 +510,10 @@ fn corrupt(
     let mut name = name.to_owned();
     let mut outer = function.parent();
     while let Some(n) = outer {
-        if matches!(n.kind(), "class_definition" | "class_declaration" | "class") {
+        if matches!(
+            n.kind(),
+            "class_definition" | "class_declaration" | "class" | "module"
+        ) {
             if let Some(class) = n.child_by_field_name("name") {
                 name = format!("{}.{name}", source.get(class.byte_range())?);
             }
@@ -498,14 +534,130 @@ fn corrupt(
     })
 }
 
-/// The values `body`'s own `return`s give, less those of functions in it.
-fn returns<'a>(body: Node<'a>, out: &mut Vec<Node<'a>>) {
+/// The line a value is returned on, from 0: that of its `return`, which can
+/// be on a line before it.
+fn returned_from(value: Node) -> usize {
+    let of = value.parent().filter(|p| {
+        // Ruby has the value of the last statement, with no word for it.
+        !matches!(
+            p.kind(),
+            "body_statement"
+                | "block_body"
+                | "then"
+                | "else"
+                | "begin"
+                | "if_modifier"
+                | "unless_modifier"
+        )
+    });
+    of.unwrap_or(value).start_position().row
+}
+
+/// The source of a returned value, as one expression: Ruby's `return 1, 2`
+/// is a list.
+fn value_of(value: Node, source: &str) -> String {
+    let text = &source[value.byte_range()];
+    if value.kind() != "argument_list" {
+        return text.to_owned();
+    }
+    let mut cursor = value.walk();
+    let kinds: Vec<&str> = value
+        .named_children(&mut cursor)
+        .map(|n| n.kind())
+        .collect();
+    match kinds[..] {
+        ["pair" | "hash_splat_argument", ..] => format!("{{{text}}}"),
+        [one] if one != "splat_argument" => text.to_owned(),
+        _ => format!("[{text}]"),
+    }
+}
+
+/// The values `body` gives: those of its own `return`s, less those of
+/// functions in it, and in Ruby those of its last statement too.
+fn returns<'a>(language: Language, source: &str, body: Node<'a>, out: &mut Vec<Node<'a>>) {
+    returned(body, out);
+    if language != Language::Ruby {
+        return;
+    }
+    let mut last = Vec::new();
+    last_values(source, body, &mut last);
+    // One that holds a `return`, as a block may, is wrong there.
+    last.retain(|l| {
+        !out.iter()
+            .any(|r| l.start_byte() <= r.start_byte() && r.end_byte() <= l.end_byte())
+    });
+    out.extend(last);
+    out.sort_by_key(Node::start_byte);
+}
+
+/// The values a Ruby statement can come to: the last of each of its
+/// branches.
+fn last_values<'a>(source: &str, node: Node<'a>, out: &mut Vec<Node<'a>>) {
+    let mut cursor = node.walk();
+    match node.kind() {
+        "body_statement" | "block_body" | "begin" | "then" | "else" | "block" | "do_block" => {
+            let children: Vec<Node> = node.named_children(&mut cursor).collect();
+            let part = |kind: &str| children.iter().rfind(|n| n.kind() == kind);
+            let is_statement = |n: &&Node| {
+                !matches!(
+                    n.kind(),
+                    "comment"
+                        | "heredoc_body"
+                        | "empty_statement"
+                        | "rescue"
+                        | "else"
+                        | "ensure"
+                        | "block_parameters"
+                )
+            };
+            // What follows a body that raised nothing.
+            let last = part("else").or_else(|| children.iter().rfind(is_statement));
+            for of in last
+                .into_iter()
+                .chain(children.iter().filter(|n| n.kind() == "rescue"))
+            {
+                last_values(source, *of, out);
+            }
+        }
+        "if" | "unless" | "elsif" => {
+            for field in ["consequence", "alternative"] {
+                if let Some(branch) = node.child_by_field_name(field) {
+                    last_values(source, branch, out);
+                }
+            }
+        }
+        "case" | "case_match" => {
+            for branch in node.named_children(&mut cursor) {
+                if matches!(branch.kind(), "when" | "in_clause" | "else") {
+                    last_values(source, branch, out);
+                }
+            }
+        }
+        "when" | "in_clause" | "rescue" | "if_modifier" | "unless_modifier" => {
+            if let Some(body) = node.child_by_field_name("body") {
+                last_values(source, body, out);
+            }
+        }
+        // These give nothing, or go elsewhere.
+        "return" | "while" | "until" | "for" | "while_modifier" | "until_modifier" | "break"
+        | "next" | "redo" | "retry" | "alias" | "undef" | "class" | "module" => {}
+        _ => {
+            let method = node.child_by_field_name("method").unwrap_or(node);
+            if !matches!(&source[method.byte_range()], "raise" | "fail") {
+                out.push(node);
+            }
+        }
+    }
+}
+
+/// The values of the `return`s in `body`, less those of functions in it.
+fn returned<'a>(body: Node<'a>, out: &mut Vec<Node<'a>>) {
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
         if is_function(child) || child.kind().starts_with("class") {
             continue;
         }
-        if child.kind() == "return_statement" {
+        if matches!(child.kind(), "return_statement" | "return") {
             let mut inside = child.walk();
             let value = child
                 .named_children(&mut inside)
@@ -513,7 +665,7 @@ fn returns<'a>(body: Node<'a>, out: &mut Vec<Node<'a>>) {
             out.extend(value);
             continue;
         }
-        returns(child, out);
+        returned(child, out);
     }
 }
 
@@ -543,6 +695,18 @@ fn is_empty(body: Node) -> bool {
 /// A `return` of `value` before anything else in `body`, or if it is not to
 /// `end` there, what looks like one.
 fn first(language: Language, source: &str, body: Node, end: bool, value: &str) -> Option<Edit> {
+    if language == Language::Ruby {
+        // Behind a condition, or Ruby warns that the rest is not reached.
+        let at = match body.kind() {
+            "block" | "do_block" => body.child_by_field_name("body")?.start_byte(),
+            _ => body.start_byte(),
+        };
+        return Some(Edit {
+            from: at,
+            to: at,
+            text: format!("return {value} if {end}; ").replace("  ", " "),
+        });
+    }
     if language != Language::Python {
         let at = body.start_byte() + 1;
         // Behind a condition, or a type checker may say the rest is dead.
@@ -583,6 +747,7 @@ fn first(language: Language, source: &str, body: Node, end: bool, value: &str) -
 fn nothing(language: Language) -> &'static [&'static str] {
     match language {
         Language::Python => &["None"],
+        Language::Ruby => &["nil"],
         Language::JavaScript => &["undefined", "Promise.resolve()"],
         Language::TypeScript | Language::Tsx => {
             &["(undefined as any)", "(Promise.resolve() as any)"]
@@ -595,6 +760,7 @@ fn silenced(language: Language, value: &str) -> String {
     let drop = "return v && typeof v.then === \"function\" ? v.then(() => undefined) : undefined;";
     match language {
         Language::Python => format!("(lambda v: None)(({value}))"),
+        Language::Ruby => format!("->(_) {{ nil }}.(({value}))"),
         Language::JavaScript => format!("(function (v) {{ {drop} }})(({value}))"),
         Language::TypeScript | Language::Tsx => {
             format!("((function (v: any): any {{ {drop} }})(({value})) as any)")
@@ -618,6 +784,21 @@ fn wrong(language: Language, value: &str, same: bool) -> String {
              else type(v)([w(w, x, s + (id(v),)) for x in v] or [\"~\"]) if type(v) in (list, tuple, set) \
              else \"~\" if v is None else None)(({value}))",
             if same { "v if True else " } else { "" }
+        ),
+        Language::Ruby => format!(
+            "->(w, v) {{ {}w.(w, v, {{}}) }}.(->(w, v, s) {{ \
+             case v \
+             when true, false then !v \
+             when nil then \"~\" \
+             when Numeric then v == v ? (v.zero? ? 1 : -v) : 0 \
+             when Symbol then :\"#{{v.to_s.reverse}}~\" \
+             when String then v.reverse + \"~\" \
+             when Array then s[v.object_id] || begin; \
+             a = s[v.object_id] = []; v.each {{ |x| a << w.(w, x, s) }}; a << \"~\" if v.empty?; a; end \
+             when Hash then s[v.object_id] || begin; \
+             h = s[v.object_id] = {{}}; v.each {{ |k, x| h[k] = w.(w, x, s) }}; h[\"~\"] = 1 if v.empty?; h; end \
+             else defined?(Set) && Set === v ? Set.new(w.(w, v.to_a, s)) : nil end }}, ({value}))",
+            if same { "next v if true; " } else { "" }
         ),
         Language::JavaScript => {
             format!("({})(({value}))", javascript("v", "", same))
