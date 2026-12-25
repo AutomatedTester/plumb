@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-# The extension alone: socket.rb also loads io/wait, a default gem.
-require "socket.so"
+# Not a gem. All of it, and not only its extension: Bootsnap would then take
+# the application's own `require "socket"` for done.
+require "socket"
 
 module SpulProbe
   # Just enough of a WebSocket client for the probe's one connection to the
