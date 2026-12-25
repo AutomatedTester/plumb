@@ -45,7 +45,7 @@ SPUL_BIN=$PWD/target/debug/spul ./target/debug/spul ci
 
 `spul ci` builds every Cargo, npm, Python and Ruby target, runs every test (an npm
 package is built again before its own), then runs the static checks: `cargo
-fmt --check`, clippy with warnings denied, doctests (nextest skips them), each npm package's `typecheck` script a parse of each Ruby project's files and
+fmt --check`, clippy with warnings denied, doctests (nextest skips them), each npm package's `typecheck` script, a parse of each Ruby project's files and
 `python -m compileall` over each Python project. A Python project is any
 directory whose `pyproject.toml` has a `[project]` table; Spul builds it
 the way Python projects are built, with no `package.json`: a virtual
