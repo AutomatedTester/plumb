@@ -495,7 +495,8 @@ export type DivergeResult = {
 );
 
 /** Which events a history assertion counts: those on stream matching every
- * field given. url and path take * as a wildcard. */
+ * field given. url and path take * as a wildcard. A network request counts
+ * once, at its first step, and each hop of a redirect is one of its own. */
 export interface EventMatcher {
   stream: Stream;
   locator?: Locator;
