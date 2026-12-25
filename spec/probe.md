@@ -311,12 +311,15 @@ A probe that knows the service's Redis client does this for each command:
   `XREAD` with `BLOCK`) is not, nor is a subscription.
 - **Time.** The timeout of a blocking read is a timer of the session's clock:
   the probe has Redis wait without one, and ends the read (`CLIENT UNBLOCK`)
-  when the clock reaches it. That is how a worker of a queue library that
-  waits for its next delayed job wakes when `clock.advance` makes it due.
+  when the clock reaches it. A queue library's worker that waits for its
+  next delayed job has to wake when `clock.advance` makes it due; where the
+  library has a better way to wake it, the probe uses that.
 - **Queue libraries.** What a library such as BullMQ asks Redis for itself is
   neither recorded nor work. Its jobs are, as `job` records: a delayed one
   has `due_ms`, and from when the clock reaches it until it has run, the
-  session is busy with it.
+  session is busy with it. To follow a job from one process to another, the
+  probe may keep marks of its own in the app's Redis, in the job's options or
+  under keys that expire.
 
 ### What the daemon asks
 

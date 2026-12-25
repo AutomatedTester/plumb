@@ -201,9 +201,11 @@ variable = "CACHE_URL"
 - What the probe records of it, and what it waits for, is in
   [`probe.md`](probe.md), "Redis".
 - **Expiry keeps real time.** Redis ends a key's time to live by the
-  machine's clock, so `clock.advance` expires nothing. A job that runs for
-  longer in real time than the lock its queue library holds on it, 30 seconds
-  for BullMQ, can lose that lock while the session's clock stands still.
+  machine's clock, so `clock.advance` expires nothing. A queue library that
+  renews its lock on a job with a timer would lose it while the session's
+  clock stands still, so the probe renews it for a library it knows, as it
+  does for BullMQ. With another, a job that runs for longer in real time than
+  its lock can lose it.
 - Spul runs the `redis-server` on `PATH`, or the one that
   `SPUL_REDIS_SERVER` names. If there is none, the session fails to start
   with a tool error that says so. Redis has no build of its own for Windows;
