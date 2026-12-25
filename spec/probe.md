@@ -67,6 +67,7 @@ globalThis.__spulProbe = {
   | `clock.now` | `ProbeClockState` |
   | `navigation.ended` | `null` |
   | `import.started` | `null` |
+  | `import.ended` | `null` |
 
   `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
   `Node`'s `bounds`. `register` declares app work: periodic work is never
@@ -79,10 +80,16 @@ globalThis.__spulProbe = {
   `url` is over and brought no new page (see "Leaving the page").
 
 - `import.started` tells a document that the browser reported a request of
-  its own for a script that `import()` may have asked for. The probe reports
-  the page busy with `import GET <url>` before it replies, until the module
-  has run or failed. The daemon takes no `idle` for the page's last word
-  while one is unanswered.
+  its own for `url`, code that it asked for after its HTML: a script, a
+  style sheet or a preload. `called` says that the browser reported a call to
+  `import()`. Chrome does. Firefox cannot tell one from what a module needs,
+  so there it is true only for the first module asked for since the page was
+  last idle. The probe reports the page busy with
+  `import GET <url>` before it replies. The daemon takes no `idle` for the
+  page's last word while one is unanswered.
+- `import.ended` tells it that this request is over. `loaded` says that it
+  brought the code. The page then stays busy until that code has run (see
+  "Code on demand").
 
 - A missing hook, a missing handler, a thrown error or a rejected promise
   is a tool error, never a pass or a fail.
@@ -133,18 +140,33 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 - `hydration`: the document came from a server, and the framework that will
   take over its markup has not done so yet (see "Hydration").
 
-Code a page loads on demand is work too, from when it is asked for until the
-module has run or failed, with the reason `import GET <url>`, so a screen is
-not taken for settled while the code that draws it is on its way. A script
-element shows both ends in the page. An `import()` is syntax that a page
-cannot watch, so its start is the request, which the world sees; its end is
-when importing the same URL again resolves or rejects, since the page's
-module map answers that once the module has run. The daemon says that it
-started with `import.started`. The probe never imports what the page only
-asked to have at hand: for a URL that a `modulepreload` or `preload` link
-names, the end is that link's `load` or `error`, because importing it could
-run code the page never runs. It sends nothing for code it follows already,
-such as a script element's.
+### Code on demand
+
+Code a page loads on demand is work too, from when it is asked for until it
+has run or failed, with the reason `import GET <url>`, so a screen is not
+taken for settled while the code that draws it is on its way. An `import()`
+is syntax that a page cannot watch, so the browser's network events say when
+each request starts and ends, and the daemon passes them on with
+`import.started` and `import.ended`: for each script, style sheet and preload
+a document asks for, but not for what its own HTML named.
+
+Then the code has to run:
+
+- A script element says so itself, with `load` or `error`.
+- For a call to `import()`, the probe imports the same URL again, which
+  resolves or rejects once the module has run, as the page's module map
+  answers it. It does so only once every such request has ended and only if
+  none failed, and never for a URL that a script or link element has had, or
+  that an import map would change. After a failure the browser would ask the server again, and
+  could run code that the page never ran. So nothing is asked for or run
+  that the page did not ask for or run itself.
+- For everything else, such as imports that overlap in Firefox, and after a failure,
+  the probe gives the page two more real frames.
+
+Code that is there and awaits something that nothing pending will bring, such
+as a timer of the virtual clock, does not hold the page for ever: once only that
+is left, the wait ends after thirty real frames, about half a second. Two
+would not do, as a large module can take longer to compile on a busy machine.
 
 An answer can wait for the clock to move (a delay in the world, a service's
 own timer), and settling does not wait for that answer. So neither

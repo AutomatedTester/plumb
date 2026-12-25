@@ -342,7 +342,7 @@
       "enum": ["load", "input", "timer", "clock", "lifecycle", "hydration"]
     },
     "ProbeCommand": {
-      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__spulProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register, mark, navigation.ended and import.started.",
+      "description": "Sent by the daemon to the in-page probe, as the argument of globalThis.__spulProbe.call. The reply is ProbeSnapshot for snapshot, ProbeHitTest for hitTest, ProbeClockState for clock.advance and clock.now, and null for register, mark, navigation.ended, import.started and import.ended.",
       "oneOf": [
         {
           "type": "object",
@@ -396,10 +396,17 @@
           "additionalProperties": false
         },
         {
-          "description": "The browser asked for url, a script that the page may have asked for with import(). The probe reports the page busy until the module has run or failed, unless it follows that script already. Replies null.",
+          "description": "The document asked for url, a script, a style sheet or a preload that its HTML did not name. called: this is a call to import(), as far as the browser can tell. The probe reports the page busy until import.ended, and then until the code has run. See Code on demand in spec/probe.md. Replies null.",
           "type": "object",
-          "required": ["type", "url"],
-          "properties": { "type": { "const": "import.started" }, "url": { "type": "string" } },
+          "required": ["type", "url", "called"],
+          "properties": { "type": { "const": "import.started" }, "url": { "type": "string" }, "called": { "type": "boolean" } },
+          "additionalProperties": false
+        },
+        {
+          "description": "The request that import.started named is over. loaded: it brought the code. Replies null.",
+          "type": "object",
+          "required": ["type", "url", "loaded"],
+          "properties": { "type": { "const": "import.ended" }, "url": { "type": "string" }, "loaded": { "type": "boolean" } },
           "additionalProperties": false
         }
       ]

@@ -22,11 +22,12 @@ var __spulIdle = (() => {
   // src/idle.ts
   var idle_exports = {};
   __export(idle_exports, {
+    AWAIT_FRAMES: () => AWAIT_FRAMES,
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     MOVING_MS: () => MOVING_MS,
-    PRELOAD_FRAMES: () => PRELOAD_FRAMES,
+    RUN_FRAMES: () => RUN_FRAMES,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
     TASK_CHECKS: () => TASK_CHECKS,
@@ -120,6 +121,10 @@ var __spulIdle = (() => {
     /** Whether nothing is pending right now. */
     get idle() {
       return this.#reasons().length === 0;
+    }
+    /** Whether any pending work's reason is one of these. */
+    pending(which) {
+      return this.#reasons().some(which);
     }
     /** Marks work as pending. Call the returned function when it ends. */
     begin(reason) {
@@ -367,148 +372,128 @@ var __spulIdle = (() => {
       }
     });
   }
-  var PRELOAD_FRAMES = 2;
-  var CLASSIC_SCRIPT = /^(text|application)\/(x-)?(java|ecma)script$/i;
+  var RUN_FRAMES = 2;
+  var AWAIT_FRAMES = 30;
+  var IMPORT = "import ";
   function trackCode(win, tracker, later, load) {
     const doc = win.document;
-    const scripts = /* @__PURE__ */ new Map();
-    const preloaded = /* @__PURE__ */ new Set();
-    const seen = /* @__PURE__ */ new WeakSet();
-    let queue = [];
-    let current;
-    let loaded = doc?.readyState === void 0 || doc.readyState === "complete";
-    const asked = /* @__PURE__ */ new Map();
-    const hasFailed = (url, nth) => {
-      const status = win.performance?.getEntriesByName?.(url)[nth - 1]?.responseStatus;
-      return status !== void 0 && (status === 0 || status >= 400);
+    const asked = /* @__PURE__ */ new Set();
+    const again = /* @__PURE__ */ new Set();
+    const named = /* @__PURE__ */ new Set();
+    let inline = false;
+    const ran = /* @__PURE__ */ new WeakSet();
+    const bare = (url) => typeof url === "string" ? url.split("#", 1)[0] : void 0;
+    const elements = (names, url) => {
+      const all = doc?.querySelectorAll?.(names) ?? [];
+      return Array.from(all).filter((e) => bare(e.src ?? e.href) === url);
     };
-    const drop = () => {
-      for (const { end } of queue.splice(0)) end();
+    const isNaming = (e) => e.localName === "script" || e.localName === "link";
+    const name = (element) => {
+      const url = bare(element.src ?? element.href);
+      if (url) named.add(url);
     };
-    const next = () => {
-      if (current !== void 0 || !loaded) return;
-      for (const script of scripts.values()) if (script.module && script.end) return;
-      const module = queue.shift();
-      if (!module) return;
-      const over = () => {
-        current = void 0;
-        module.end();
-        next();
-      };
-      if (hasFailed(module.url, module.nth)) return over();
-      current = module.url;
-      load(module.url).then(over, () => {
-        drop();
-        over();
-      });
+    const isOver = (code) => {
+      if (asked.delete(code)) code.end();
+      if (asked.size === 0) inline = false;
     };
-    if (!loaded) {
-      win.addEventListener(
-        "load",
-        (e) => {
-          if (e?.target !== doc) return;
-          loaded = true;
-          next();
-        },
-        { capture: true }
-      );
-      win.addEventListener("error", () => void (loaded || drop()), { capture: true });
-    }
-    const watchLink = (link) => {
-      const rel = (link.rel ?? "").toLowerCase().split(/\s+/);
-      const sheet = rel.includes("stylesheet") && !rel.includes("alternate");
-      const chunk = rel.includes("modulepreload") || rel.includes("preload") && link.as === "script";
-      if (!link.href || !(sheet || chunk)) return;
-      if (sheet && (link.sheet || link.disabled || !/^(text\/css)?$/i.test(link.type ?? ""))) return;
-      const { href } = link;
-      if (!sheet) {
-        preloaded.add(href);
-        asked.set(href, (asked.get(href) ?? 0) + 1);
+    const isMapped = (url) => Array.from(doc?.querySelectorAll?.("script[type=importmap]") ?? []).some((map) => {
+      try {
+        const { imports, scopes } = JSON.parse(map.textContent ?? "");
+        const maps = [imports, ...Object.values(scopes ?? {})];
+        const names = maps.flatMap((names2) => Object.keys(names2 ?? {}));
+        return names.some((name2) => {
+          if (!/^(\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name2)) return false;
+          const from = new URL(name2, doc?.baseURI).href;
+          return from === url || from.endsWith("/") && url.startsWith(from);
+        });
+      } catch {
+        return false;
       }
-      let done = false;
-      const end = tracker.begin(`${sheet ? "stylesheet" : "import GET"} ${href}`);
-      const over = () => {
-        done = true;
-        end();
-      };
-      const arrived = (frames) => {
-        if (frames === 0) over();
-        else later(() => arrived(frames - 1));
-      };
+    });
+    const after = (frames, then) => {
+      if (frames === 0) then();
+      else later(() => after(frames - 1, then));
+    };
+    const letGo = (code, frames) => {
+      let quiet = 0;
       const look = () => {
-        if (done) return;
-        if (link.isConnected) later(look);
-        else over();
+        if (!asked.has(code)) return;
+        const coming = [...asked].some((other) => !other.there);
+        quiet = coming || tracker.pending((reason) => !reason.startsWith(IMPORT)) ? 0 : quiet + 1;
+        if (quiet >= frames) isOver(code);
+        else later(look);
       };
-      link.addEventListener("load", () => arrived(sheet ? 0 : PRELOAD_FRAMES), { once: true });
-      const failed = () => {
-        preloaded.delete(href);
-        over();
-      };
-      link.addEventListener("error", failed, { once: true });
       later(look);
     };
-    const watchScript = (element) => {
-      const type = element.type ?? "";
-      const module = type.toLowerCase() === "module";
-      if (!element.src || !(module || type === "" || CLASSIC_SCRIPT.test(type))) return;
-      const script = { module, done: false };
-      scripts.set(element.src, script);
-      const over = (failed) => {
-        script.done = true;
-        script.end?.();
-        delete script.end;
-        if (failed && module) drop();
-        next();
-      };
-      element.addEventListener("load", () => over(false), { once: true });
-      element.addEventListener("error", () => over(true), { once: true });
+    const finish = (code) => {
+      if (code.finishing) return;
+      code.finishing = true;
+      const { url } = code;
+      const file = bare(url);
+      if (elements("script", file).some((script) => !ran.has(script))) {
+        letGo(code, AWAIT_FRAMES);
+        return;
+      }
+      elements("script, link", file).forEach(name);
+      const mayRun = code.called && !named.has(file) && !isMapped(url);
+      if (!mayRun || code.broken || again.has(url)) {
+        letGo(code, RUN_FRAMES);
+        return;
+      }
+      again.add(url);
+      const over = () => isOver(code);
+      load(url).then(over, over);
+      letGo(code, AWAIT_FRAMES);
     };
-    const watch = (element) => {
-      if (seen.has(element)) return;
-      seen.add(element);
-      if (element.localName === "link") watchLink(element);
-      else watchScript(element);
+    let settling = false;
+    const settle = () => {
+      if (settling) return;
+      settling = true;
+      after(RUN_FRAMES, () => {
+        settling = false;
+        const all = [...asked];
+        if (all.some((code) => !code.there)) return;
+        for (const code of all) finish(code);
+      });
     };
-    const Observer = win.MutationObserver;
-    if (doc && Observer) {
-      const observer = new Observer((records) => {
-        for (const record of records) {
-          for (let i = 0; i < record.addedNodes.length; i++) {
-            const node = record.addedNodes[i];
-            if (node.localName === "script" || node.localName === "link") {
-              watch(node);
-            } else if (node.firstChild) {
-              node.querySelectorAll?.("script, link").forEach((e) => watch(e));
-            }
+    const heard = (e) => {
+      const script = e?.target;
+      if (!script || !isNaming(script)) return;
+      name(script);
+      if (script.localName !== "script") return;
+      ran.add(script);
+      for (const code of asked) if (code.there && bare(code.url) === bare(script.src)) isOver(code);
+    };
+    doc?.addEventListener?.("load", heard, { capture: true });
+    doc?.addEventListener?.("error", heard, { capture: true });
+    if (doc && win.MutationObserver) {
+      const observer = new win.MutationObserver((changes) => {
+        for (const { addedNodes } of changes) {
+          for (const node of Array.from(addedNodes)) {
+            if (!isNaming(node)) continue;
+            name(node);
+            if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
           }
         }
       });
-      const watched = { childList: true, subtree: true };
-      observer.observe(doc, watched);
-      const element = win.Element?.prototype;
-      const attachShadow = element?.attachShadow;
-      if (element && attachShadow) {
-        element.attachShadow = function(init) {
-          const root = attachShadow.call(this, init);
-          observer.observe(root, watched);
-          return root;
-        };
-      }
+      observer.observe(doc, { childList: true, subtree: true });
     }
-    return (url) => {
-      const script = scripts.get(url);
-      if (script) {
-        if (!script.done) script.end ??= tracker.begin(`import GET ${url}`);
-      } else if (!preloaded.has(url) && current !== url) {
-        const nth = (asked.get(url) ?? 0) + 1;
-        asked.set(url, nth);
-        if (!queue.some((module) => module.url === url)) {
-          queue.push({ url, nth, end: tracker.begin(`import GET ${url}`) });
-          next();
-        }
+    return {
+      started(url, called) {
+        called &&= !(inline && isGecko(win));
+        const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
+        asked.add({ url, called, there: false, broken: false, finishing: false, end });
+        tracker.flush();
+      },
+      ended(url, loaded) {
+        const code = [...asked].find((one) => !one.there && one.url === url);
+        if (!code) return;
+        if (!loaded) for (const other of asked) other.broken = true;
+        code.there = true;
+        const element = elements("script", bare(url));
+        if (element.length > 0 && element.every((script) => ran.has(script))) isOver(code);
+        settle();
       }
-      tracker.flush();
     };
   }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
@@ -694,9 +679,9 @@ var __spulIdle = (() => {
         return running ? ["animation"] : [];
       });
     }
-    const started = trackCode(win, tracker, later, load);
+    const code = trackCode(win, tracker, later, load);
     installInputs(win, tracker, isChild, later, setTimeout);
-    return started;
+    return code;
   }
   function trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame) {
     const timers = /* @__PURE__ */ new Map();
@@ -1049,10 +1034,16 @@ var __spulIdle = (() => {
       setTimer(go, 50);
     };
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
-    const started = installIdle(target, tracker);
+    const code = installIdle(target, tracker);
     const probe = probeGlobal(target);
     probe.handlers["import.started"] = (command) => {
-      started(command.url);
+      const { url, called } = command;
+      code.started(url, called);
+      return null;
+    };
+    probe.handlers["import.ended"] = (command) => {
+      const { url, loaded } = command;
+      code.ended(url, loaded);
       return null;
     };
     if (!inFrame) registerIdleHandlers(probe, tracker);
