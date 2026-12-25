@@ -1,4 +1,5 @@
 @use '@angular/material' as mat;
+@use 'theme-colors';
 
 html {
   // Follows the person's own setting.
@@ -7,8 +8,8 @@ html {
   @include mat.theme(
     (
       color: (
-        primary: mat.$green-palette,
-        tertiary: mat.$orange-palette,
+        primary: theme-colors.$primary-palette,
+        tertiary: theme-colors.$tertiary-palette,
       ),
       typography: (
         plain-family: 'Figtree Variable',

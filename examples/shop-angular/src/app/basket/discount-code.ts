@@ -66,6 +66,10 @@ export function whyRefused(refusal: Refusal, code: string): string {
       align-items: center;
     }
 
+    .applied button {
+      flex-shrink: 0;
+    }
+
     mat-form-field {
       flex: 1;
     }
