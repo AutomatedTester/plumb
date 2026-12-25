@@ -202,7 +202,7 @@ test("a timer says when it was started, as Node.js's own do", async () => {
   assert.equal(typeof first._idleStart, "number");
   // Next.js gives timers that have to run together the same start.
   const second = c.setTimeout(() => {}, 0) as VirtualTimer;
-  second._idleStart = first._idleStart;
+  second._idleStart = first._idleStart!;
   assert.equal(second._idleStart, first._idleStart);
   c.clear(first);
   c.clear(second);
