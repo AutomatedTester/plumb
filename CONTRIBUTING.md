@@ -93,6 +93,11 @@ browser sessions in real Chrome over WebDriver BiDi, and
 `SPUL_BIN=$PWD/target/debug/spul npm run e2e:spul -w e2e` runs the e2e
 suite through it.
 
+CI runs for a pull request against `trunk`. One on top of another waits its
+turn, since GitHub runs only so many jobs at once: it is tested when it is
+retargeted to `trunk` with `trunk` merged in, or when someone runs CI by hand
+on its branch (`gh workflow run ci.yml --ref <branch>`).
+
 CI runs `spul ci` once on Chrome and once on Firefox, both on Linux, each
 split with `--filter` into jobs that run side by side: the Rust tests, the
 skills' scenarios, and everything else. `.github/workflows/ci.yml` lists the
@@ -290,6 +295,8 @@ The WebdriverIO check also needs `npm ci --prefix crates/spul-browser/tests/wdio
 | `crates/spul-diverge` | First divergence |
 | `crates/spul-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
+| `examples/shop` | The end-to-end suite of a small shop that is written in every web framework Spul supports, and what each one has to do |
+| `examples/shop-<stack>`, `examples/shop/stacks/<stack>` | That shop in one framework, and what runs the suite on it |
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/spul-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/spul-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
