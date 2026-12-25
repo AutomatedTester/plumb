@@ -9,6 +9,7 @@ import {
   nextFrame,
   registerIdleHandlers,
   SETTING_OFF_MS,
+  TASK_HOPS,
   type ProbeHandlers,
   type IdleMessage,
 } from "../src/idle.ts";
@@ -1123,4 +1124,111 @@ test("a hidden page waits for no frame or animation of its own", async () => {
   document.hidden = true;
   looks.splice(0).forEach((look) => look());
   assert.equal(t.idle, true);
+});
+
+/** A window whose MessageChannels deliver when told to. */
+function withChannels() {
+  const queue: Array<() => void> = [];
+  class Port {
+    peer!: Port;
+    onmessage?: (e: unknown) => void;
+    readonly #listeners: Array<(e: unknown) => void> = [];
+    addEventListener(_type: string, cb: (e: unknown) => void): void {
+      this.#listeners.push(cb);
+    }
+    postMessage(data: unknown): void {
+      queue.push(() => {
+        // One that is not started, or was sent away, delivers nothing here.
+        if (!this.peer.onmessage) return;
+        for (const cb of [...this.peer.#listeners, this.peer.onmessage]) cb({ data });
+      });
+    }
+  }
+  class Channel {
+    port1 = new Port();
+    port2 = new Port();
+    constructor() {
+      this.port1.peer = this.port2;
+      this.port2.peer = this.port1;
+    }
+  }
+  const w = fakeWindow();
+  w.win["MessageChannel"] = Channel;
+  const looks: Array<() => void> = [];
+  const { setTimeout } = w.win;
+  w.win.setTimeout = (cb, ms) => {
+    if (ms === 500) looks.push(cb);
+    return setTimeout(cb, ms);
+  };
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  return {
+    sent,
+    Channel: w.win["MessageChannel"] as typeof Channel,
+    Native: Channel,
+    /** Delivers the oldest message, or all there are, and lets the page look. */
+    deliver: async () => {
+      queue.shift()?.();
+      await tick();
+    },
+    deliverAll: async () => {
+      while (queue.length > 0) queue.shift()!();
+      await tick();
+    },
+    look: () => looks.splice(0).forEach((cb) => cb()),
+  };
+}
+
+test("a task a page posts itself on a MessageChannel is busy until it has run and posted no other", async () => {
+  const p = withChannels();
+  const { port1, port2 } = new p.Channel();
+  let more = 2;
+  // As React's scheduler does: each task posts the next while work is left.
+  port1.onmessage = () => {
+    if (--more > 0) port2.postMessage(null);
+  };
+  port2.postMessage(null);
+  await tick();
+  assert.deepEqual(p.sent, [{ type: "busy", reasons: ["task"] }]);
+  await p.deliver();
+  assert.equal(p.sent.length, 1, "the first task posted a second");
+  await p.deliverAll();
+  assert.deepEqual(p.sent, [
+    { type: "busy", reasons: ["task"] },
+    { type: "idle", version: 1 },
+  ]);
+});
+
+test("a port whose messages arrive nowhere is let go, and not waited for again", async () => {
+  const p = withChannels();
+  const { port2 } = new p.Channel();
+  port2.postMessage("to a worker");
+  await p.deliverAll();
+  p.look();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["task"] });
+  p.look();
+  await tick();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  port2.postMessage("to a worker");
+  await tick();
+  assert.equal(p.sent.length, 2);
+});
+
+test("a channel that never falls quiet is background work", async () => {
+  const p = withChannels();
+  const { port1, port2 } = new p.Channel();
+  port1.onmessage = () => port2.postMessage(null);
+  port2.postMessage(null);
+  // After each message the probe posts a task of its own, to look again.
+  for (let i = 0; i < 2 * TASK_HOPS; i++) await p.deliver();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+  await p.deliver();
+  assert.deepEqual(p.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a tracked MessageChannel is still the window's own to the page", () => {
+  const p = withChannels();
+  assert.ok(new p.Channel() instanceof p.Channel);
+  assert.ok(new p.Channel() instanceof p.Native);
 });
