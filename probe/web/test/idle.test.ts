@@ -1145,7 +1145,17 @@ function withCode(...fetched: string[]) {
   };
   Object.assign(w.win, { MutationObserver });
   /** Adds an element to the page. */
-  const add = (element: object) => added([{ addedNodes: [element] }]);
+  const add = (element: object) => added([{ addedNodes: [element], removedNodes: [] }]);
+  const remove = (element: object) => added([{ addedNodes: [], removedNodes: [element] }]);
+  const heard = new Map<string, (e: unknown) => void>();
+  Object.assign(w.win.document, {
+    addEventListener: (type: string, cb: (e: unknown) => void) => {
+      const before = heard.get(type);
+      heard.set(type, (e) => (before?.(e), cb(e)));
+    },
+  });
+  const say = (type: string, target: object) => heard.get(type)!({ type, target });
+
   Object.assign(w.win.document, { readyState: "complete" });
   const { t, sent } = tracker();
   const imported: string[] = [];
@@ -1160,7 +1170,7 @@ function withCode(...fetched: string[]) {
       await tick();
     }
   };
-  return { win: w.win, add, fetched, sent, code, imported, runs, frames };
+  return { win: w.win, add, remove, say, fetched, sent, code, imported, runs, frames };
 }
 
 const QUIET = { type: "idle", version: 1 };
@@ -1261,6 +1271,28 @@ test("a chunk that Vite's build preloads is imported again, as it imports it", a
   p.runs.get("/page.js")!();
   await p.frames(1);
   assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("such a chunk waits for the style sheets added with it, as Vite does", async () => {
+  for (const ends of ["load", "error", "removed"]) {
+    const p = withCode();
+    const sheet = { ...viteLink("/page.css"), rel: "stylesheet", as: "" };
+    p.add(viteLink("/page.js"));
+    p.add(sheet);
+    p.code.started("/page.js", false);
+    p.code.ended("/page.js", true);
+    // It can wait for more sheets, that the daemon does not tell of.
+    await p.frames(AWAIT_FRAMES * 2);
+    assert.deepEqual(p.imported, []);
+    assert.notDeepEqual(p.sent.at(-1), QUIET);
+    if (ends === "removed") p.remove(sheet);
+    else p.say(ends, sheet);
+    await p.frames(RUN_FRAMES + 2);
+    // Without its sheet the page never imports it.
+    assert.deepEqual(p.imported, ends === "load" ? ["/page.js"] : [], ends);
+    await p.frames(RUN_FRAMES + 2);
+    if (ends !== "load") assert.deepEqual(p.sent.at(-1), QUIET, ends);
+  }
 });
 
 test("a module that a page only preloads is not imported", async () => {

@@ -627,6 +627,49 @@ async fn a_chunk_vite_preloads_is_waited_for_until_it_has_run() {
 }
 
 #[tokio::test]
+async fn a_chunk_vite_preloads_runs_once_its_style_sheets_are_there() {
+    // And not at all if one never is. No event tells of what a sheet needs.
+    let files: &[_] = &[
+        (
+            "/",
+            page!(
+                "<script type=module>\
+                     const link = (rel, href) => new Promise((done, fail) => {\
+                       const l = document.createElement('link');\
+                       l.rel = rel;\
+                       if (rel !== 'stylesheet') l.as = 'script';\
+                       l.crossOrigin = '';\
+                       l.href = href;\
+                       document.head.appendChild(l);\
+                       if (rel !== 'stylesheet') return done();\
+                       l.addEventListener('load', done);\
+                       l.addEventListener('error', fail);\
+                     });\
+                     const lazy = (js, css) =>\
+                       Promise.all([link('modulepreload', js), link('stylesheet', css)])\
+                         .then(() => import(js));\
+                     let presses = 0;\
+                     go.onclick = () => (presses++ === 0\
+                       ? lazy('/page.js', '/page.css') : lazy('/other.js', '/gone.css?100'))\
+                       .then(() => log.push('shown'), () => log.push('failed'));\
+                   </script>"
+            ),
+        ),
+        ("/page.js", "log.push(getComputedStyle(go).color);"),
+        ("/page.css", "@import '/more.css?700';"),
+        ("/more.css", "button { color: rgb(1, 2, 3) }"),
+        ("/other.js", "log.push('ran');"),
+    ];
+    let Some((browser, _, log)) = pressed("", files).await else {
+        return;
+    };
+    assert_eq!(log, "rgb(1, 2, 3),shown");
+    press(&browser).await;
+    assert_eq!(read(&browser, "log").await, "rgb(1, 2, 3),shown,failed");
+    close(browser).await;
+}
+
+#[tokio::test]
 async fn a_chunk_being_preloaded_is_waited_for() {
     let Some((browser, _, log)) = pressed(
         "",
