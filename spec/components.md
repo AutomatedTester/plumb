@@ -93,11 +93,14 @@ the app builds it:
   `config` with it is a tool error.
 
 Without `bundler`, Spul takes `angular` when the component's package has an
-`angular.json`, else `vite` when the package depends on Vite or has a Vite
-configuration, else `esbuild`. The versions of the bundler and what it
-loads its configuration from are inputs of the node. An import
-the build cannot serve fails the build, naming it, and the mount fails
-with `tool_error`. The node's hash covers the
+`angular.json`, or when its `harness` is `angular` and it does not use Vite.
+A library in an Angular workspace has no `angular.json` of its own: the
+nearest one above the package is used, and finding none is a tool error.
+Else Spul takes `vite` when the package depends on Vite or has a Vite
+configuration, and `esbuild` when it does neither. The versions of the
+bundler and what it loads its configuration from are inputs of the node. An
+import the build cannot serve fails the build, naming it, and the mount
+fails with `tool_error`. The node's hash covers the
 module, the harness, the wrapper, the css, the tests, everything they import and the
 tests' tapes, so an
 unchanged component skips its tests, as any unchanged node does, and a
