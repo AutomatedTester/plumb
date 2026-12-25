@@ -11,6 +11,15 @@
 //! what Chrome tells is put right on its way in (`Told`), and whoever
 //! listens hears what they would have heard without the slip.
 //!
+//! The slip is not Chrome's own but its WebDriver BiDi layer's, chromium-bidi,
+//! which runs inside chromedriver. Chrome holds each request that a redirect
+//! leads to and says so (`Fetch.requestPaused`). Now and then it says so before
+//! it announces that request (`Network.requestWillBeSent`), and chromium-bidi
+//! (seen up to 162) then lets the request go on by itself. Once it keeps such a
+//! request for the client, nothing reaches this proxy that the gate did not let
+//! go on, `caught_redirects` in the timings file stays 0, and the proxy, `Told`
+//! and [`Interceptor::catch`] can go.
+//!
 //! [`Interceptor::catch`]: crate::network::Interceptor::catch
 //!
 //! Requests to this machine take no proxy, and of an `https` request the
