@@ -170,11 +170,13 @@ impl BuildAdapter for Python {
         })
     }
 
-    /// Every project's sources compile: `python -m compileall` over the
+    /// Each project's sources compile: `python -m compileall` over the
     /// `.py` files among its inputs.
-    fn check(&self) -> ToolResult<Vec<RunItem>> {
+    fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let projects = self.projects()?;
         let mut items = Vec::new();
-        for p in self.projects()? {
+        for target in targets {
+            let p = find(&projects, target)?;
             let name = format!("check: python compileall {}", p.name);
             let sources: Vec<PathBuf> = inputs(&p.dir, &p.nested)?
                 .into_iter()

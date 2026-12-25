@@ -102,10 +102,17 @@ impl<'a> Filter<'a> {
         (self.keep.is_empty() || any(&self.keep)) && !any(&self.drop)
     }
 
-    /// Whether the static checks run: they do unless it names what to keep,
-    /// or leaves out `check:`, which their names start with.
+    /// Whether the static checks of the targets it keeps run: they do unless
+    /// it leaves out `check:`, which their names start with.
     fn keeps_checks(&self) -> bool {
-        self.keep.is_empty() && self.keeps(std::iter::once("check:"))
+        !self.drop.iter().any(|t| "check:".contains(t))
+    }
+
+    /// Whether the static checks that are of no one target run: they do
+    /// unless it names what to keep, so that the parts a run is split into
+    /// leave them to the one that is the rest.
+    fn keeps_shared_checks(&self) -> bool {
+        self.keep.is_empty() && self.keeps_checks()
     }
 }
 
@@ -284,14 +291,17 @@ impl Driver {
             }
             None => graph.nodes().flat_map(|n| n.members.clone()).collect(),
         };
-        let targets = match &params.filter {
-            Some(filter) => kept_with_deps(&graph, &targets, filter)?,
-            None => targets,
-        };
         let targets: Vec<String> = targets
             .into_iter()
             .filter(|t| owner.contains_key(t))
             .collect();
+        let targets = match &params.filter {
+            Some(filter) => kept_with_deps(&graph, &targets, filter)?
+                .into_iter()
+                .filter(|t| owner.contains_key(t))
+                .collect(),
+            None => targets,
+        };
         let mut items = Vec::new();
         for (i, adapter) in self.adapters.iter().enumerate() {
             let mine: Vec<String> = targets
@@ -330,7 +340,8 @@ impl Driver {
         let filter = Filter::new(params.filter.as_deref().unwrap_or_default());
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
-        let mut kept = false;
+        // What the filter keeps, by adapter.
+        let mut kept: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         // What each node reports, in dependency order: its remembered
         // items when it is skipped, else the slot its run fills in.
         let mut slots: Vec<Option<Vec<RunItem>>> = Vec::new();
@@ -345,7 +356,11 @@ impl Driver {
             if !filter.keeps(node.members.iter().map(String::as_str)) {
                 continue;
             }
-            kept = true;
+            for member in &node.members {
+                if let Some(owner) = owner.get(member) {
+                    kept.entry(*owner).or_default().push(member.clone());
+                }
+            }
             if params.selection == Selection::Affected {
                 if let Some(last) = results
                     .nodes
@@ -373,10 +388,8 @@ impl Driver {
                 .push((slots.len(), node));
             slots.push(None);
         }
-        if let Some(named) = params.filter.as_ref().filter(|_| !kept) {
-            if !filter.keeps_checks() {
-                return Err(keeps_nothing(named));
-            }
+        if let Some(named) = params.filter.as_ref().filter(|_| kept.is_empty()) {
+            return Err(keeps_nothing(named));
         }
         let mut tested = Vec::new();
         // The nodes whose tests failed in this run, with the first that did.
@@ -496,13 +509,21 @@ impl Driver {
             }
         }
         self.save(&results)?;
-        // Testing everything also runs every static check, and so does
-        // testing everything but what a filter leaves out.
+        // Testing all of a target checks it too.
         if params.selection == Selection::All && filter.keeps_checks() {
-            for adapter in &self.adapters {
-                match adapter.check() {
-                    Ok(found) => items.extend(found),
-                    Err(e) => items.push(tool_error(&format!("check: {}", adapter.name()), &e)),
+            for (index, adapter) in self.adapters.iter().enumerate() {
+                let mut found = Vec::new();
+                if let Some(targets) = kept.get(&index) {
+                    found.push(adapter.check_targets(targets));
+                }
+                if filter.keeps_shared_checks() {
+                    found.push(adapter.check());
+                }
+                for found in found {
+                    match found {
+                        Ok(found) => items.extend(found),
+                        Err(e) => items.push(tool_error(&format!("check: {}", adapter.name()), &e)),
+                    }
                 }
             }
         }
@@ -600,7 +621,7 @@ fn kept_with_deps(graph: &Graph, targets: &[String], filter: &str) -> ToolResult
         .filter(|n| terms.keeps(n.members.iter().map(String::as_str)))
         .map(|n| n.id.as_str())
         .collect();
-    if wanted.is_empty() && !terms.keeps_checks() {
+    if wanted.is_empty() {
         return Err(keeps_nothing(filter));
     }
     // A node comes after all it depends on.

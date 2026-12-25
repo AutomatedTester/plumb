@@ -92,7 +92,7 @@ enum Command {
     Ci {
         /// Build and test only a part, so that several machines can share the work.
         /// Read as `spul test --filter`. A part that only leaves targets
-        /// out, such as `!cargo:`, also runs the static checks.
+        /// out, such as `!cargo:`, also runs the checks of no one target.
         #[arg(long)]
         filter: Option<String>,
         #[command(flatten)]

@@ -136,14 +136,16 @@ impl BuildAdapter for Npm {
     }
 
     /// Each package's `typecheck` script, where it has one.
-    fn check(&self) -> ToolResult<Vec<RunItem>> {
+    fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
         let mut items = Vec::new();
-        for p in self.packages()? {
+        for target in targets {
+            let p = find(&packages, target)?;
             if !p.manifest.scripts.contains_key("typecheck") {
                 continue;
             }
             let name = format!("check: npm typecheck {}", p.name);
-            let out = self.npm(&["run", "typecheck"], &p, None)?;
+            let out = self.npm(&["run", "typecheck"], p, None)?;
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
