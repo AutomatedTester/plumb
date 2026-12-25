@@ -678,6 +678,7 @@ function trackCode(
 
   // Hydration may be waiting for the code, and gives up only without any.
   const other = (reason: string) => !reason.startsWith(IMPORT) && reason !== HYDRATION;
+
   /**
    * Whether the browser has fetched a script since some code came that the
    * daemon has yet to tell of: what the code needs, it may be, and failed.
