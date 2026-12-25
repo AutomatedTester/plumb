@@ -17,8 +17,11 @@ then checks it, with a stand-in for the proxy (`src/outside.ts`).
 The aiohttp service runs in the Python probe's environment,
 `probe/python/.venv` (see `probe/python/README.md`).
 
+It runs on the apps in `samples/` too, which are written with the frameworks
+teams use ([samples/README.md](samples/README.md)).
+
 ```sh
-npm run build -w probe/node
+npm run build -w probe/node -w @spul/sample-express -w @spul/sample-nest
 spul build py:spul-probe
 npm test -w probe/conformance
 ```
