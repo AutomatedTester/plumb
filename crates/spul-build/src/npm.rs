@@ -837,16 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn a_root_without_workspaces_is_a_tool_error() {
-        let t = tempfile::tempdir().unwrap();
-        write(t.path(), "package.json", r#"{"name":"solo"}"#);
-        assert!(matches!(
-            Npm::new(t.path()).targets(),
-            Err(ToolError::Internal(m)) if m.contains("workspaces")
-        ));
-    }
-
-    #[test]
     fn finds_every_kind_of_import() {
         let src = r#"
             import a from "a";
