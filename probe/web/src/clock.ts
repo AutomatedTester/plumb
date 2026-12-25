@@ -20,8 +20,8 @@
 //   fall due every 1000/60 ms from the document's start.
 // - One of those due at most `soon_ms` after it was set is soon: the probe
 //   says when, and the daemon moves the clock there before it takes the page
-//   for settled. What a timer's callback sets has that timer's end, so
-//   a chain of them, or an animation, is soon for `soon_ms` in all.
+//   for settled. What such a timer's callback sets makes a chain with it, in
+//   which timers are soon for a second in all and frames for `soon_ms`.
 // - Web animations and CSS animations and transitions are paused as soon as
 //   the probe sees them running, then moved with the clock. An animation
 //   the page pauses itself is still moved: a known gap.
@@ -66,6 +66,8 @@ export const FRAME_MS = 1000 / 60;
 /** Timers nested deeper than this are clamped to CLAMP_MS, as in HTML. */
 const NESTING_LIMIT = 5;
 const CLAMP_MS = 4;
+/** How long after its first timer was set a chain of soon timers ends. */
+export const CHAIN_MS = 1000;
 /** How long an idle callback may run, in real time, as in browsers. */
 const IDLE_MS = 50;
 /** Browsers run a timer with a longer delay than this at once. */
@@ -117,14 +119,23 @@ export interface ClockWindow {
   SharedWorker?: unknown;
 }
 
+/** Soon timers and frames, each but the first set by one before it. */
+interface Chain {
+  /** When the first was set. */
+  start: number;
+  /** When the first frame in it was asked for, if one was. */
+  frames?: number;
+}
+
 interface Timer {
   id: number;
   due: number;
   seq: number;
   /** HTML's timer nesting level. */
   nesting: number;
-  /** It is soon if it falls due by then. */
-  end: number;
+  chain: Chain;
+  /** Whether it falls due so soon after it was set that it can be soon. */
+  short: boolean;
   /** Set for an interval: its period. */
   period?: number;
   idle: boolean;
@@ -140,7 +151,8 @@ interface Frame {
 
 interface FrameCallback {
   run: (t: number) => void;
-  /** As a timer's. */
+  chain: Chain;
+  /** It is soon if it falls due by then. */
   end: number;
 }
 
@@ -178,8 +190,8 @@ export class VirtualClock {
   #seq = 0;
   /** The nesting level of the timer running now, 0 outside timers. */
   #nesting = 0;
-  /** The end of the timer or frame running now, which what it sets shares. */
-  #end: number | undefined;
+  /** The chain of the timer or frame running now, which what it sets joins. */
+  #chain: Chain | undefined;
   #running = false;
   #advancing = false;
   #kicked = false;
@@ -210,7 +222,10 @@ export class VirtualClock {
     const nesting = this.#nesting + 1;
     const delay = clampDelay(ms, nesting);
     const id = this.#nextId++;
-    const timer: Timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, end: this.#newEnd(), idle, run };
+    // Frames that a timer asks for are no chain with those before it.
+    const chain = { start: this.#chain?.start ?? this.#now };
+    const short = !period && delay <= this.#soonMs;
+    const timer: Timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, chain, short, idle, run };
     if (period) timer.period = delay;
     this.#timers.set(id, timer);
     if (timer.due <= this.#now) this.#kick();
@@ -226,10 +241,6 @@ export class VirtualClock {
     if (timer.due <= this.#now || isSoon(timer)) this.#hooks.changed();
   }
 
-  #newEnd(): number {
-    return this.#end ?? this.#now + this.#soonMs;
-  }
-
   /** Asks for the next animation frame. Returns the request's id. */
   requestFrame(cb: (t: number) => void): number {
     const id = this.#nextId++;
@@ -238,8 +249,9 @@ export class VirtualClock {
       if (this.#start + index * FRAME_MS <= this.#now) index++;
       this.#frame = { index, seq: this.#seq++, callbacks: new Map() };
     }
-    const end = this.#newEnd();
-    this.#frame.callbacks.set(id, { run: cb, end });
+    const { start, frames = this.#now } = this.#chain ?? { start: this.#now };
+    const end = Math.min(frames + this.#soonMs, start + CHAIN_MS);
+    this.#frame.callbacks.set(id, { run: cb, chain: { start, frames }, end });
     if (this.#frameDue(this.#frame) <= end) this.#hooks.changed();
     return id;
   }
@@ -361,7 +373,10 @@ export class VirtualClock {
       timer.due += timer.period;
       timer.seq = this.#seq++;
     }
-    this.#call(timer.nesting, timer.end, timer.run);
+    // Past its end a chain goes on, as an interval's does: one that never
+    // stops is not sought out again. A timer too long to be soon was in none.
+    const chained = timer.short || timer.period !== undefined;
+    this.#call(timer.nesting, chained ? timer.chain : undefined, timer.run);
   }
 
   /**
@@ -382,7 +397,7 @@ export class VirtualClock {
         const cb = callbacks.get(id);
         if (!cb) continue;
         callbacks.delete(id);
-        this.#call(0, cb.end, () => cb.run(t));
+        this.#call(0, cb.chain, () => cb.run(t));
       }
     } finally {
       this.#runningFrame = undefined;
@@ -390,19 +405,19 @@ export class VirtualClock {
   }
 
   /**
-   * Runs a callback at a timer nesting level, with its end. Both hold until
+   * Runs a callback at a timer nesting level, in its chain. Both hold until
    * the next task, as the level does in a browser for the whole task: a
    * timer set from a promise continuation
    * (`await new Promise(r => setTimeout(r, 0))`) is nested too.
    */
-  #call(nesting: number, end: number, run: () => void): void {
+  #call(nesting: number, chain: Chain | undefined, run: () => void): void {
     this.#nesting = nesting;
-    this.#end = end;
+    this.#chain = chain;
     const runs = ++this.#runs;
     this.#hooks.task(() => {
       if (this.#runs !== runs) return;
       this.#nesting = 0;
-      this.#end = undefined;
+      this.#chain = undefined;
     });
     this.#running = true;
     try {
@@ -436,9 +451,9 @@ export class VirtualClock {
   }
 }
 
-/** Whether a timer falls due by its end. An interval is never soon. */
+/** Whether a timer is due soon after it was set, and before its chain ends. */
 function isSoon(timer: Timer): boolean {
-  return timer.period === undefined && timer.due <= timer.end;
+  return timer.short && timer.due <= timer.chain.start + CHAIN_MS;
 }
 
 /** A timer's delay, clamped as HTML clamps nested timers. */
