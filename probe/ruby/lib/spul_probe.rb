@@ -4,7 +4,7 @@
 # Spul puts this directory first on RUBYLIB and adds -rspul_probe to
 # RUBYOPT. See spec/probe.md, "Service probes".
 #
-# The probe uses core Ruby and the socket extension only. A library that
+# The probe uses core Ruby and its socket library only. A library that
 # Ruby ships as a default gem (json, date, uri, timeout, securerandom and
 # most others) must not be required here: that activates the version Ruby
 # came with, and Bundler then refuses a Gemfile.lock that names another.

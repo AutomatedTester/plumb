@@ -22,6 +22,11 @@ class ServiceTest < Minitest::Test
     end
   end
 
+  # Bootsnap takes `require "socket"` for done once the extension is loaded.
+  def test_loads_the_whole_of_the_socket_library
+    assert_equal [true], eval_with_probe("[Socket.respond_to?(:tcp)]")
+  end
+
   def test_starts_without_rubygems
     assert_equal "2000\n", Bundler.with_unbundled_env { FakeDaemon.run("puts Time.now.utc.year", flags: %w[--disable-gems]) { nil } }
   end
