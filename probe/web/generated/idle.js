@@ -259,15 +259,37 @@ var __spulIdle = (() => {
     const doc = win.document;
     const asked = /* @__PURE__ */ new Set();
     const again = /* @__PURE__ */ new Set();
+    const named = /* @__PURE__ */ new Set();
+    let inline = false;
     const ran = /* @__PURE__ */ new WeakSet();
     const bare = (url) => typeof url === "string" ? url.split("#", 1)[0] : void 0;
     const elements = (names, url) => {
       const all = doc?.querySelectorAll?.(names) ?? [];
       return Array.from(all).filter((e) => bare(e.src ?? e.href) === url);
     };
+    const isNaming = (e) => e.localName === "script" || e.localName === "link";
+    const name = (element) => {
+      const url = bare(element.src ?? element.href);
+      if (url) named.add(url);
+    };
     const isOver = (code) => {
       if (asked.delete(code)) code.end();
+      if (asked.size === 0) inline = false;
     };
+    const isMapped = (url) => Array.from(doc?.querySelectorAll?.("script[type=importmap]") ?? []).some((map) => {
+      try {
+        const { imports, scopes } = JSON.parse(map.textContent ?? "");
+        const maps = [imports, ...Object.values(scopes ?? {})];
+        const names = maps.flatMap((names2) => Object.keys(names2 ?? {}));
+        return names.some((name2) => {
+          if (!/^(\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name2)) return false;
+          const from = new URL(name2, doc?.baseURI).href;
+          return from === url || from.endsWith("/") && url.startsWith(from);
+        });
+      } catch {
+        return false;
+      }
+    });
     const after = (frames, then) => {
       if (frames === 0) then();
       else later(() => after(frames - 1, then));
@@ -286,12 +308,14 @@ var __spulIdle = (() => {
     const finish = (code) => {
       if (code.finishing) return;
       code.finishing = true;
-      if (elements("script", code.url).some((script) => !ran.has(script))) {
+      const { url } = code;
+      const file = bare(url);
+      if (elements("script", file).some((script) => !ran.has(script))) {
         letGo(code, AWAIT_FRAMES);
         return;
       }
-      const { url } = code;
-      const mayRun = code.called && elements("script, link", url).length === 0;
+      elements("script, link", file).forEach(name);
+      const mayRun = code.called && !named.has(file) && !isMapped(url);
       if (!mayRun || code.broken || again.has(url)) {
         letGo(code, RUN_FRAMES);
         return;
@@ -314,26 +338,39 @@ var __spulIdle = (() => {
     };
     const heard = (e) => {
       const script = e?.target;
-      if (script?.localName !== "script") return;
+      if (!script || !isNaming(script)) return;
+      name(script);
+      if (script.localName !== "script") return;
       ran.add(script);
-      for (const code of asked) if (code.there && code.url === bare(script.src)) isOver(code);
+      for (const code of asked) if (code.there && bare(code.url) === bare(script.src)) isOver(code);
     };
     doc?.addEventListener?.("load", heard, { capture: true });
     doc?.addEventListener?.("error", heard, { capture: true });
+    if (doc && win.MutationObserver) {
+      const observer = new win.MutationObserver((changes) => {
+        for (const { addedNodes } of changes) {
+          for (const node of Array.from(addedNodes)) {
+            if (!isNaming(node)) continue;
+            name(node);
+            if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
+          }
+        }
+      });
+      observer.observe(doc, { childList: true, subtree: true });
+    }
     return {
       started(url, called) {
-        url = bare(url);
-        const end = tracker.begin(`${IMPORT}GET ${url}`);
+        called &&= !(inline && isGecko(win));
+        const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
         asked.add({ url, called, there: false, broken: false, finishing: false, end });
         tracker.flush();
       },
       ended(url, loaded) {
-        url = bare(url);
         const code = [...asked].find((one) => !one.there && one.url === url);
         if (!code) return;
         if (!loaded) for (const other of asked) other.broken = true;
         code.there = true;
-        const element = elements("script", url);
+        const element = elements("script", bare(url));
         if (element.length > 0 && element.every((script) => ran.has(script))) isOver(code);
         settle();
       }

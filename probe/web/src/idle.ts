@@ -223,6 +223,9 @@ interface IdleWindow {
   top?: unknown;
   closed?: boolean;
   location?: { href: string };
+  MutationObserver?: new (cb: (changes: Array<{ addedNodes: ArrayLike<CodeElement> }>) => void) => {
+    observe: (target: unknown, options: unknown) => void;
+  };
   NavigateEvent?: { prototype: { intercept?: (...options: unknown[]) => void } };
   History?: { prototype: Moves };
   Navigation?: { prototype: Moves };
@@ -238,6 +241,7 @@ interface IdleWindow {
     readyState?: string;
     images?: ArrayLike<{ complete: boolean; src: string; currentSrc?: string; loading?: string }>;
     addEventListener?: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
+    baseURI?: string;
     getAnimations?: () => Array<{
       playState: string;
       effect: { getComputedTiming?: () => { iterations?: number | null } } | null;
@@ -338,6 +342,8 @@ const IMPORT = "import ";
 /** An element that asks for code. */
 interface CodeElement {
   localName?: string;
+  type?: string;
+  textContent?: string | null;
   src?: unknown;
   href?: unknown;
 }
@@ -373,7 +379,9 @@ interface Asked {
  * run. It would fetch what has failed again, though, so that waits until
  * every request is over, and is left when any has failed. It would also run
  * what the page only had fetched, so it is only for what the page called
- * `import()` for. After anything else the page has RUN_FRAMES to go on in.
+ * `import()` for, as far as the browser can tell, and never for the URL of
+ * an element there has been or one an import map would change. After anything
+ * else the page has RUN_FRAMES to go on in.
  *
  * Code can await what no work here brings: a timer of the virtual clock, or
  * nothing at all. So it is let go after AWAIT_FRAMES of nothing else.
@@ -388,6 +396,13 @@ function trackCode(
   const asked = new Set<Asked>();
   /** The URLs imported again. Once is enough: from then on it can only fail. */
   const again = new Set<string>();
+  /** The URLs that scripts and links have had: theirs, not an `import()`'s. */
+  const named = new Set<string>();
+  /**
+   * Whether a script has added an inline module since the last code was over.
+   * Gecko reports what one needs just as it does an `import()`.
+   */
+  let inline = false;
   /** The script elements that have run or failed. */
   const ran = new WeakSet<object>();
 
@@ -398,9 +413,31 @@ function trackCode(
     const all = doc?.querySelectorAll?.(names) ?? [];
     return Array.from(all).filter((e) => bare(e.src ?? e.href) === url);
   };
+  const isNaming = (e: CodeElement) => e.localName === "script" || e.localName === "link";
+  const name = (element: CodeElement) => {
+    const url = bare(element.src ?? element.href);
+    if (url) named.add(url);
+  };
   const isOver = (code: Asked) => {
     if (asked.delete(code)) code.end();
+    if (asked.size === 0) inline = false;
   };
+  /** Whether an import map gives a URL another one. */
+  const isMapped = (url: string) =>
+    Array.from(doc?.querySelectorAll?.("script[type=importmap]") ?? []).some((map) => {
+      try {
+        const { imports, scopes } = JSON.parse((map as CodeElement).textContent ?? "");
+        const maps = [imports, ...Object.values(scopes ?? {})] as object[];
+        const names = maps.flatMap((names) => Object.keys(names ?? {}));
+        return names.some((name) => {
+          if (!/^(\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name)) return false;
+          const from = new URL(name, doc?.baseURI).href;
+          return from === url || (from.endsWith("/") && url.startsWith(from));
+        });
+      } catch {
+        return false;
+      }
+    });
   const after = (frames: number, then: () => void) => {
     if (frames === 0) then();
     else later(() => after(frames - 1, then));
@@ -421,12 +458,14 @@ function trackCode(
   const finish = (code: Asked) => {
     if (code.finishing) return;
     code.finishing = true;
-    if (elements("script", code.url).some((script) => !ran.has(script))) {
+    const { url } = code;
+    const file = bare(url)!;
+    if (elements("script", file).some((script) => !ran.has(script))) {
       letGo(code, AWAIT_FRAMES);
       return;
     }
-    const { url } = code;
-    const mayRun = code.called && elements("script, link", url).length === 0;
+    elements("script, link", file).forEach(name);
+    const mayRun = code.called && !named.has(file) && !isMapped(url);
     if (!mayRun || code.broken || again.has(url)) {
       letGo(code, RUN_FRAMES);
       return;
@@ -454,29 +493,43 @@ function trackCode(
   // not heard, and has the frames that other code has.
   const heard = (e?: unknown) => {
     const script = (e as { target?: CodeElement } | undefined)?.target;
-    if (script?.localName !== "script") return;
+    if (!script || !isNaming(script)) return;
+    name(script);
+    if (script.localName !== "script") return;
     ran.add(script);
-    for (const code of asked) if (code.there && code.url === bare(script.src)) isOver(code);
+    for (const code of asked) if (code.there && bare(code.url) === bare(script.src)) isOver(code);
   };
   doc?.addEventListener?.("load", heard, { capture: true });
   doc?.addEventListener?.("error", heard, { capture: true });
+  // One can be taken out before it loads.
+  if (doc && win.MutationObserver) {
+    const observer = new win.MutationObserver((changes) => {
+      for (const { addedNodes } of changes) {
+        for (const node of Array.from(addedNodes)) {
+          if (!isNaming(node)) continue;
+          name(node);
+          if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
+        }
+      }
+    });
+    observer.observe(doc, { childList: true, subtree: true });
+  }
 
   return {
     started(url, called) {
-      url = bare(url)!;
-      const end = tracker.begin(`${IMPORT}GET ${url}`);
+      called &&= !(inline && isGecko(win));
+      const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
       asked.add({ url, called, there: false, broken: false, finishing: false, end });
       // Said before the daemon has its answer, so it never takes the page for
       // idle in between.
       tracker.flush();
     },
     ended(url, loaded) {
-      url = bare(url)!;
       const code = [...asked].find((one) => !one.there && one.url === url);
       if (!code) return;
       if (!loaded) for (const other of asked) other.broken = true;
       code.there = true;
-      const element = elements("script", url);
+      const element = elements("script", bare(url)!);
       if (element.length > 0 && element.every((script) => ran.has(script))) isOver(code);
       settle();
     },

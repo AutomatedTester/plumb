@@ -66,22 +66,17 @@ fn is_code(params: &Value) -> bool {
 /// Firefox says the same of both. But a module's needs are asked for as it
 /// comes, so what is asked for once all is quiet was called for. The one
 /// exception is the first need of an inline module that a script added, which
-/// runs before all the others in any case.
+/// the probe sees being added.
 fn is_called(params: &Value, quiet: bool) -> bool {
     let request = &params["request"];
-    let header = |name: &str| {
-        let mut headers = request["headers"].as_array().into_iter().flatten();
-        headers.find_map(|h| {
-            let named = h["name"].as_str()?.eq_ignore_ascii_case(name);
-            named.then(|| h["value"]["value"].as_str())?
-        })
-    };
     if request["destination"] != "script" {
         return false;
     }
     match request["initiatorType"].as_str() {
-        None => params["initiator"]["stackTrace"].is_object() && header("origin").is_some(),
-        Some("script") => quiet && header("sec-fetch-mode") != Some("no-cors"),
+        None => {
+            params["initiator"]["stackTrace"].is_object() && header(request, "origin").is_some()
+        }
+        Some("script") => quiet && header(request, "sec-fetch-mode") != Some("no-cors"),
         Some(_) => false,
     }
 }
@@ -102,14 +97,46 @@ fn has_ended(params: &Value) -> bool {
     params["isBlocked"] == true && ended.is_some_and(|at| at > 0.0)
 }
 
-/// Whether a response brought code. A page that answers for one that is not
-/// there, say, is none.
-fn is_loaded(response: &Value) -> bool {
+/// Whether a response brought code of the kind it was asked for. A page that
+/// answers for one that is not there, say, is none.
+fn is_loaded(params: &Value) -> bool {
+    let (request, response) = (&params["request"], &params["response"]);
     let status = response["status"].as_u64().unwrap_or(0);
     let kind = response["mimeType"].as_str().unwrap_or_default();
     let kind = kind.to_ascii_lowercase();
-    let code = ["javascript", "ecmascript", "json", "css", "wasm"];
-    matches!(status, 200..=299 | 304) && code.iter().any(|c| kind.contains(c))
+    let code: &[&str] = match request["destination"].as_str() {
+        Some("style") => &["css"],
+        Some("json") => &["json"],
+        _ => &["javascript", "ecmascript", "wasm"],
+    };
+    matches!(status, 200..=299 | 304)
+        && code.iter().any(|c| kind.contains(c))
+        && !is_refused(params)
+}
+
+/// Whether another origin has not let the page have its answer. Firefox
+/// reports one as if it had come.
+fn is_refused(params: &Value) -> bool {
+    let (request, response) = (&params["request"], &params["response"]);
+    let mode = header(request, "sec-fetch-mode");
+    let Some(origin) = header(request, "origin").filter(|_| mode != Some("no-cors")) else {
+        return false;
+    };
+    let url = response["url"].as_str().unwrap_or_default();
+    let own = url
+        .strip_prefix(origin)
+        .is_some_and(|rest| rest.starts_with('/'));
+    let allowed = header(response, "access-control-allow-origin");
+    !own && !allowed.is_some_and(|to| to == "*" || to == origin)
+}
+
+/// A header of a request or a response.
+fn header<'a>(of: &'a Value, name: &str) -> Option<&'a str> {
+    let mut headers = of["headers"].as_array().into_iter().flatten();
+    headers.find_map(|h| {
+        let named = h["name"].as_str()?.eq_ignore_ascii_case(name);
+        named.then(|| h["value"]["value"].as_str())?
+    })
 }
 
 /// Something to tell a document of the code it asked for.
@@ -259,7 +286,8 @@ impl Pages {
         let params = &event.params;
         if is_idle(event) {
             let realm = params["source"]["realm"].as_str()?;
-            if !self.asked.values().any(|(of, _)| of == realm) {
+            let known = self.realms.values().any(|of| of == realm);
+            if known && !self.asked.values().any(|(of, _)| of == realm) {
                 self.quiet.insert(realm.to_owned());
             }
             return None;
@@ -310,7 +338,7 @@ impl Pages {
             return None;
         }
         let (realm, url) = self.asked.remove(id)?;
-        let loaded = came && is_loaded(response);
+        let loaded = came && is_loaded(params);
         Some(News {
             realm,
             command: json!(ProbeCommand::ImportEnded { url, loaded }),
@@ -393,11 +421,34 @@ mod tests {
     }
 
     #[test]
-    fn code_is_what_came_whole_and_is_no_page() {
-        let of = |status: u64, kind: &str| is_loaded(&json!({"status": status, "mimeType": kind}));
-        assert!(of(200, "text/javascript") && of(304, "application/x-javascript"));
-        assert!(of(200, "text/css") && of(200, "application/json"));
-        assert!(!of(404, "text/javascript") && !of(200, "text/html") && !of(204, ""));
+    fn code_is_what_came_whole_and_is_what_was_asked_for() {
+        let of = |destination: &str, status: u64, kind: &str| {
+            let response = json!({"status": status, "mimeType": kind});
+            is_loaded(&json!({"request": {"destination": destination}, "response": response}))
+        };
+        assert!(of("script", 200, "text/javascript"));
+        assert!(of("script", 304, "application/x-javascript"));
+        assert!(of("style", 200, "text/css") && of("json", 200, "application/json"));
+        assert!(!of("script", 404, "text/javascript") && !of("script", 204, ""));
+        assert!(!of("script", 200, "text/html") && !of("script", 200, "text/css"));
+    }
+
+    #[test]
+    fn an_answer_another_origin_keeps_is_no_code() {
+        let of = |url: &str, allowed: Option<&str>| {
+            let named = |name: &str, value: &str| json!([{"name": name, "value": {"type": "string", "value": value}}]);
+            let allowed = allowed.map(|to| named("Access-Control-Allow-Origin", to));
+            is_loaded(&json!({
+                "request": {"destination": "script", "headers": named("Origin", "http://a.test")},
+                "response": {
+                    "url": url, "status": 200, "mimeType": "text/javascript", "headers": allowed,
+                },
+            }))
+        };
+        assert!(of("http://a.test/x.js", None) && !of("http://a.test.b/x.js", None));
+        assert!(of("http://b.test/x.js", Some("*")));
+        assert!(of("http://b.test/x.js", Some("http://a.test")));
+        assert!(!of("http://b.test/x.js", Some("http://c.test")));
     }
 
     fn event(method: &str, params: Value) -> BidiEvent {
