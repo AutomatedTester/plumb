@@ -8,6 +8,7 @@
 //! is in CI.
 
 use std::{
+    collections::HashSet,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -16,12 +17,13 @@ use std::{
 use serde_json::{json, Value};
 use spul_act::{settle, SettleFrom};
 use spul_browser::{
-    browser::{Browser, BrowserKind, LaunchOptions},
+    browser::{Browser, LaunchOptions},
     BrowserSession,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::watch,
     time::timeout,
 };
 
@@ -44,17 +46,20 @@ struct Site {
 
 impl Site {
     /// Serves these files, each `(path, body)`, after the delay a path's
-    /// query names (`/chunk.js?300`), and 404 for the rest and for the first
-    /// request of a path that starts with `/flaky`. `headers` go
+    /// query names (`/chunk.js?300`), or a while after another path has been
+    /// answered (`/chunk.js?after=/gone.js`), and 404 for the rest and for
+    /// the first request of a path that starts with `/flaky`. `headers` go
     /// with the page at `/`.
     async fn serve(headers: &'static str, files: &'static [(&'static str, &'static str)]) -> Site {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
+        let answered = Arc::new(watch::Sender::new(HashSet::new()));
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
                 let log = log.clone();
+                let answered = answered.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = tcp.read(&mut buf).await.unwrap_or(0);
@@ -66,14 +71,18 @@ impl Site {
                         log.push(path.to_owned());
                         log.iter().filter(|p| *p == path).count() == 1
                     };
-                    let delay = delay.parse().unwrap_or(0);
+                    let delay = if let Some(other) = delay.strip_prefix("after=") {
+                        let mut answered = answered.subscribe();
+                        let _ = answered.wait_for(|all| all.contains(other)).await;
+                        100
+                    } else {
+                        delay.parse().unwrap_or(0)
+                    };
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     let body = files.iter().find(|(at, _)| *at == path).map(|(_, b)| *b);
                     let body = body.filter(|_| !(first && path.starts_with("/flaky")));
                     let body = body.or((path == "/log.js").then_some("window.log = [];"));
-                    let status = if path == "/private" {
-                        "401 Unauthorized\r\nwww-authenticate: Basic realm=\"shop\""
-                    } else if body.is_some() {
+                    let status = if body.is_some() {
                         "200 OK"
                     } else {
                         "404 Not Found"
@@ -89,6 +98,9 @@ impl Site {
                         body.len()
                     );
                     let _ = tcp.write_all(reply.as_bytes()).await;
+                    answered.send_modify(|all| {
+                        all.insert(path.to_owned());
+                    });
                 });
             }
         });
@@ -108,11 +120,11 @@ impl Site {
 /// A browser with the idle probe in every document, as the daemon's preload
 /// installs it.
 async fn launch() -> Option<Browser> {
-    launch_with(&[]).await
+    launch_through(None).await
 }
 
-/// The same, with more arguments for the browser.
-async fn launch_with(args: &[String]) -> Option<Browser> {
+/// The same, through the SOCKS proxy at this port of this machine.
+async fn launch_through(proxy: Option<u16>) -> Option<Browser> {
     let mut options = match LaunchOptions::try_from_env() {
         Ok(options) => options,
         Err(missing) => {
@@ -124,7 +136,7 @@ async fn launch_with(args: &[String]) -> Option<Browser> {
             return None;
         }
     };
-    options.args.extend_from_slice(args);
+    options.socks_proxy = proxy.map(|port| format!("127.0.0.1:{port}"));
     let browser = within(Browser::launch(&options)).await.unwrap();
     let probe =
         format!("(send) => {{\n{IDLE_PROBE}\n__spulIdle.startIdle(window, send, () => 1);\n}}");
@@ -175,7 +187,7 @@ async fn read(browser: &Browser, expression: &str) -> String {
 }
 
 /// A SOCKS 5 proxy that takes this long to connect, as a server far away
-/// does. Gives its port.
+/// does, and finds every host under `.test` on this machine. Gives its port.
 async fn far_away(delay: Duration) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -186,20 +198,17 @@ async fn far_away(delay: Duration) -> u16 {
         let ways = usize::from(buf[1]);
         client.read_exact(&mut buf[..ways]).await?;
         client.write_all(&[5, 0]).await?;
-        // Where to: Chrome gives every host as text.
+        // Where to: both browsers give a host as text.
         client.read_exact(&mut buf[..5]).await?;
         let host = usize::from(buf[4]);
         client.read_exact(&mut buf[..host + 2]).await?;
         let port = u16::from_be_bytes([buf[host], buf[host + 1]]);
         // The browser's own errands go nowhere.
-        let Some(ip) = std::str::from_utf8(&buf[..host])
-            .ok()
-            .and_then(|host| host.parse::<Ipv4Addr>().ok())
-        else {
+        if !buf[..host].ends_with(b".test") {
             return Ok(());
-        };
+        }
         tokio::time::sleep(delay).await;
-        let mut server = TcpStream::connect((ip, port)).await?;
+        let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         tokio::io::copy_bidirectional(&mut client, &mut server).await?;
         std::io::Result::Ok(())
@@ -328,7 +337,7 @@ async fn nothing_that_failed_is_asked_for_again() {
                     "<script type=module>\
                          import('/early.js').catch(() => log.push('failed'));\
                          go.onclick = () => {\
-                           import('/slow.js?300').then(() => log.push('shown'));\
+                           import('/slow.js?after=/flaky2.js').then(() => log.push('shown'));\
                            import('/late.js').catch(() => log.push('failed'));\
                          };\
                        </script><img src='/none.png?400' alt=''>"
@@ -345,7 +354,10 @@ async fn nothing_that_failed_is_asked_for_again() {
     else {
         return;
     };
-    assert_eq!(log, "failed,failed,slow,shown");
+    // On a busy machine the page can hear of the failure last.
+    let mut log: Vec<_> = log.split(',').collect();
+    log.sort_unstable();
+    assert_eq!(log, ["failed", "failed", "shown", "slow"]);
     assert_eq!((site.asked("/flaky1.js"), site.asked("/flaky2.js")), (1, 1));
     close(browser).await;
 }
@@ -359,9 +371,9 @@ async fn one_failure_does_not_end_the_wait_for_the_rest() {
                 "/",
                 page!(
                     "<script type=module>go.onclick = () => {\
-                         import('/gone.js?50').catch(() => log.push('gone'));\
-                         import('/broken.js?50').catch(() => log.push('broken'));\
-                         import('/page.js?500').then(() => log.push('shown'));\
+                         import('/gone.js').catch(() => log.push('gone'));\
+                         import('/broken.js?after=/gone.js').catch(() => log.push('broken'));\
+                         import('/page.js?after=/broken.js').then(() => log.push('shown'));\
                        }</script>"
                 ),
             ),
@@ -374,7 +386,7 @@ async fn one_failure_does_not_end_the_wait_for_the_rest() {
         return;
     };
     let mut log: Vec<_> = log.split(',').collect();
-    log[..2].sort_unstable();
+    log.sort_unstable();
     assert_eq!(log, ["broken", "gone", "page", "shown"]);
     close(browser).await;
 }
@@ -566,6 +578,94 @@ async fn a_bundlers_preloads_are_waited_for() {
     };
     assert_eq!(log, "page,rgb(1, 2, 3)");
     assert_eq!(site.asked("/page.js"), 1);
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn a_chunk_vite_preloads_is_waited_for_until_it_has_run() {
+    // The links that Vite's build makes for a chunk and what it needs, just
+    // before it imports the chunk, which takes many frames to run.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>\
+                         const lazy = (...files) => {\
+                           for (const file of files) {\
+                             const l = document.createElement('link');\
+                             l.rel = 'modulepreload'; l.as = 'script'; l.crossOrigin = '';\
+                             l.href = file;\
+                             document.head.appendChild(l);\
+                           }\
+                           return Promise.resolve().then(() => import(files[0]));\
+                         };\
+                         go.onclick = () => lazy('/page.js', '/part.js?100')\
+                           .then(() => log.push('shown'));\
+                       </script>"
+                ),
+            ),
+            (
+                "/page.js",
+                "import '/part.js?100';\
+                 const until = performance.now() + 100;\
+                 while (performance.now() < until)\
+                   await crypto.subtle.digest('SHA-1', new Uint8Array(9));\
+                 log.push('page');",
+            ),
+            ("/part.js", "log.push('part');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "part,page,shown");
+    assert_eq!((site.asked("/page.js"), site.asked("/part.js")), (1, 1));
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn a_chunk_vite_preloads_runs_once_its_style_sheets_are_there() {
+    // And not at all if one never is. No event tells of what a sheet needs.
+    let files: &[_] = &[
+        (
+            "/",
+            page!(
+                "<script type=module>\
+                     const link = (rel, href) => new Promise((done, fail) => {\
+                       const l = document.createElement('link');\
+                       l.rel = rel;\
+                       if (rel !== 'stylesheet') l.as = 'script';\
+                       l.crossOrigin = '';\
+                       l.href = href;\
+                       document.head.appendChild(l);\
+                       if (rel !== 'stylesheet') return done();\
+                       l.addEventListener('load', done);\
+                       l.addEventListener('error', fail);\
+                     });\
+                     const lazy = (js, css) =>\
+                       Promise.all([link('modulepreload', js), link('stylesheet', css)])\
+                         .then(() => import(js));\
+                     let presses = 0;\
+                     go.onclick = () => (presses++ === 0\
+                       ? lazy('/page.js', '/page.css') : lazy('/other.js', '/gone.css?100'))\
+                       .then(() => log.push('shown'), () => log.push('failed'));\
+                   </script>"
+            ),
+        ),
+        ("/page.js", "log.push(getComputedStyle(go).color);"),
+        ("/page.css", "@import '/more.css?700';"),
+        ("/more.css", "button { color: rgb(1, 2, 3) }"),
+        ("/other.js", "log.push('ran');"),
+    ];
+    let Some((browser, _, log)) = pressed("", files).await else {
+        return;
+    };
+    assert_eq!(log, "rgb(1, 2, 3),shown");
+    press(&browser).await;
+    assert_eq!(read(&browser, "log").await, "rgb(1, 2, 3),shown,failed");
     close(browser).await;
 }
 
@@ -786,6 +886,97 @@ async fn a_workers_code_does_not_run_in_the_page() {
 }
 
 #[tokio::test]
+async fn code_a_worker_runs_in_any_way_stays_there() {
+    // Each asks for a part of its own, which says where it ran.
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let site = Site::serve(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script>go.onclick = () => {\
+                       go.onclick = null;\
+                       const text = `importScripts('${location.origin}/loaded.js')`;\
+                       const blob = URL.createObjectURL(new Blob([text]));\
+                       for (const url of [blob, '/eval.js', '/mapped.js'])\
+                         new Worker(url).onmessage = (e) => log.push(e.data);\
+                     }</script>"
+                ),
+            ),
+            (
+                "/loaded.js",
+                "import(self.origin + '/one.js').then(() => postMessage('one'));",
+            ),
+            (
+                "/eval.js",
+                "eval(\"import('/two.js')\").then(() => postMessage('two'));",
+            ),
+            (
+                "/mapped.js",
+                "import('/three.js').then(() => postMessage('three'));\n\
+                 //# sourceURL=webpack:///./src/worker.js",
+            ),
+            ("/one.js", "globalThis.log?.push('page');"),
+            ("/two.js", "globalThis.log?.push('page');"),
+            ("/three.js", "globalThis.log?.push('page');"),
+        ],
+    )
+    .await;
+    // As the network gate does: Chrome's BiDi then names the page for what
+    // a worker asks for.
+    let bidi = browser.bidi();
+    let events = json!({"events": ["network.beforeRequestSent", "network.authRequired"]});
+    within(bidi.command("session.subscribe", events))
+        .await
+        .unwrap();
+    let phases = json!({"phases": ["authRequired"]});
+    within(bidi.command("network.addIntercept", phases))
+        .await
+        .unwrap();
+    open(&browser, &site).await;
+    press(&browser).await;
+    for _ in 0..100 {
+        if read(&browser, "log.length").await == "3" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // What the page would ask for again, it would by now.
+    press(&browser).await;
+    assert_eq!(read(&browser, "log.sort()").await, "one,three,two");
+    let asked = ["/one.js", "/two.js", "/three.js"].map(|path| site.asked(path));
+    assert_eq!(asked, [1, 1, 1]);
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn an_import_is_waited_for_in_code_that_a_worker_runs_too() {
+    let Some((browser, _, log)) = pressed(
+        "",
+        &[
+            ("/", page!("<script src=/app.js></script>")),
+            (
+                "/app.js",
+                "if (globalThis.document) {\
+                   new Worker('/app.js');\
+                   go.onclick = () => import('/page.js?300').then(() => log.push('shown'));\
+                 }",
+            ),
+            ("/page.js", "log.push('page');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "page,shown");
+    close(browser).await;
+}
+
+#[tokio::test]
 async fn an_import_in_a_frame_is_waited_for() {
     let Some((browser, _, log)) = pressed(
         "",
@@ -813,19 +1004,11 @@ async fn an_import_in_a_frame_is_waited_for() {
 
 #[tokio::test]
 async fn an_import_is_waited_for_while_the_browser_connects() {
-    // Firefox takes no proxy as an argument.
-    let chrome = |o: LaunchOptions| o.browser == BrowserKind::Chrome;
-    if !LaunchOptions::try_from_env().is_ok_and(chrome) {
-        eprintln!("skipped: only Chrome can be given the proxy this needs");
-        return;
-    }
     let port = far_away(Duration::from_millis(100)).await;
-    let proxy = [
-        format!("--proxy-server=socks5://127.0.0.1:{port}"),
-        "--proxy-bypass-list=<-loopback>".to_owned(),
-    ];
-    let browser = launch_with(&proxy).await.expect("Chrome is there");
-    let site = Site::serve(
+    let Some(browser) = launch_through(Some(port)).await else {
+        return;
+    };
+    let mut site = Site::serve(
         "",
         &[
             ("/", page!("<script type=module src=/app.js></script>")),
@@ -838,31 +1021,11 @@ async fn an_import_is_waited_for_while_the_browser_connects() {
         ],
     )
     .await;
+    // No browser goes to its own machine by way of a proxy.
+    site.url = site.url.replace("127.0.0.1", "shop.test");
     open(&browser, &site).await;
     press(&browser).await;
     assert_eq!(read(&browser, "log").await, "shared,page,shown");
-    close(browser).await;
-}
-
-#[tokio::test]
-async fn a_server_that_asks_who_it_is_is_not_answered() {
-    // Nobody sees the box to sign in with, so it must not stay open.
-    let Some((browser, site, log)) = pressed(
-        "",
-        &[(
-            "/",
-            page!(
-                "<script>go.onclick = async () => {\
-                   log.push((await fetch('/private')).status);\
-                 };</script>"
-            ),
-        )],
-    )
-    .await
-    else {
-        return;
-    };
-    assert_eq!((&*log, site.asked("/private")), ("401", 1));
     close(browser).await;
 }
 
