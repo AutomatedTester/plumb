@@ -892,7 +892,11 @@
     },
     "BuildRunParams": {
       "type": "object",
-      "properties": { "targets": { "type": "array", "items": { "type": "string" } }, "max_bytes": { "type": "integer", "minimum": 1 } },
+      "properties": {
+        "targets": { "type": "array", "items": { "type": "string" } },
+        "filter": { "type": "string", "description": "Builds only the targets it keeps, of targets or of all, and everything they depend on. Read as test.run's: terms with commas between them, which an id contains, or must not where a term starts with !." },
+        "max_bytes": { "type": "integer", "minimum": 1 }
+      },
       "additionalProperties": false
     },
     "TestRunParams": {
