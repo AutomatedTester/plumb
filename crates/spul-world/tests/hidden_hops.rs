@@ -198,8 +198,10 @@ async fn services(world: &World, port: u16) -> Arc<ServiceGate> {
     Arc::new(services.unwrap())
 }
 
+const SERVED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nserved";
+
 /// A server that answers one request, and what that was.
-async fn server() -> (u16, tokio::task::JoinHandle<String>) {
+async fn server(answer: &'static str) -> (u16, tokio::task::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let served = tokio::spawn(async move {
@@ -219,7 +221,6 @@ async fn server() -> (u16, tokio::task::JoinHandle<String>) {
                 break;
             }
         }
-        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nserved";
         stream.write_all(answer.as_bytes()).await.unwrap();
         heard
     });
@@ -416,6 +417,25 @@ impl Catching {
     }
 }
 
+/// `/moved` leads to `/new`, and that to `/gone`, to which the browser takes
+/// no answer.
+fn chained() -> World {
+    let mut world = world("gated");
+    let fixtures = world.fixtures.as_mut().unwrap();
+    for (name, url, response) in [
+        (
+            "new",
+            "http://app.test/new",
+            json!({"status": 302, "headers": {"location": "/gone"}}),
+        ),
+        ("gone", "http://app.test/gone", json!({"status": 410})),
+    ] {
+        let fixture = json!({"match": {"url": url}, "response": response});
+        fixtures.insert(name.into(), serde_json::from_value(fixture).unwrap());
+    }
+    world
+}
+
 const AS_USUAL: [&str; 4] = [
     "beforeRequestSent 0 http://app.test/moved null",
     "responseCompleted 0 http://app.test/moved 302",
@@ -476,6 +496,25 @@ async fn an_answer_the_page_may_not_read_fails_as_the_browser_says() {
     assert_eq!(within(c.gate.stop()).await.tool_errors, [""; 0]);
 }
 
+/// It lets the page have what it cannot read (`fetch` with `mode: "no-cors"`),
+/// and then says nothing.
+#[tokio::test]
+async fn an_answer_the_page_only_gets_unread_ends_the_request_too() {
+    let mut c = Catching::new(world("gated"), None).await;
+    c.answered("GET", "http://app.test/moved").await;
+    let origin = "Origin: http://other.test\r\n";
+    c.asked("GET", "http://app.test/new", origin, "").await;
+    let ended = async {
+        loop {
+            let BidiEvent { method, params } = c.told.recv().await.unwrap();
+            if method == "network.responseCompleted" && params["redirectCount"] == 1 {
+                return params["response"]["status"].clone();
+            }
+        }
+    };
+    assert_eq!(within(ended).await, 200);
+}
+
 /// Nothing says what led to a request that no redirect names: it does not
 /// reach the network.
 #[tokio::test]
@@ -485,6 +524,41 @@ async fn a_request_that_no_redirect_leads_to_goes_nowhere() {
     assert_eq!(c.asked("GET", "http://app.test/", "", "").await, "");
     assert_eq!(c.asked("POST", "http://app.test/new", "", "").await, "");
     assert_eq!(c.gate.caught(), [""; 0]);
+    c.browser.caught_up().await;
+    assert_eq!(c.gate.escaped(), [""; 0]);
+}
+
+/// When the browser says that a redirect led to it, the run cannot tell.
+#[tokio::test]
+async fn a_stopped_request_that_a_redirect_led_to_is_a_tool_error() {
+    let mut c = Catching::new(world("gated"), None).await;
+    c.browser.asks("GET", "http://app.test/moved");
+    c.browser.caught_up().await;
+    c.browser
+        .fails(0, "http://app.test/moved", "net::ERR_ABORTED");
+    c.browser.caught_up().await;
+    assert_eq!(c.asked("GET", "http://app.test/new", "", "").await, "");
+    c.browser
+        .fails(1, "http://app.test/new", "net::ERR_EMPTY_RESPONSE");
+    c.browser.caught_up().await;
+    let expected =
+        "GET http://app.test/new did not pass the gate, so Spul stopped it (a browser gap)";
+    assert_eq!(c.gate.escaped(), [expected]);
+}
+
+/// The page left after the redirect, and never asked for what it leads to.
+#[tokio::test]
+async fn a_redirect_that_nothing_followed_is_no_escape() {
+    let mut c = Catching::new(world("gated"), None).await;
+    c.answered("GET", "http://app.test/moved").await;
+    c.browser.redirected("GET", "http://app.test/new", "/new");
+    c.browser.caught_up().await;
+    assert_eq!(c.gate.escaped(), [""; 0]);
+    c.browser
+        .fails(1, "http://app.test/new", "net::ERR_ABORTED");
+    c.browser.caught_up().await;
+    assert_eq!(c.gate.escaped(), [""; 0]);
+    assert_eq!(within(c.gate.stop()).await.tool_errors, [""; 0]);
 }
 
 /// What the gate lets by passes through, and is not counted.
@@ -493,7 +567,7 @@ async fn a_request_to_a_pass_through_host_passes() {
     let mut open = world("gated");
     open.pass_through = Some(vec!["127.0.0.1:*".into()]);
     let c = Catching::new(open, None).await;
-    let (port, served) = server().await;
+    let (port, served) = server(SERVED).await;
     let url = format!("http://127.0.0.1:{port}/a?b=1");
     let answer = c.asked("POST", &url, "X-Mine: 1\r\n", "sent").await;
     assert!(answer.ends_with("\r\n\r\nserved"), "{answer}");
@@ -505,10 +579,23 @@ async fn a_request_to_a_pass_through_host_passes() {
     assert_eq!(c.gate.caught(), [""; 0]);
 }
 
+/// A 304 says how long the answer is that the browser kept, and brings none.
+#[tokio::test]
+async fn an_answer_without_its_body_passes() {
+    let mut open = world("gated");
+    open.pass_through = Some(vec!["127.0.0.1:*".into()]);
+    let c = Catching::new(open, None).await;
+    let kept = "HTTP/1.1 304 Not Modified\r\nContent-Length: 6\r\nConnection: close\r\n\r\n";
+    let (port, _served) = server(kept).await;
+    let url = format!("http://127.0.0.1:{port}/");
+    let answer = c.asked("GET", &url, "", "").await;
+    assert!(answer.starts_with("HTTP/1.1 304 "), "{answer}");
+}
+
 /// A 307 sends the body again, and the service has to get it.
 #[tokio::test]
 async fn a_caught_request_to_a_service_brings_its_body() {
-    let (port, served) = server().await;
+    let (port, served) = server(SERVED).await;
     let mut world = world("gated");
     let moved = json!({
         "match": {"url": "http://app.test/moved"},
@@ -527,24 +614,22 @@ async fn a_caught_request_to_a_service_brings_its_body() {
     assert!(!served.contains("accept-encoding"), "{served}");
 }
 
+/// It mostly does not, and then the page can still leave.
+#[tokio::test]
+async fn a_page_that_leaves_after_a_caught_redirect_is_no_tool_error() {
+    let mut c = Catching::new(chained(), None).await;
+    c.answered("GET", "http://app.test/moved").await;
+    c.asked("GET", "http://app.test/new", "", "").await;
+    c.browser.follows(2, "GET", "http://app.test/gone");
+    c.browser.caught_up().await;
+    assert_eq!(c.gate.escaped(), [""; 0]);
+}
+
 /// Chrome can mix up the request after a caught one with it: it gives it the
 /// same count, holds it and then takes no answer to it.
 #[tokio::test]
 async fn a_request_the_browser_mixes_up_is_a_tool_error() {
-    let mut world = world("gated");
-    let fixtures = world.fixtures.as_mut().unwrap();
-    for (name, url, response) in [
-        (
-            "new",
-            "http://app.test/new",
-            json!({"status": 302, "headers": {"location": "/gone"}}),
-        ),
-        ("gone", "http://app.test/gone", json!({"status": 410})),
-    ] {
-        let fixture = json!({"match": {"url": url}, "response": response});
-        fixtures.insert(name.into(), serde_json::from_value(fixture).unwrap());
-    }
-    let mut c = Catching::new(world, None).await;
+    let mut c = Catching::new(chained(), None).await;
     c.answered("GET", "http://app.test/moved").await;
     let answer = c.asked("GET", "http://app.test/new", "", "").await;
     assert!(answer.starts_with("HTTP/1.1 302 "), "{answer}");

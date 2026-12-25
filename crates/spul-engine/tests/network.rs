@@ -899,13 +899,14 @@ async function load() {
         + &answer(
             "moved",
             "http://app.test/moved",
-            "status = 302, headers = { location = \"http://new.test/a/../b\", \
+            "status = 302, headers = { location = \"http://new.test/a/../b{1}\", \
              access-control-allow-origin = \"*\" }",
         )
         + &answer(
             "new",
-            "http://new.test/b",
+            "http://new.test/b*",
             "headers = { access-control-allow-origin = \"*\", \
+             cache-control = \"max-age=3600\", \
              content-type = \"text/plain; charset=utf-8\" }, body = \"ok\"",
         );
     let repo = repo(&world);
@@ -939,8 +940,15 @@ async function load() {
     let each = [
         json!(["request", 0, "http://app.test/moved", null, null, null]),
         json!(["response", 0, "http://app.test/moved", 302, "", "moved"]),
-        json!(["request", 1, "http://new.test/b", null, null, null]),
-        json!(["response", 1, "http://new.test/b", 200, "text/plain", "new"]),
+        json!(["request", 1, "http://new.test/b%7B1%7D", null, null, null]),
+        json!([
+            "response",
+            1,
+            "http://new.test/b%7B1%7D",
+            200,
+            "text/plain",
+            "new"
+        ]),
     ];
     let all: Vec<Value> = each.iter().cycle().take(8 * each.len()).cloned().collect();
     assert_eq!(told, all);
