@@ -127,7 +127,7 @@ class HttpTest < Minitest::Test
     script = <<~RUBY
       require "net/http"
       server = TCPServer.new("127.0.0.1", 0)
-      Thread.new { server.accept.close }
+      Thread.new { server.accept.tap { |client| client.gets("\\r\\n\\r\\n") }.close }
       begin
         Net::HTTP.start("127.0.0.1", server.addr[1], max_retries: 0) { |http| http.get("/x") }
       rescue EOFError
