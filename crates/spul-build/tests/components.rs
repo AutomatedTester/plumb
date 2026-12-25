@@ -915,3 +915,211 @@ fn a_wrapper_beside_a_harness_of_the_projects_is_refused() {
     let e = Components::new(t.path()).targets().unwrap_err().to_string();
     assert!(e.contains("cannot have a wrapper"), "{e}");
 }
+
+/// A repository with the product card of `framework`, from `tests/samples`, as `[components.card]` with `wrapper`.
+fn card(framework: &str, module: &str, wrapper: Option<&str>) -> tempfile::TempDir {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let t = tempfile::tempdir().unwrap();
+    let shop = t.path().join("shop");
+    copy_dir(&here.join("tests/samples").join(framework), &shop);
+    let export = module
+        .ends_with(".tsx")
+        .then_some("export = \"ProductCard\"\n");
+    let wrapper = wrapper.map(|w| format!("wrapper = \"shop/src/test/{w}\"\n"));
+    write(
+        t.path(),
+        "spul.toml",
+        &format!(
+            "[world]\nclock = {{ mode = \"real\" }}\n[components.card]\n\
+             module = \"shop/src/{module}\"\nharness = \"{framework}\"\n\
+             css = [\"shop/src/index.css\"]\n{}{}",
+            export.unwrap_or_default(),
+            wrapper.unwrap_or_default(),
+        ),
+    );
+    write(
+        t.path(),
+        "shop/package.json",
+        r#"{"name": "shop", "type": "module", "dependencies": {"react": "19", "react-dom": "19",
+            "vue": "3", "svelte": "5"}, "devDependencies": {"vite": "8", "@vitejs/plugin-react": "6",
+            "@vitejs/plugin-vue": "6", "@sveltejs/vite-plugin-svelte": "7"}}"#,
+    );
+    let ours = here.join("../../node_modules");
+    let packages = [
+        "vite",
+        "react",
+        "react-dom",
+        "vue",
+        "svelte",
+        "@vitejs",
+        "@sveltejs",
+    ];
+    fs::create_dir_all(shop.join("node_modules")).unwrap();
+    for package in packages {
+        let installed = ours.join(package).canonicalize();
+        let installed = installed.expect("run npm ci at the repository root");
+        make_link(installed, shop.join("node_modules").join(package)).unwrap();
+    }
+    t
+}
+
+const CARD: &str = "component:card";
+
+fn build_card(r: &Path) -> (ItemOutcome, String) {
+    let item = Components::new(r).build(&[CARD.to_string()]).unwrap();
+    let why = item[0].reason.clone().unwrap_or_default();
+    (item[0].outcome, why)
+}
+
+fn card_hash(r: &Path) -> String {
+    let graph = driver(r).graph().unwrap();
+    graph.node_of(CARD).unwrap().hash.clone()
+}
+
+#[test]
+fn a_page_is_built_by_the_projects_own_vite() {
+    for (framework, module, wrapper, base) in [
+        ("react", "ProductCard.tsx", "Providers.tsx", "/shop"),
+        ("vue", "ProductCard.vue", "plugins.ts", ""),
+        ("svelte", "ProductCard.svelte", "Providers.svelte", ""),
+    ] {
+        let t = card(framework, module, Some(wrapper));
+        let built = build_card(t.path());
+        assert_eq!(built, (ItemOutcome::Pass, String::new()), "{framework}");
+        let dir = page_dir(t.path(), "card");
+        let page = Page::read(&dir).unwrap();
+        let read = |url: &str| {
+            let served = page
+                .lookup(url)
+                .unwrap_or_else(|| panic!("{url}: {page:?}"));
+            fs::read_to_string(dir.join(&served.file)).unwrap()
+        };
+        // What the project keeps at its root, and the code it bundles, are
+        // served under its own base.
+        assert!(read(&format!("{base}/logo.svg")).contains("teal"));
+        let under = format!("{base}/__spul/components/card/");
+        let scripts = page.files.iter().filter(|(url, served)| {
+            url.starts_with(&under) && served.content_type.starts_with("text/javascript")
+        });
+        let code: String = scripts.map(|(url, _)| read(url)).collect();
+        assert!(code.contains("Sam's shop"), "its `define`: {framework}");
+        assert!(!code.contains("process.env.NODE_ENV"), "{framework}");
+        // The declared stylesheet loads with the page, before the
+        // component's own.
+        let html = read("/__spul/components/card");
+        let link = html.split("href=\"").nth(1).unwrap();
+        assert!(read(link.split('"').next().unwrap()).contains("--gone"));
+    }
+}
+
+#[test]
+fn with_vite_the_hash_moves_with_what_the_component_reaches() {
+    let t = card("react", "ProductCard.tsx", Some("Providers.tsx"));
+    let r = t.path();
+    let mut last = card_hash(r);
+    assert_eq!(build_card(r).0, ItemOutcome::Pass);
+    assert_eq!(last, card_hash(r), "building changes nothing");
+    write(r, "shop/src/Other.tsx", "export {};\n");
+    assert_eq!(last, card_hash(r), "nothing imports it");
+    for (file, text) in [
+        ("shop/src/money.ts", "export const money = String;\n"),
+        ("shop/src/ProductCard.module.css", ".price {}\n"),
+        ("shop/src/test/Providers.tsx", "export default 1;\n"),
+        ("shop/public/logo.svg", "<svg/>"),
+        ("shop/.env.production", "VITE_API=/api\n"),
+        ("shop/package-lock.json", "{}"),
+        ("shop/vite.config.ts", "export default {};\n"),
+    ] {
+        write(r, file, text);
+        let now = card_hash(r);
+        assert_ne!(last, now, "{file}");
+        last = now;
+    }
+}
+
+#[test]
+fn with_vite_what_does_not_build_is_the_projects_failure_and_named() {
+    let t = card("vue", "ProductCard.vue", None);
+    let r = t.path();
+    write(r, "shop/src/money.ts", "export const money = (;\n");
+    let (outcome, why) = build_card(r);
+    assert_eq!(outcome, ItemOutcome::Fail);
+    assert!(why.contains("shop/src/money.ts"), "{why}");
+    write(
+        r,
+        "shop/src/money.ts",
+        "import 'no-such-package';\nexport const money = String;\n",
+    );
+    let (outcome, why) = build_card(r);
+    assert_eq!(outcome, ItemOutcome::Fail);
+    assert!(why.contains("no-such-package"), "{why}");
+    write(
+        r,
+        "shop/vite.config.ts",
+        "throw new Error('no config today');\n",
+    );
+    let (outcome, why) = build_card(r);
+    assert_eq!(outcome, ItemOutcome::Fail);
+    assert!(why.contains("no config today"), "{why}");
+}
+
+/// A package that is a library, with a page of its own beside it.
+#[test]
+fn with_vite_a_librarys_own_build_does_not_get_in_the_way() {
+    let t = card("react", "ProductCard.tsx", Some("Providers.tsx"));
+    let r = t.path();
+    let config = r.join("shop/vite.config.ts");
+    let library = "build: {\n    lib: { entry: \"src/index.ts\", formats: [\"cjs\", \"iife\"], name: \"shop\" },\n    \
+                   outDir: \"build\", copyPublicDir: false, cssCodeSplit: false,\n    \
+                   rollupOptions: { external: [\"react\"], input: \"index.html\", output: { entryFileNames: \"shop.js\" } },\n  },\n  plugins";
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("plugins", library)).unwrap();
+    let other = r.join("shop/component.config.ts");
+    fs::rename(&config, &other).unwrap();
+    let toml = fs::read_to_string(r.join("spul.toml")).unwrap();
+    let named = format!("{toml}config = \"shop/component.config.ts\"\n");
+    write(r, "spul.toml", &named);
+    assert_eq!(build_card(r), (ItemOutcome::Pass, String::new()));
+    assert!(!r.join("shop/build").exists());
+    let dir = page_dir(r, "card");
+    let page = Page::read(&dir).unwrap();
+    for served in page.files.values() {
+        let text = fs::read_to_string(dir.join(&served.file)).unwrap();
+        assert!(!text.contains("from\"react\"") && !text.contains("require(\"react"));
+    }
+}
+
+#[test]
+fn a_vite_that_is_not_installed_is_a_tool_error() {
+    let t = card("react", "ProductCard.tsx", None);
+    fs::remove_dir_all(t.path().join("shop/node_modules")).unwrap();
+    card_hash(t.path());
+    let e = Components::new(t.path())
+        .build(&[CARD.to_string()])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("installed"), "{e}");
+}
+
+#[test]
+fn with_esbuild_a_page_uses_spuls_harness_and_a_wrapper() {
+    let t = card("react", "ProductCard.tsx", Some("Providers.tsx"));
+    let r = t.path();
+    with_esbuild(r);
+    // esbuild takes nothing from outside the repository.
+    fs::remove_dir_all(r.join("shop/node_modules")).unwrap();
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
+    for package in ["react", "react-dom", "scheduler"] {
+        copy_dir(&ours.join(package), &r.join("node_modules").join(package));
+    }
+    let toml = fs::read_to_string(r.join("spul.toml")).unwrap();
+    write(r, "spul.toml", &format!("{toml}bundler = \"esbuild\"\n"));
+    assert_eq!(build_card(r), (ItemOutcome::Pass, String::new()));
+    write(
+        r,
+        "spul.toml",
+        &format!("{toml}bundler = \"esbuild\"\nconfig = \"shop/vite.config.ts\"\n"),
+    );
+    let e = Components::new(r).targets().unwrap_err().to_string();
+    assert!(e.contains("esbuild reads no configuration"), "{e}");
+}
