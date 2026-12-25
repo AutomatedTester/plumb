@@ -29,6 +29,7 @@ pub mod npm;
 mod projects;
 pub mod python;
 pub mod rerun;
+pub mod ruby;
 pub mod services;
 pub mod timing;
 pub mod world;
