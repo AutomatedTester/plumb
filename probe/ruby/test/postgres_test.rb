@@ -64,7 +64,7 @@ class PostgresTest < Minitest::Test
     bodies = peer.messages.filter_map { |m| m["body"] }
     assert(bodies.all? { |b| b["kind"] == "query" && b["database"] == "postgres" && b["duration_ms"] >= 0 })
     ended = peer.messages.reverse.find { |m| m["items"]&.any? { |i| i["id"] == "end" } }
-    assert_equal 1, ended["items"].size, "no query is work any more"
+    assert_equal ["end"], ended["items"].map { |i| i["id"] }, "no query is work any more"
     [out, bodies.map { |b| b.values_at("statement", "rows") }]
   end
 
