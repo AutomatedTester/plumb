@@ -116,7 +116,7 @@ pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
             return TOOL_ERROR;
         }
     };
-    let (mut entries, mut drifted) = (0, 0);
+    let (mut entries, mut drifted, mut locked) = (0, 0, 0);
     for (path, tape) in &tapes {
         entries += tape.entries.len();
         match drift::replay(browser.clone(), browser.context(), tape).await {
@@ -132,7 +132,9 @@ pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
                         );
                     }
                 }
-                drifted += found.len();
+                let keys = found.iter().filter(|d| d.needs_key()).count();
+                locked += keys;
+                drifted += found.len() - keys;
             }
             Err(e) => {
                 eprintln!("spul: checking {}: {e}", shown(root, path));
@@ -143,7 +145,7 @@ pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     println!(
-        "{}, {}, {drifted} drifted, {left_out} not sent again",
+        "{}, {}, {drifted} drifted, {left_out} not sent again, {locked} needing a key",
         plural(tapes.len(), "tape", "tapes"),
         plural(entries, "request", "requests")
     );
