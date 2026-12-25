@@ -162,9 +162,15 @@ response = {{ json = {{ id = 7 }} }}
         let sent = call(&daemon, Method::HttpSend, send).await;
         call(&daemon, Method::SessionEnd, json!({"session": session})).await;
         let run = new["run"].as_str().unwrap();
-        let run = Store::open(timelines.clone()).unwrap().run_info(run).unwrap();
+        let run = Store::open(timelines.clone())
+            .unwrap()
+            .run_info(run)
+            .unwrap();
         outcomes.push((sent["body"].clone(), run.outcome));
     }
     assert_eq!(outcomes[0], (json!({"id": 7}), RunOutcome::Pass));
-    assert_eq!(outcomes[1], (json!("Errno::ECONNREFUSED"), RunOutcome::Fail));
+    assert_eq!(
+        outcomes[1],
+        (json!("Errno::ECONNREFUSED"), RunOutcome::Fail)
+    );
 }

@@ -30,7 +30,7 @@ pub enum SettleFrom {
 }
 
 /// What the app reported while it settled.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settled {
     /// The tree version the probe reported with its idle signal.
     pub version: u64,
@@ -46,6 +46,21 @@ pub struct Settled {
     /// `(api, detail)`, for the caller to record (see
     /// [`record_escapes`](crate::record_escapes)).
     pub escaped: Vec<(String, Option<String>)>,
+    /// When the page's next soon timer falls due, a `Date.now` value: see
+    /// [`Soon`](crate::Soon).
+    pub soon_due_ms: Option<f64>,
+}
+
+impl Settled {
+    /// Takes in how the app settled again, after the clock moved. The marks
+    /// counted stay those of the input.
+    pub(crate) fn follow(&mut self, next: Settled) {
+        self.version = next.version;
+        self.logs.extend(next.logs);
+        self.navigated |= next.navigated;
+        self.escaped.extend(next.escaped);
+        self.soon_due_ms = next.soon_due_ms;
+    }
 }
 
 /// Reads probe messages until the app is idle. If it is still busy at the
@@ -139,13 +154,17 @@ async fn settle_with(
                 }
                 pending = reasons;
             }
-            ProbeMessage::Idle { version, .. } if marks_left == 0 => {
+            ProbeMessage::Idle {
+                version,
+                soon_due_ms,
+            } if marks_left == 0 => {
                 return Ok(Settled {
                     version,
                     logs,
                     navigated,
                     marked_by,
                     escaped: Vec::new(),
+                    soon_due_ms,
                 });
             }
             ProbeMessage::Idle { .. } => pending.clear(),
@@ -439,7 +458,10 @@ mod tests {
                 framework: "solid".into(),
                 detail: None,
             },
-            ProbeMessage::Idle { version: 2 },
+            ProbeMessage::Idle {
+                version: 2,
+                soon_due_ms: None,
+            },
         ]);
         let t = crate::fake::FakeTimeline::default();
         let s = settle_recording(&p, SettleFrom::Load, SHORT, &t).await;

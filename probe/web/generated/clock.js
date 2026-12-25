@@ -67,6 +67,7 @@ var __spulClock = (() => {
     return probeGlobal(win).clock ??= {
       virtual: false,
       reasons: () => [],
+      soonDue: () => void 0,
       changed: () => {
       },
       mark: () => {
@@ -87,6 +88,7 @@ var __spulClock = (() => {
   var VirtualClock = class {
     #start;
     #hooks;
+    #soonMs;
     #now;
     #timers = /* @__PURE__ */ new Map();
     #frame;
@@ -94,6 +96,8 @@ var __spulClock = (() => {
     #seq = 0;
     /** The nesting level of the timer running now, 0 outside timers. */
     #nesting = 0;
+    /** The end of the timer or frame running now, which what it sets shares. */
+    #end;
     #running = false;
     #advancing = false;
     #kicked = false;
@@ -101,7 +105,8 @@ var __spulClock = (() => {
     #runs = 0;
     /** The frame whose callbacks are running, so they can cancel each other. */
     #runningFrame;
-    constructor(nowMs, hooks) {
+    constructor(nowMs, hooks, soonMs = 0) {
+      this.#soonMs = soonMs;
       this.#start = nowMs;
       this.#now = nowMs;
       this.#hooks = hooks;
@@ -119,10 +124,11 @@ var __spulClock = (() => {
       const nesting = this.#nesting + 1;
       const delay = clampDelay(ms, nesting);
       const id = this.#nextId++;
-      const timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, idle, run };
+      const timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, end: this.#newEnd(), idle, run };
       if (period) timer.period = delay;
       this.#timers.set(id, timer);
       if (timer.due <= this.#now) this.#kick();
+      else if (isSoon(timer)) this.#hooks.changed();
       return id;
     }
     /** Clears a timer or interval (`idle` for an idle callback). */
@@ -130,7 +136,10 @@ var __spulClock = (() => {
       const timer = this.#timers.get(Number(id));
       if (!timer || timer.idle !== idle) return;
       this.#timers.delete(timer.id);
-      if (timer.due <= this.#now) this.#hooks.changed();
+      if (timer.due <= this.#now || isSoon(timer)) this.#hooks.changed();
+    }
+    #newEnd() {
+      return this.#end ?? this.#now + this.#soonMs;
     }
     /** Asks for the next animation frame. Returns the request's id. */
     requestFrame(cb) {
@@ -140,20 +149,41 @@ var __spulClock = (() => {
         if (this.#start + index * FRAME_MS <= this.#now) index++;
         this.#frame = { index, seq: this.#seq++, callbacks: /* @__PURE__ */ new Map() };
       }
-      this.#frame.callbacks.set(id, cb);
+      const end = this.#newEnd();
+      this.#frame.callbacks.set(id, { run: cb, end });
+      if (this.#frameDue(this.#frame) <= end) this.#hooks.changed();
       return id;
     }
     cancelFrame(id) {
       this.#runningFrame?.delete(Number(id));
       const frame = this.#frame;
       if (!frame) return;
+      const cb = frame.callbacks.get(Number(id));
+      if (!cb) return;
       frame.callbacks.delete(Number(id));
       if (frame.callbacks.size === 0) this.#frame = void 0;
+      if (this.#frameDue(frame) <= cb.end) this.#hooks.changed();
+    }
+    #frameDue(frame) {
+      return this.#start + frame.index * FRAME_MS;
     }
     /** `timer` while a timer due now waits or runs, or an advance runs. */
     reasons() {
       const due = this.#running || this.#advancing || [...this.#timers.values()].some((t) => t.due <= this.#now);
       return due ? [TIMER] : [];
+    }
+    /** When the earliest soon timer or frame falls due, if any waits. */
+    soonDue() {
+      let first = Infinity;
+      for (const t of this.#timers.values()) {
+        if (t.due > this.#now && t.due < first && isSoon(t)) first = t.due;
+      }
+      const frame = this.#frame;
+      if (frame) {
+        const due = this.#frameDue(frame);
+        if (due < first && [...frame.callbacks.values()].some((cb) => due <= cb.end)) first = due;
+      }
+      return first === Infinity ? void 0 : first;
     }
     /** The clock as `clock.now` reports it; `fired` is what the command ran. */
     state(fired = 0) {
@@ -217,7 +247,7 @@ var __spulClock = (() => {
         if (!first || t.due < first.due || t.due === first.due && t.seq < first.seq) first = t;
       }
       const frame = this.#frame;
-      const frameDue = frame ? this.#start + frame.index * FRAME_MS : Infinity;
+      const frameDue = frame ? this.#frameDue(frame) : Infinity;
       if (frame && (!first || frameDue < first.due || frameDue === first.due && frame.seq < first.seq)) {
         return { due: frameDue, run: () => this.#runFrame(frame) };
       }
@@ -233,7 +263,7 @@ var __spulClock = (() => {
         timer.due += timer.period;
         timer.seq = this.#seq++;
       }
-      this.#call(timer.nesting, timer.run);
+      this.#call(timer.nesting, timer.end, timer.run);
     }
     /**
      * Runs a frame's callbacks in the order they were asked for, a task
@@ -253,23 +283,26 @@ var __spulClock = (() => {
           const cb = callbacks.get(id);
           if (!cb) continue;
           callbacks.delete(id);
-          this.#call(0, () => cb(t));
+          this.#call(0, cb.end, () => cb.run(t));
         }
       } finally {
         this.#runningFrame = void 0;
       }
     }
     /**
-     * Runs a callback at a timer nesting level. The level holds until the
-     * next task, as a browser's does for the whole task: a timer set from a
-     * promise continuation (`await new Promise(r => setTimeout(r, 0))`) is
-     * nested too.
+     * Runs a callback at a timer nesting level, with its end. Both hold until
+     * the next task, as the level does in a browser for the whole task: a
+     * timer set from a promise continuation
+     * (`await new Promise(r => setTimeout(r, 0))`) is nested too.
      */
-    #call(nesting, run) {
+    #call(nesting, end, run) {
       this.#nesting = nesting;
+      this.#end = end;
       const runs = ++this.#runs;
       this.#hooks.task(() => {
-        if (this.#runs === runs) this.#nesting = 0;
+        if (this.#runs !== runs) return;
+        this.#nesting = 0;
+        this.#end = void 0;
       });
       this.#running = true;
       try {
@@ -301,6 +334,9 @@ var __spulClock = (() => {
       });
     }
   };
+  function isSoon(timer) {
+    return timer.period === void 0 && timer.due <= timer.end;
+  }
   function clampDelay(ms, nesting) {
     let delay = Math.trunc(Number(ms));
     if (!(delay > 0) || delay > MAX_DELAY_MS) delay = 0;
@@ -361,8 +397,9 @@ var __spulClock = (() => {
       mark: (reason) => link.mark(reason),
       settled: () => link.settled(),
       moved: animations
-    });
+    }, config.soon_ms);
     link.virtual = true;
+    link.soonDue = () => clock.soonDue();
     link.reasons = () => {
       animations();
       return clock.reasons();

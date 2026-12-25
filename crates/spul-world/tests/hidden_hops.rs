@@ -275,6 +275,7 @@ async fn a_hidden_hop_to_a_service_reached_the_network() {
         root: std::env::temp_dir(),
         services: BTreeMap::from([("shop".into(), service)]),
         code: None,
+        outside: None,
         now_ms: Some(0.0),
     };
     let services = ServiceGate::start(services, Arc::new(|_: Step| {})).await;

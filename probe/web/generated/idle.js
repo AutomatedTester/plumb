@@ -77,6 +77,7 @@ var __spulIdle = (() => {
     return probeGlobal(win).clock ??= {
       virtual: false,
       reasons: () => [],
+      soonDue: () => void 0,
       changed: () => {
       },
       mark: () => {
@@ -89,6 +90,7 @@ var __spulIdle = (() => {
   // src/idle.ts
   var INPUT = "input";
   var LOAD = "load";
+  var ONLY_LOADING = JSON.stringify([LOAD]);
   var TIMER_HORIZON_MS = 5e3;
   var IdleTracker = class {
     #send;
@@ -96,6 +98,7 @@ var __spulIdle = (() => {
     #defer;
     #work = /* @__PURE__ */ new Map();
     #checks = [];
+    #soon = [];
     #nextId = 1;
     #scheduled = false;
     /** Where the page has set off for, and what ends each wait. */
@@ -178,6 +181,10 @@ var __spulIdle = (() => {
     addCheck(check) {
       this.#checks.push(check);
     }
+    /** Adds a source of when a soon timer falls due, read on every check. */
+    addSoon(due) {
+      this.#soon.push(due);
+    }
     /** Re-checks soon, for sources that cannot say when they change. */
     recheck() {
       this.#schedule();
@@ -204,11 +211,14 @@ var __spulIdle = (() => {
     }
     #evaluate() {
       const reasons = this.#reasons();
-      const key = reasons.length > 0 ? JSON.stringify(reasons) : "idle";
+      const state = reasons.length > 0 ? JSON.stringify(reasons) : "idle";
+      const due = state === ONLY_LOADING ? Infinity : Math.min(...this.#soon.map((s) => s() ?? Infinity));
+      const soon = due === Infinity ? {} : { soon_due_ms: due };
+      const key = due === Infinity ? state : `${state} ${due}`;
       if (key === this.#last) return;
       this.#last = key;
       this.#send(
-        reasons.length > 0 ? { type: "busy", reasons } : { type: "idle", version: this.#version() }
+        reasons.length > 0 ? { type: "busy", reasons, ...soon } : { type: "idle", version: this.#version(), ...soon }
       );
     }
   };
@@ -372,14 +382,16 @@ var __spulIdle = (() => {
   }
   function frameState(data) {
     if (typeof data !== "object" || data === null) return void 0;
-    const reasons = data["spulFrame"];
-    return Array.isArray(reasons) && reasons.every((r) => typeof r === "string") ? reasons : void 0;
+    const { spulFrame: reasons, soon_due_ms: due } = data;
+    if (!Array.isArray(reasons) || !reasons.every((r) => typeof r === "string")) return void 0;
+    return { reasons, due: typeof due === "number" ? due : void 0 };
   }
   function frameSender(top) {
     return (m) => {
       const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
+      const soon = m.soon_due_ms === void 0 ? {} : { soon_due_ms: m.soon_due_ms };
       top.postMessage(
-        mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
+        mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [], ...soon },
         "*"
       );
     };
@@ -388,12 +400,16 @@ var __spulIdle = (() => {
     const frames = /* @__PURE__ */ new Map();
     tracker.addCheck(() => {
       const reasons = [];
-      for (const [frame, pending] of frames) {
+      for (const [frame, state] of frames) {
         if (frame.closed) frames.delete(frame);
-        else reasons.push(...pending.map((r) => `frame ${r}`));
+        else reasons.push(...state.reasons.map((r) => `frame ${r}`));
       }
       if (reasons.length > 0) later(() => tracker.recheck());
       return reasons;
+    });
+    tracker.addSoon(() => {
+      const due = [...frames.values()].flatMap((state) => state.due ?? []);
+      return due.length > 0 ? Math.min(...due) : void 0;
     });
     win.addEventListener(
       "message",
@@ -403,7 +419,7 @@ var __spulIdle = (() => {
         const fromFrame = typeof source === "object" && source !== null && source !== win;
         if (isForwardedInput(event?.data)) {
           event?.stopImmediatePropagation?.();
-          if (fromFrame) frames.set(source, [INPUT]);
+          if (fromFrame) frames.set(source, { reasons: [INPUT] });
           tracker.input();
           return;
         }
@@ -411,7 +427,7 @@ var __spulIdle = (() => {
         if (state === void 0) return;
         event?.stopImmediatePropagation?.();
         if (!fromFrame) return;
-        if (state.length > 0) frames.set(source, state);
+        if (state.reasons.length > 0 || state.due !== void 0) frames.set(source, state);
         else frames.delete(source);
         tracker.recheck();
       },
@@ -421,10 +437,10 @@ var __spulIdle = (() => {
       "load",
       (e) => {
         const frame = e?.target?.contentWindow;
-        const pending = frame ? frames.get(frame) : void 0;
-        if (!frame || !pending) return;
-        const left = pending.includes("navigation") ? [] : pending.filter((r) => r !== LOAD);
-        if (left.length > 0) frames.set(frame, left);
+        const state = frame ? frames.get(frame) : void 0;
+        if (!frame || !state) return;
+        const left = state.reasons.includes("navigation") ? { reasons: [] } : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
+        if (left.reasons.length > 0 || left.due !== void 0) frames.set(frame, left);
         else frames.delete(frame);
         tracker.recheck();
       },
@@ -458,6 +474,7 @@ var __spulIdle = (() => {
     clock.settled = isChild ? () => tracker.flush() : () => {
     };
     tracker.addCheck(() => clock.reasons());
+    tracker.addSoon(() => clock.soonDue());
     const virtual = clock.virtual;
     const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {

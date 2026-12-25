@@ -18,6 +18,10 @@
 //   were set), one task each so the microtasks a callback queues run before
 //   the next, with the clock at the callback's due time. Animation frames
 //   fall due every 1000/60 ms from the document's start.
+// - One of those due at most `soon_ms` after it was set is soon: the probe
+//   says when, and the daemon moves the clock there before it takes the page
+//   for settled. What a timer's callback sets has that timer's end, so
+//   a chain of them, or an animation, is soon for `soon_ms` in all.
 // - Web animations and CSS animations and transitions are paused as soon as
 //   the probe sees them running, then moved with the clock. An animation
 //   the page pauses itself is still moved: a known gap.
@@ -36,6 +40,8 @@ export interface ClockConfig {
   now_ms: number;
   /** The seed for random numbers, a u32. */
   seed: number;
+  /** How soon after it was set a timer must fall due to be soon. Without it none is. */
+  soon_ms?: number;
 }
 
 /** The reply to `clock.advance` and `clock.now`: `ProbeClockState`. */
@@ -117,6 +123,8 @@ interface Timer {
   seq: number;
   /** HTML's timer nesting level. */
   nesting: number;
+  /** It is soon if it falls due by then. */
+  end: number;
   /** Set for an interval: its period. */
   period?: number;
   idle: boolean;
@@ -127,7 +135,13 @@ interface Frame {
   /** Frames since the document's start: the frame is due at start + index * FRAME_MS. */
   index: number;
   seq: number;
-  callbacks: Map<number, (t: number) => void>;
+  callbacks: Map<number, FrameCallback>;
+}
+
+interface FrameCallback {
+  run: (t: number) => void;
+  /** As a timer's. */
+  end: number;
 }
 
 /** What the clock calls back into: the page's error reporting and the idle probe. */
@@ -156,6 +170,7 @@ export interface ClockHooks {
 export class VirtualClock {
   readonly #start: number;
   readonly #hooks: ClockHooks;
+  readonly #soonMs: number;
   #now: number;
   readonly #timers = new Map<number, Timer>();
   #frame: Frame | undefined;
@@ -163,15 +178,18 @@ export class VirtualClock {
   #seq = 0;
   /** The nesting level of the timer running now, 0 outside timers. */
   #nesting = 0;
+  /** The end of the timer or frame running now, which what it sets shares. */
+  #end: number | undefined;
   #running = false;
   #advancing = false;
   #kicked = false;
   /** Bumped by each timer run, so a stale nesting reset does nothing. */
   #runs = 0;
   /** The frame whose callbacks are running, so they can cancel each other. */
-  #runningFrame: Map<number, (t: number) => void> | undefined;
+  #runningFrame: Map<number, FrameCallback> | undefined;
 
-  constructor(nowMs: number, hooks: ClockHooks) {
+  constructor(nowMs: number, hooks: ClockHooks, soonMs = 0) {
+    this.#soonMs = soonMs;
     this.#start = nowMs;
     this.#now = nowMs;
     this.#hooks = hooks;
@@ -192,10 +210,11 @@ export class VirtualClock {
     const nesting = this.#nesting + 1;
     const delay = clampDelay(ms, nesting);
     const id = this.#nextId++;
-    const timer: Timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, idle, run };
+    const timer: Timer = { id, due: this.#now + delay, seq: this.#seq++, nesting, end: this.#newEnd(), idle, run };
     if (period) timer.period = delay;
     this.#timers.set(id, timer);
     if (timer.due <= this.#now) this.#kick();
+    else if (isSoon(timer)) this.#hooks.changed();
     return id;
   }
 
@@ -204,7 +223,11 @@ export class VirtualClock {
     const timer = this.#timers.get(Number(id));
     if (!timer || timer.idle !== idle) return;
     this.#timers.delete(timer.id);
-    if (timer.due <= this.#now) this.#hooks.changed();
+    if (timer.due <= this.#now || isSoon(timer)) this.#hooks.changed();
+  }
+
+  #newEnd(): number {
+    return this.#end ?? this.#now + this.#soonMs;
   }
 
   /** Asks for the next animation frame. Returns the request's id. */
@@ -215,7 +238,9 @@ export class VirtualClock {
       if (this.#start + index * FRAME_MS <= this.#now) index++;
       this.#frame = { index, seq: this.#seq++, callbacks: new Map() };
     }
-    this.#frame.callbacks.set(id, cb);
+    const end = this.#newEnd();
+    this.#frame.callbacks.set(id, { run: cb, end });
+    if (this.#frameDue(this.#frame) <= end) this.#hooks.changed();
     return id;
   }
 
@@ -223,14 +248,35 @@ export class VirtualClock {
     this.#runningFrame?.delete(Number(id));
     const frame = this.#frame;
     if (!frame) return;
+    const cb = frame.callbacks.get(Number(id));
+    if (!cb) return;
     frame.callbacks.delete(Number(id));
     if (frame.callbacks.size === 0) this.#frame = undefined;
+    if (this.#frameDue(frame) <= cb.end) this.#hooks.changed();
+  }
+
+  #frameDue(frame: Frame): number {
+    return this.#start + frame.index * FRAME_MS;
   }
 
   /** `timer` while a timer due now waits or runs, or an advance runs. */
   reasons(): string[] {
     const due = this.#running || this.#advancing || [...this.#timers.values()].some((t) => t.due <= this.#now);
     return due ? [TIMER] : [];
+  }
+
+  /** When the earliest soon timer or frame falls due, if any waits. */
+  soonDue(): number | undefined {
+    let first = Infinity;
+    for (const t of this.#timers.values()) {
+      if (t.due > this.#now && t.due < first && isSoon(t)) first = t.due;
+    }
+    const frame = this.#frame;
+    if (frame) {
+      const due = this.#frameDue(frame);
+      if (due < first && [...frame.callbacks.values()].some((cb) => due <= cb.end)) first = due;
+    }
+    return first === Infinity ? undefined : first;
   }
 
   /** The clock as `clock.now` reports it; `fired` is what the command ran. */
@@ -298,7 +344,7 @@ export class VirtualClock {
       if (!first || t.due < first.due || (t.due === first.due && t.seq < first.seq)) first = t;
     }
     const frame = this.#frame;
-    const frameDue = frame ? this.#start + frame.index * FRAME_MS : Infinity;
+    const frameDue = frame ? this.#frameDue(frame) : Infinity;
     if (frame && (!first || frameDue < first.due || (frameDue === first.due && frame.seq < first.seq))) {
       return { due: frameDue, run: () => this.#runFrame(frame) };
     }
@@ -315,7 +361,7 @@ export class VirtualClock {
       timer.due += timer.period;
       timer.seq = this.#seq++;
     }
-    this.#call(timer.nesting, timer.run);
+    this.#call(timer.nesting, timer.end, timer.run);
   }
 
   /**
@@ -336,7 +382,7 @@ export class VirtualClock {
         const cb = callbacks.get(id);
         if (!cb) continue;
         callbacks.delete(id);
-        this.#call(0, () => cb(t));
+        this.#call(0, cb.end, () => cb.run(t));
       }
     } finally {
       this.#runningFrame = undefined;
@@ -344,16 +390,19 @@ export class VirtualClock {
   }
 
   /**
-   * Runs a callback at a timer nesting level. The level holds until the
-   * next task, as a browser's does for the whole task: a timer set from a
-   * promise continuation (`await new Promise(r => setTimeout(r, 0))`) is
-   * nested too.
+   * Runs a callback at a timer nesting level, with its end. Both hold until
+   * the next task, as the level does in a browser for the whole task: a
+   * timer set from a promise continuation
+   * (`await new Promise(r => setTimeout(r, 0))`) is nested too.
    */
-  #call(nesting: number, run: () => void): void {
+  #call(nesting: number, end: number, run: () => void): void {
     this.#nesting = nesting;
+    this.#end = end;
     const runs = ++this.#runs;
     this.#hooks.task(() => {
-      if (this.#runs === runs) this.#nesting = 0;
+      if (this.#runs !== runs) return;
+      this.#nesting = 0;
+      this.#end = undefined;
     });
     this.#running = true;
     try {
@@ -385,6 +434,11 @@ export class VirtualClock {
       this.#hooks.changed();
     });
   }
+}
+
+/** Whether a timer falls due by its end. An interval is never soon. */
+function isSoon(timer: Timer): boolean {
+  return timer.period === undefined && timer.due <= timer.end;
 }
 
 /** A timer's delay, clamped as HTML clamps nested timers. */
@@ -467,8 +521,9 @@ export function installClockOn(
     mark: (reason) => link.mark(reason),
     settled: () => link.settled(),
     moved: animations,
-  });
+  }, config.soon_ms);
   link.virtual = true;
+  link.soonDue = () => clock.soonDue();
   link.reasons = () => {
     animations();
     return clock.reasons();
