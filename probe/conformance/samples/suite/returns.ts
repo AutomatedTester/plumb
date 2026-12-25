@@ -55,6 +55,7 @@ export function returnsSuite(stack: string): void {
     assert.equal((await booked(session, "request")).length, 1);
     assert.deepEqual((await ask(session, "GET", "/returns/1")).body, created.body);
     assert.deepEqual((await ask(session, "GET", "/returns?order=1001")).body, { returns: [created.body] });
+    assert.deepEqual((await ask(session, "GET", "/returns")).body, { returns: [created.body] });
     assert.deepEqual((await ask(session, "GET", "/returns?order=1002")).body, { returns: [] });
   });
 
@@ -64,7 +65,8 @@ export function returnsSuite(stack: string): void {
     const insert = events.find((e) => /^INSERT INTO "?returns"?/i.test((e.body as { statement?: string }).statement ?? ""));
     assert.ok(insert, "the insert is recorded");
     const label = events.find((e) => (e.body as { url?: string }).url === LABELS);
-    assert.equal(label?.origin?.trace_id, insert.origin?.trace_id);
+    assert.ok(label?.origin?.trace_id, "the call to the carrier is in a trace");
+    assert.equal(insert.origin?.trace_id, label.origin.trace_id);
   });
 
   test(`${stack}: an order has one return under way`, async (session) => {
@@ -91,23 +93,41 @@ export function returnsSuite(stack: string): void {
 
   test(`${stack}: a return that is not valid is refused, and the carrier hears nothing`, async (session) => {
     const refused = await ask(session, "POST", "/returns", { ...asked, reason: "bored", items: [] });
-    assert.ok(refused.status === 400 || refused.status === 422, String(refused.status));
+    assert.equal(refused.status, 400);
     const said = JSON.stringify(refused.body);
     for (const field of ["reason", "items"]) assert.ok(said.includes(field), said);
-    assert.equal((await ask(session, "GET", "/returns/1")).status, 404);
+    for (const wrong of [{ order: 3_000_000_000 }, { gift: true }, { items: [{ sku: "MUG\0", quantity: 1 }] }]) {
+      assert.equal((await ask(session, "POST", "/returns", { ...asked, ...wrong })).status, 400, JSON.stringify(wrong));
+    }
     await session.history.never({ stream: "network", url: LABELS });
   });
 
+  test(`${stack}: a return that does not exist is not found`, async (session) => {
+    for (const id of ["1", "0", "99999999999"]) assert.equal((await ask(session, "GET", `/returns/${id}`)).status, 404, id);
+    assert.equal((await ask(session, "GET", "/returns/seven")).status, 400);
+    assert.equal((await ask(session, "GET", "/returns?order=99999999999")).status, 400);
+    assert.equal((await ask(session, "POST", "/returns/1/received")).status, 404);
+  });
+
   test(`${stack}: a return stands while the carrier is down`, async (session) => {
-    const reply = await session.send(service, { method: "POST", path: "/returns", body: asked });
-    // It asks the carrier again after a time that only the clock brings.
-    assert.equal(reply.outcome, "pending");
-    await session.caller.call("clock.advance", { session: session.id, ms: 60_000 });
+    // It asks the carrier again after a time that only the clock brings, so
+    // what it answers is on the timeline.
+    const answer = async (path: string, body?: unknown): Promise<number | undefined> => {
+      const reply = await session.send(service, { method: "POST", path, ...(body === undefined ? {} : { body }) });
+      assert.equal(reply.outcome, "pending");
+      await session.caller.call("clock.advance", { session: session.id, ms: 60_000 });
+      const { events } = await session.timeline({ streams: ["service"], from_seq: reply.seq });
+      const answered = events.map((e) => e.body as { phase?: string; path?: string; status?: number });
+      return answered.find((b) => b.phase === "answered" && b.path === path)?.status;
+    };
+    assert.equal(await answer("/returns", asked), 201);
     const { body } = await ask(session, "GET", "/returns/1");
     assert.deepEqual([body.status, body.label_url], ["label_pending", null]);
+    assert.equal((await ask(session, "POST", "/returns/1/received")).status, 409);
+    assert.equal(await answer("/returns/1/label"), 502);
     assert.deepEqual(
       (await booked(session, "response")).map((b) => b.status),
-      [503, 503, 503],
+      Array(6).fill(503),
     );
   });
 }
