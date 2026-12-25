@@ -2,6 +2,7 @@
 //! the contract's messages over a real WebSocket.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -807,4 +808,38 @@ async fn a_cancelled_job_is_waited_for_no_more() {
     send(&mut web, job_step("cart", "cancelled", "3")).await;
     jobs(&hub, &mut events, &mut [&mut web]).await;
     assert_eq!(hub.next_due("s1"), Some(START + 600_000.0));
+}
+
+#[tokio::test]
+async fn a_job_is_recorded_queued_before_the_worker_that_was_quicker_started_it() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+    // The job is on its queue: a moment later the web process says so.
+    send(&mut web, job_work(&["1"], true)).await;
+    assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    send(&mut worker, job_step("cart", "finished", "1")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    let mut phases = Vec::new();
+    while phases.len() < 3 {
+        if let HubEvent::Record { body, .. } = events.recv().await.unwrap() {
+            phases.push(serde_json::to_value(body).unwrap()["phase"].clone());
+        }
+    }
+    assert_eq!(phases, ["queued", "started", "finished"]);
+
+    // A web process that goes on listing it holds up no later start, and one
+    // that never says it queued a job holds its start up only for a while.
+    let asked = std::time::Instant::now();
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    jobs(&hub, &mut events, &mut [&mut worker]).await;
+    assert!(asked.elapsed() < Duration::from_millis(500));
+    send(&mut web, job_work(&["1", "2"], true)).await;
+    jobs(&hub, &mut events, &mut [&mut web]).await;
+    send(&mut worker, job_step("cart", "started", "2")).await;
+    jobs(&hub, &mut events, &mut [&mut worker]).await;
+    assert!(hub.busy("s1").iter().all(|(_, w)| w.id != "mail 2"));
 }

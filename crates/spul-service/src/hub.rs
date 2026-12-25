@@ -43,6 +43,8 @@ use crate::token::TokenKey;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the probes have to answer a command, together.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a job's start waits for the record that it was queued.
+const QUEUED_FIRST: Duration = Duration::from_secs(1);
 /// The largest message a probe may send.
 pub const MAX_MESSAGE: usize = 1 << 20;
 
@@ -163,6 +165,8 @@ struct Steps {
     ahead: bool,
     /// Whether it has ever started or been cancelled.
     taken: bool,
+    /// The processes that said it waits, and have yet to say it was queued.
+    announced: BTreeSet<u64>,
 }
 
 /// A job queued.
@@ -223,6 +227,13 @@ impl Steps {
     }
 }
 
+/// The jobs among `items` that wait to run.
+fn waiting_jobs(items: &[ServiceWork]) -> BTreeSet<String> {
+    let jobs = items.iter();
+    let jobs = jobs.filter(|w| w.kind == WorkKind::Job && w.queued == Some(true));
+    jobs.map(|w| w.id.clone()).collect()
+}
+
 impl Session {
     /// Whether `work`, of the process `pid`, is a job said to wait that has
     /// started or been cancelled since, as far as the records so far tell. The process that queued it may not know.
@@ -268,6 +279,26 @@ impl Session {
         waits
             .filter_map(|wait| wait.due_ms)
             .filter(move |due| *due > now)
+    }
+
+    /// Notes which jobs a process newly says wait, and which it no longer
+    /// does.
+    fn announce(
+        &mut self,
+        service: &str,
+        pid: u64,
+        before: &BTreeSet<String>,
+        now: &BTreeSet<String>,
+    ) {
+        for id in now.difference(before) {
+            let its = (service.to_owned(), id.clone());
+            self.jobs.entry(its).or_default().announced.insert(pid);
+        }
+        for id in before.difference(now) {
+            if let Some(steps) = self.jobs.get_mut(&(service.to_owned(), id.clone())) {
+                steps.announced.remove(&pid);
+            }
+        }
     }
 
     /// Keeps the jobs that wait after the process that queued them went, when
@@ -710,6 +741,7 @@ impl Hub {
             let _ = sink.close().await;
         });
         while let Some(text) = next_text(&mut source).await {
+            self.queued_first(&session, &service, pid, &text).await;
             if let Err(reason) = self.receive(&session, &service, pid, conn, &text) {
                 if let Some(reason) = reason {
                     let _ = tx.send(refuse(reason));
@@ -734,6 +766,9 @@ impl Hub {
             match state.sessions.get_mut(&session) {
                 Some(s) if s.processes.get(&key).is_some_and(|p| p.conn == conn) => {
                     let gone = s.processes.remove(&key).expect("found above");
+                    s.jobs.values_mut().for_each(|steps| {
+                        steps.announced.remove(&pid);
+                    });
                     s.keep_waiting(&service, pid, gone.work);
                     true
                 }
@@ -818,11 +853,14 @@ impl Hub {
             let its = (service.to_owned(), format!("{queue} {id}"));
             let steps = s.jobs.entry(its).or_default();
             match phase {
-                JobPhase::Queued => steps.queue(Wait {
-                    pid,
-                    due_ms: *due_ms,
-                    job: job.clone(),
-                }),
+                JobPhase::Queued => {
+                    steps.announced.remove(&pid);
+                    steps.queue(Wait {
+                        pid,
+                        due_ms: *due_ms,
+                        job: job.clone(),
+                    });
+                }
                 JobPhase::Started => steps.start(now),
                 JobPhase::Cancelled => steps.cancel(),
                 JobPhase::Finished | JobPhase::Failed => return,
@@ -832,6 +870,42 @@ impl Hub {
             s.left = left;
         }
         self.notify();
+    }
+
+    /// Holds back a message that says a job started until another process has
+    /// said that it queued it, if that one has the job as work already: a
+    /// worker can be quicker than the process that queued the job, and the
+    /// timeline would then have them in an order that differs between runs.
+    async fn queued_first(&self, session: &str, service: &str, pid: u64, text: &str) {
+        if !text.contains("\"started\"") {
+            return;
+        }
+        let Ok(ServiceProbeMessage::Record {
+            body:
+                ServiceBody::Job {
+                    phase: JobPhase::Started,
+                    queue,
+                    id,
+                    ..
+                },
+            ..
+        }) = serde_json::from_str(text)
+        else {
+            return;
+        };
+        let its = (service.to_owned(), format!("{queue} {id}"));
+        let announced = || {
+            let state = self.lock();
+            let steps = state.sessions.get(session).and_then(|s| s.jobs.get(&its));
+            steps.is_some_and(|steps| steps.announced.iter().any(|by| *by != pid))
+        };
+        let mut changes = self.changes();
+        let until = Instant::now() + QUEUED_FIRST;
+        while announced() {
+            if !matches!(timeout_at(until, changes.changed()).await, Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 
     /// Takes one message from a probe. `Err` ends the connection, with a
@@ -875,13 +949,13 @@ impl Hub {
             ServiceProbeMessage::Hello { .. } => return Err(Some("hello was already sent".into())),
             ServiceProbeMessage::Work { items, next_due_ms } => {
                 let mut state = self.lock();
-                if let Some(p) = state
-                    .sessions
-                    .get_mut(session)
-                    .and_then(|s| s.processes.get_mut(&(service.to_string(), pid)))
-                {
-                    p.work = Some(items);
-                    p.next_due_ms = next_due_ms;
+                if let Some(s) = state.sessions.get_mut(session) {
+                    if let Some(p) = s.processes.get_mut(&(service.to_string(), pid)) {
+                        let waiting = waiting_jobs(&items);
+                        let before = p.work.replace(items).unwrap_or_default();
+                        p.next_due_ms = next_due_ms;
+                        s.announce(service, pid, &waiting_jobs(&before), &waiting);
+                    }
                 }
                 drop(state);
                 self.notify();
