@@ -16,7 +16,7 @@ export function findRedis(): { program: string } | { missing: string } {
 }
 
 export interface Redis {
-  /** The URL of one of its 16 databases. */
+  /** The URL of one of its 256 databases. */
   url(database: number): string;
   stop(): void;
 }
@@ -41,7 +41,7 @@ export async function startRedis(program: string): Promise<Redis> {
       server.close(() => (typeof address === "object" && address ? resolve(address.port) : reject(new Error("no port"))));
     });
   });
-  const child = spawn(program, ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"], { cwd: tmpdir() });
+  const child = spawn(program, ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--databases", "256"], { cwd: tmpdir() });
   let said = "";
   child.stdout.on("data", (chunk) => (said += chunk));
   child.stderr.on("data", (chunk) => (said += chunk));

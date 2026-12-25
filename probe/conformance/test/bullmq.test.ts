@@ -38,7 +38,7 @@ interface Part {
 }
 
 /** Starts the shop's web server (or the whole shop, `alone.mjs`), on a database of its own; its worker starts when asked. */
-async function shop(t: TestContext, file = "web.mjs"): Promise<{ web: Part; worker(): Promise<Part> }> {
+async function shop(t: TestContext, file = "web.mjs"): Promise<{ web: Part; worker(file?: string): Promise<Part> }> {
   const url = redis!.url(shops++);
   const daemon = await FakeDaemon.start();
   t.after(() => daemon.stop());
@@ -71,7 +71,7 @@ async function shop(t: TestContext, file = "web.mjs"): Promise<{ web: Part; work
     };
     return { conn, post, join };
   };
-  return { web: await start(file), worker: () => start("worker.mjs") };
+  return { web: await start(file), worker: (file = "worker.mjs") => start(file) };
 }
 
 const steps = (conn: Connection) => conn.records().filter((r) => r.body.kind === "job");
@@ -275,13 +275,59 @@ test("jobs added together with one that is there already are queued once", async
   assert.deepEqual(steps(web.conn).map((r) => [r.body.phase, r.body.id]), jobs.slice(0, 2).map((id: string) => ["queued", id]));
 });
 
+/** The ids of the jobs that were queued and neither ran nor were cancelled. */
+const left = (...conns: Connection[]) => {
+  const count = new Map<unknown, number>();
+  for (const { body } of conns.flatMap(steps)) {
+    const by = { queued: 1, started: -1, cancelled: -1 }[String(body.phase)] ?? 0;
+    count.set(body.id, (count.get(body.id) ?? 0) + by);
+  }
+  for (const [id, n] of count) assert.ok(n >= 0, `${id} was queued once for each time it left the queue`);
+  return [...count].flatMap(([id, n]) => Array(n).fill(id));
+};
+
 test("jobs added together take the place of those before them", async (t) => {
   const { web } = await shop(t);
   await web.post("/prices/all", { prices: [1] });
+  assert.equal(left(web.conn).length, 1);
   await web.post("/prices/all", { prices: [2, 3] });
-  const [first, ...rest] = steps(web.conn);
-  assert.deepEqual(rest.map((r) => r.body.phase), ["cancelled", "queued"]);
-  assert.equal(rest[0]!.body.id, first!.body.id);
+  assert.deepEqual(said(web.conn).slice(-1), ["queued price"]);
+  assert.equal(left(web.conn).length, 1);
+});
+
+test("of jobs added at the same moment, one is kept", async (t) => {
+  const { web } = await shop(t);
+  await Promise.all([1, 2, 3, 4].map((price) => web.post("/prices", { price })));
+  assert.equal(left(web.conn).length, 1);
+  await Promise.all([1, 2, 3].map(() => web.post("/weekly", { day: 1 })));
+  assert.equal(left(web.conn).length, 2);
+});
+
+test("a schedule that two processes set as they start is queued once", async (t) => {
+  const { web, worker } = await shop(t);
+  const other = await worker("web.mjs");
+  await Promise.all([web, other].flatMap((it) => [it.post("/weekly", { day: 1 }), it.post("/weekly", { day: 1 })]));
+  assert.equal(left(web.conn, other.conn).length, 1);
+});
+
+test("a job asked for twice that is gone once it has run is queued once", async (t) => {
+  const { web, worker } = await shop(t);
+  const { conn } = await worker();
+  const orders = Array.from({ length: 30 }, (_, order) => order);
+  for (const order of orders) await Promise.all([1, 2].map(() => web.post("/payments", { order })));
+  const last = await web.post("/orders", { email: "ada@example.com" });
+  await conn.waitFor((m) => m.type === "record" && (m as RecordMessage).body.phase === "finished" && (m as RecordMessage).body.id === last.job, "the last");
+  assert.deepEqual(left(web.conn, conn), []);
+});
+
+test("a scheduled job can wait for others it adds", async (t) => {
+  const { web, worker } = await shop(t);
+  const { conn } = await worker();
+  await web.post("/gifts/daily");
+  await step(conn, "finished", "gift", 1);
+  const [now] = steps(web.conn);
+  const its = steps(conn).filter((r) => r.body.id === now!.body.id).map((r) => r.body.phase);
+  assert.deepEqual(its, ["started", "finished", "queued", "started", "finished"]);
 });
 
 test("a job below one that is not there is not queued", async (t) => {

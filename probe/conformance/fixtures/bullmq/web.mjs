@@ -75,6 +75,9 @@ const routes = {
     const [job] = await orders.addBulk([{ name: "pick", data: {}, opts: { parent: { id: "gone", queue: "bull:orders" } } }]).catch(() => []);
     return id(job);
   },
+  // The payment provider can tell the shop of a payment more than once.
+  "POST /payments": async ({ order }) => id(await mail.add("receipt", { email: "ada@example.com" }, { jobId: `payment-${order}`, removeOnComplete: true })),
+  "POST /gifts/daily": async () => id(await orders.upsertJobScheduler("gift", { every: 86_400_000 }, { name: "gift" })),
   "POST /gifts": async () => id(await orders.add("gift", {})),
   "POST /films": async () => id(await films.add("film", {})),
   "POST /stock": async ({ changes }) => {
