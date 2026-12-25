@@ -792,3 +792,36 @@ fn a_redis_database_may_have_the_name_of_one_beside_another() {
     );
     plan(&c, None, Path::new("/")).unwrap();
 }
+
+/// How long a server answers after `stop` said that it was gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn how_long_a_stopped_server_answers() {
+    let one = |nth: usize| async move {
+        let port = free_port();
+        let wrapper = "import subprocess, sys\nsubprocess.call([sys.executable, 'child.py'])\n";
+        let (dir, planned) = python_service(port, None, wrapper);
+        std::fs::write(dir.path().join("child.py"), SERVER).unwrap();
+        let vars = Environment::default().for_service(&planned).unwrap();
+        let running = start(&planned, &vars, Duration::from_secs(60)).await.unwrap();
+        let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        running.stop().await.unwrap();
+        let at = std::time::Instant::now();
+        let mut answered = 0;
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && at.elapsed().as_secs() < 5 {
+            answered += 1;
+        }
+        let gone = at.elapsed();
+        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let read = std::io::Read::read(&mut held, &mut [0; 8]);
+        if answered > 0 {
+            println!("LATE {nth}: {answered} connections in {gone:?}, held one: {read:?} after {:?}", at.elapsed());
+        }
+        answered > 0
+    };
+    let mut late = 0;
+    for round in 0..25 {
+        let all = futures_util::future::join_all((0..8).map(|i| one(round * 8 + i))).await;
+        late += all.into_iter().filter(|l| *l).count();
+    }
+    println!("LATE IN ALL {late} of 200");
+}

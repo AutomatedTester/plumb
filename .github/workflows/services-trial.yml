@@ -44,6 +44,11 @@ jobs:
           ls "/c/Program Files/Memurai/memurai.exe"
           echo 'SPUL_REDIS_SERVER=C:\Program Files\Memurai\memurai.exe' >> "$GITHUB_ENV"
           echo "SPUL_REQUIRE_REDIS=1" >> "$GITHUB_ENV"
+      - name: How long a stopped server answers
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p spul-service --test services how_long -- --nocapture > out/late.log 2>&1 || true
+          grep -aE "LATE|panicked|^error" -A2 out/late.log | head -60
       - name: The Node.js probe with Redis and BullMQ
         if: ${{ !cancelled() }}
         run: |
