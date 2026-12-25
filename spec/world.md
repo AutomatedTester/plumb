@@ -274,6 +274,12 @@ a service in the slice answers it; any other is answered by a fixture or
 the test's tape, or refused. A call a service makes to the outside world
 is gated the same way.
 
+One fixture comes before a service in the slice: a directory (`dir`), for
+the browser's requests that it can answer. An app opened at `http://cart/`
+gets its page, its scripts and its deep links from the directory, and its
+calls to `/api`, listed in `except`, reach the running service. Calls from
+one service to another never go to a directory.
+
 A test that replays what services answered runs without them, so its `slice`
 does not say where its tape came from. `tapes.slice` does. The *recording
 slice* of a test is `tapes.slice`, or else `slice`: record mode runs it for
