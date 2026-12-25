@@ -71,8 +71,9 @@ class ConnectionTest < Minitest::Test
                elsif length < 65_536 then [0x81, 126, length].pack("CCn")
                else [0x81, 127, length].pack("CCQ>")
                end
-        Thread.new { peer.write(head, "x" * length) }
+        writing = Thread.new { peer.write(head, "x" * length) }
         assert_equal length, connection.receive.length
+        writing.join
       end
     end
   end
