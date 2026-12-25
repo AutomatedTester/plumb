@@ -68,6 +68,14 @@ probe = Probe()
 _db.instrument_psycopg(probe)
 PORT = int(sys.argv[1])
 URL = "postgresql://postgres@127.0.0.1:%%d/postgres" %% PORT
+
+def run_async(main):
+    # psycopg does not run on the loop that Windows has otherwise.
+    loop = asyncio.SelectorEventLoop()
+    try:
+        loop.run_until_complete(main)
+    finally:
+        loop.close()
 """ % SRC
 
 
@@ -105,7 +113,7 @@ async def main():
 
 @pytest.mark.parametrize("kind", ["async", "sync"])
 def test_many_executions_are_one_query_with_all_their_rows_once_answered(port, kind):
-    code = MANY + "asyncio.run(main())"
+    code = MANY + "run_async(main())"
     if kind == "sync":
         code = MANY.replace("async def", "def").replace("await ", "").replace("Async", "") + "main()"
     records, returned, left = run(port, code)
@@ -148,7 +156,7 @@ def test_what_a_pool_checks_a_connection_with_is_its_own(port):
                 async with pool.connection() as conn:
                     await conn.execute("SELECT 2")
 
-        asyncio.run(main())
+        run_async(main())
         print(json.dumps(probe.records))
         """,
     )

@@ -436,7 +436,8 @@ def test_a_client_asks_this_machine_itself(proxy):
     assert (proxy.asked, blocked) == ([], [])
 
 
-@pytest.mark.parametrize("env", [{"SPUL_OUTSIDE": "open"}, {"HTTPS_PROXY": ""}])
+# Windows has one variable for both spellings.
+@pytest.mark.parametrize("env", [{"SPUL_OUTSIDE": "open"}, {"HTTPS_PROXY": "", "https_proxy": ""}])
 def test_nothing_is_refused_in_an_open_world_or_with_no_proxy(env, proxy):
     said, blocked = run(
         ATTEMPT
