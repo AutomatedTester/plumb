@@ -1,0 +1,67 @@
+# The Ruby service probe
+
+Spul loads this probe into each Ruby service it starts with a probe
+(`runtime = "ruby"` in `[services]`, see `spec/services.md`), by putting
+`lib/` first on the service's `RUBYLIB` and `-rspul_probe` in its `RUBYOPT`,
+so `bundle exec` and binstubs load it too. It needs Ruby 3.3 or later and no
+change to the application. What it does is fixed by `spec/probe.md`, "Service
+probes".
+
+It uses core Ruby and the socket extension only, and none of the libraries
+Ruby ships as default gems (`json`, `date`, `uri`, `timeout`, `securerandom`).
+Requiring one activates the version Ruby came with, and Bundler then refuses
+a `Gemfile.lock` that names another.
+
+- **Connecting.** With `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN` and
+  `SPUL_SERVICE` set, it opens a WebSocket to the daemon, says `hello` and
+  waits for `welcome` before the application runs. Without them, or if the
+  daemon cannot be reached or refuses it, the service runs unchanged. A
+  process forked after it connected (a Puma worker, say) connects on its own.
+- **Work.** Each piece of declared work, sent as `work` whenever it changes.
+- **The clock.** Under a virtual clock: `Time.now`, `Time.new` without
+  arguments, `Date.today`, `DateTime.now`, `Process.clock_gettime` for the
+  real and monotonic clocks, and `sleep`. A sleep ends when the clock gets
+  there. `clock.advance` wakes one sleeper at a time, with the clock at that
+  sleeper's time, and waits until its thread sleeps again, ends, or has
+  waited 10 ms for something else, so a loop that sleeps a second at a time
+  turns once for every second. If the daemon goes away, the clock is handed
+  to real time.
+- **What keeps real time.** Waits with a deadline (`Timeout.timeout`,
+  `Queue#pop`, `ConditionVariable#wait`, `Thread#join`, `IO.select`), so they
+  still end. So does the monotonic clock, and `sleep`, for the code of Ruby's
+  own library and of the servers, connection pools and job runners listed in
+  `lib/spul_probe/callers.rb` (Puma, Active Record, `concurrent-ruby` and
+  others): they measure those waits with it, and nap in the background.
+  `Time.now` is virtual for them too. EventMachine, and a
+  `Concurrent::ScheduledTask` or `TimerTask` the application sets, are
+  reported as `escaped`.
+- **Random numbers.** `Kernel#rand`, `Random`, what shuffles and samples,
+  `SecureRandom` and `OpenSSL::Random`, seeded from the world's seed, the
+  program the process runs and which fork of its parent it is. So they repeat
+  from run to run, and a web server and its job runner do not make the same
+  ids. With several threads drawing at once, which gets which number still
+  depends on the threads.
+
+An application declares work the probe cannot see with `declare`. The
+constant is there only under Spul:
+
+```ruby
+finished = SpulProbe.declare("price-refresh") if defined?(SpulProbe)
+# ...
+finished&.call
+```
+
+With a block, the work lasts as long as the block.
+
+Not yet: requests, outgoing calls, queries and jobs.
+
+Its tests need the gems in the `Gemfile`; the probe itself needs none:
+
+```sh
+bundle install
+bundle exec rake test
+```
+
+`npm test -w probe/conformance` runs them too, where Ruby and those gems are
+installed. `SPUL_REQUIRE_RUBY=1` makes it fail rather than skip where they
+are not.
