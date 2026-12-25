@@ -14,8 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3]
-        hogs: [4, 12]
+        machine: [1, 2, 3, 4]
+        hogs: [8, 12]
     defaults:
       run:
         shell: bash
@@ -32,4 +32,4 @@ jobs:
           exe=$(python -c "import json; print([m['executable'] for m in map(json.loads, open('build.json')) if m.get('executable') and m['target']['name'] == 'slices'][0])")
           echo "$exe"
           cd crates/spul-engine
-          python ../../loop.py "$exe" 720 ${{ matrix.hogs }}
+          python ../../loop.py "$exe" 1200 ${{ matrix.hogs }}

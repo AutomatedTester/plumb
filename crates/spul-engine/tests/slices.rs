@@ -232,6 +232,17 @@ def stopping(*args):
     finally:
         os._exit(0)
 
+def poll():
+    while True:
+        threading.Event().wait(0.2)
+        try:
+            urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + "/up").close()
+        except Exception:
+            pass
+
+if "POLLS" in os.environ:
+    threading.Thread(target=poll, daemon=True).start()
+
 if "SAYS_GOODBYE" in os.environ:
     signal.signal(signal.SIGTERM, stopping)
 
@@ -973,6 +984,19 @@ async fn late_answers_due_together_are_reordered_too() {
         api.reordered(),
         paths.map(|p| format!("http://pricing/{p}"))
     );
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_poll_does_not_keep_an_answer_a_reorder_holds_from_going() {
+    let world = "polls = [{ method = \"GET\", url = \"http://shop/up\" }]\nfaults = [\
+                 { kind = \"reorder\", window = 2, match = { url = \"http://pricing/*\" } }]";
+    let dir = repo(&format!("{BOTH}\n{world}"), "env = { POLLS = \"1\" }");
+    let engine = Wired::new(Driver::new(dir.path()), dir.path().join(".spul/timelines")).unwrap();
+    let engine = engine.settling_services_within(Duration::from_secs(5));
+    let api = start_on(Daemon::new(engine), dir.path()).await.unwrap();
+    let reply = api.send("shop", "GET", "/ask/quick").await;
+    assert_eq!(reply["status"], 200, "{reply:#}");
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
 }
 
