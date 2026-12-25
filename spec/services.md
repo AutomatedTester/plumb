@@ -284,7 +284,8 @@ past the proxy, does not pass the world. A probe refuses it and sends
 `blocked` with the host and port, which the daemon records as a `refused`
 request, with the method `CONNECT` and the URL `tcp://<host>:<port>`: it
 fails the test as any refused request does. `pass_through` does not open
-these. In a service with no probe such a connection is made and nobody sees
+these. A connection that a native library opens by itself, as libcurl or gRPC
+does, the probe may not see. In a service with no probe such a connection is made and nobody sees
 it, which is part of what the run's `service:<name> has no probe` declares.
 
 ## One causal timeline
