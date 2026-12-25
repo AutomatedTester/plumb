@@ -21,7 +21,7 @@ interface ServiceFields {
   ready?: string;
   env?: Record<string, string>;
   /** One or more keys of ServicesConfig.databases; Spul sets each one's variable. */
-  database?: string | string[];
+  database?: string | [string, ...string[]];
   periodic?: PeriodicWork[];
 }
 

@@ -494,8 +494,10 @@ each database with a clone of its template under its own name
 services reconnect, and the restored record lists the templates. Cloning
 needs no open connection to the template, and stays inside the reset
 budget of under a second on Postgres 15 and later with
-`STRATEGY FILE_COPY` for small databases. A snapshot without `databases`
-holds browser state only, and server state comes from tapes.
+`STRATEGY FILE_COPY` for small databases. For a Redis
+database the template is a file with each key, its value and the time it had
+left, which a restore puts into the emptied database. A snapshot without
+`databases` holds browser state only, and server state comes from tapes.
 
 The `[world]` table's `snapshot`, after the test's overrides, names the
 snapshot a session's test starts from. `session.new` computes its key from

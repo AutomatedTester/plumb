@@ -313,7 +313,10 @@ fn service_node(repo: &Repo, name: &str, service: &Service) -> ToolResult<Target
 
 fn database_node(repo: &Repo, name: &str, database: &Database) -> ToolResult<Target> {
     if database.engine == DatabaseEngine::Redis {
-        return Err(ToolError::NotImplemented("a Redis database"));
+        // It starts empty, so nothing else decides what is in it.
+        let stamps = vec![format!("engine {:?}", database.engine)];
+        let id = format!("{DATABASE}{name}");
+        return Ok(node(id, BTreeSet::new(), BTreeSet::new(), stamps));
     }
     let migrations = match database.built_by() {
         Some(BuiltBy::Files(dir)) => dir,
