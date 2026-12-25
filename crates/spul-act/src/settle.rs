@@ -439,7 +439,10 @@ mod tests {
                 framework: "solid".into(),
                 detail: None,
             },
-            ProbeMessage::Idle { version: 2 },
+            ProbeMessage::Idle {
+                version: 2,
+                soon_due_ms: None,
+            },
         ]);
         let t = crate::fake::FakeTimeline::default();
         let s = settle_recording(&p, SettleFrom::Load, SHORT, &t).await;
