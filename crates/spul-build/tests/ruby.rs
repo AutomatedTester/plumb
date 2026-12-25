@@ -1,8 +1,7 @@
 //! The Ruby adapter on real projects: their gems come from rubygems.org.
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spul_build::{ruby::Ruby, BuildAdapter};
 use spul_protocol::protocol::{ItemOutcome, RunItem};
@@ -30,10 +29,17 @@ fn project(root: &Path, dir: &str, gems: &str) {
 
 /// Held while Bundler may install. All of a user's Bundlers keep the list of
 /// gems in one file, and on Windows none can replace it while another reads
-/// it: it says that it cannot write there.
-fn installing() -> MutexGuard<'static, ()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+/// it: it says that it cannot write there. A file is locked, as each test may
+/// run in a process of its own.
+// The toolchain that tests Spul has file locks; what Spul ships needs none.
+#[allow(clippy::incompatible_msrv)]
+fn installing() -> File {
+    let path = concat!(env!("CARGO_TARGET_TMPDIR"), "/bundler.lock");
+    let mut open = File::options();
+    let one = open.create(true).truncate(false).write(true).open(path);
+    let one = one.unwrap();
+    one.lock().unwrap();
+    one
 }
 
 /// The adapter on the projects in `root`, with their gems installed.
@@ -143,8 +149,11 @@ RSpec.describe "Cart" do
 end
 "#,
     );
-    let ruby = installed(t.path());
+    let ruby = Ruby::new(t.path());
+    // Not built first: its tests install what they need.
+    let one = installing();
     let items = ruby.test(&["rb:cart".into()]).unwrap();
+    drop(one);
     use ItemOutcome::*;
     assert_eq!(
         read(&items),
