@@ -32,9 +32,6 @@ class Probe:
     def now(self):
         return self.clock
 
-class PGconn:
-    _encoding = "utf-8"
-
 class Info:
     dbname = "shop"
     encoding = "utf-8"
@@ -42,7 +39,9 @@ class Info:
 class Connection:
     info = Info()
     adapters = psycopg.adapters
-    pgconn = PGconn()
+    # A real one, as psycopg's compiled part takes no other: with it, names
+    # are quoted, though it connects to nothing.
+    pgconn = psycopg.pq.PGconn.connect_start(b"host=127.0.0.1 port=1")
 
 # What the server would do: the cursors' own steps, less the network.
 def _execute_gen(self, query, params=None, *, prepare=None, binary=None):
