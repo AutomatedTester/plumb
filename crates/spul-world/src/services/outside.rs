@@ -7,24 +7,31 @@
 //! The proxy accepts every tunnel, answers in the host's name with a
 //! certificate of Spul's own, and refuses once it has read the request. Of
 //! a tunnel in an open world it reads nothing, as the client may trust only
-//! the host's own certificate, or speak something else than HTTP.
+//! the host's own certificate, or speak something else than HTTP. What
+//! comes with a whole URL is then recorded, and passed on as it comes.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use async_trait::async_trait;
-use http_body_util::{BodyExt, Limited};
+use bytes::Bytes;
+use http_body_util::Full;
 use hyper::{
-    body::Incoming,
-    header::{HeaderMap, HeaderValue, PROXY_AUTHORIZATION},
-    Request, Response,
+    body::{Body, Frame, Incoming, SizeHint},
+    header::{HeaderMap, HeaderValue, CONNECTION, PROXY_AUTHORIZATION},
+    Request, Response, StatusCode,
 };
-use hyper_util::client::proxy::matcher::Matcher;
+use hyper_util::{client::proxy::matcher::Matcher, rt::TokioIo};
 use rustls::ServerConfig;
 use spul_protocol::tool::ToolResult;
 
 use super::{
-    exchange, respond, Answer, Asked, Body, Call, OpenCall, Origin, ServiceGate, Shared, Target,
-    Trouble, MAX_BODY,
+    called_by, exchange, wants_websocket, Answer, Asked, Call, OpenCall, ServiceGate, Shared,
+    Target, Trouble, HOP_HEADERS,
 };
 use crate::{
     authority::Authority,
@@ -69,15 +76,125 @@ impl Outside {
         if let Some(host) = asked.host.clone().or_else(own) {
             headers.insert("host", host);
         }
-        let whole = match way.proxy {
-            Some(auth) => {
-                headers.extend(auth.map(|auth| (PROXY_AUTHORIZATION, auth)));
-                format!("{}{}", host.origin(), asked.path)
-            }
-            None => asked.path.clone(),
-        };
+        let (uri, auth) = named_to(way.proxy, host, &asked.path);
+        headers.extend(auth.map(|auth| (PROXY_AUTHORIZATION, auth)));
         let failed = |e: hyper::Error| Trouble::Outside(format!("{}: {e}", host.name));
-        exchange(way.io, asked, &whole, headers, failed).await
+        exchange(way.io, asked, &uri, headers, failed).await
+    }
+
+    /// Passes a request on to the real host, and its answer back, each as
+    /// it comes. One that asks for another protocol goes on in it.
+    async fn stream(
+        &self,
+        mut request: Request<Incoming>,
+        host: &Host,
+    ) -> Result<Response<Carried>, String> {
+        let failed = |e: hyper::Error| format!("{}: {e}", host.name);
+        let way = self.internet.reach(host).await?;
+        let (uri, auth) = named_to(way.proxy, host, &path(&request));
+        *request.uri_mut() = uri.parse().map_err(|e| format!("{uri}: {e}"))?;
+        let upgrades = request.headers().contains_key("upgrade");
+        let theirs = upgrades.then(|| hyper::upgrade::on(&mut request));
+        for_next(request.headers_mut(), upgrades);
+        let headers = request.headers_mut();
+        headers.extend(auth.map(|auth| (PROXY_AUTHORIZATION, auth)));
+        if !upgrades {
+            headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(way.io))
+            .await
+            .map_err(failed)?;
+        // Ends once either side is done with it.
+        tokio::spawn(connection.with_upgrades());
+        let mut response = sender.send_request(request).await.map_err(failed)?;
+        let switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+        if let Some(theirs) = theirs.filter(|_| switched) {
+            let host = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                if let (Ok(client), Ok(host)) = (theirs.await, host.await) {
+                    let (mut client, mut host) = (TokioIo::new(client), TokioIo::new(host));
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut host).await;
+                }
+            });
+        }
+        for_next(response.headers_mut(), switched);
+        Ok(response.map(Carried::Streamed))
+    }
+}
+
+/// What the way to a host is asked, whose end may be a `proxy` that wants
+/// the whole URL, and what that must hear to let it pass.
+fn named_to(
+    proxy: Option<Option<HeaderValue>>,
+    host: &Host,
+    path: &str,
+) -> (String, Option<HeaderValue>) {
+    match proxy {
+        Some(auth) => (format!("{}{path}", host.origin()), auth),
+        None => (path.to_owned(), None),
+    }
+}
+
+fn path<B>(request: &Request<B>) -> String {
+    let path = request.uri().path_and_query();
+    path.map_or("/", |p| p.as_str()).to_owned()
+}
+
+/// Takes out what a message said to this connection alone, but for a change
+/// of protocol that `upgrades`.
+fn for_next(headers: &mut HeaderMap, upgrades: bool) {
+    for name in HOP_HEADERS {
+        let kept = matches!(name, "host" | "content-length")
+            || upgrades && matches!(name, "upgrade" | "connection");
+        if !kept {
+            headers.remove(name);
+        }
+    }
+}
+
+/// The body of an answer at the proxy.
+pub(super) enum Carried {
+    /// The gate's, which it has whole.
+    Whole(Full<Bytes>),
+    /// A real host's, as it comes.
+    Streamed(Incoming),
+}
+
+impl From<Bytes> for Carried {
+    fn from(body: Bytes) -> Carried {
+        Carried::Whole(Full::new(body))
+    }
+}
+
+impl Body for Carried {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        match self.get_mut() {
+            Carried::Whole(body) => {
+                let frame = Pin::new(body).poll_frame(cx);
+                frame.map_err(|never| match never {})
+            }
+            Carried::Streamed(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Carried::Whole(body) => body.is_end_stream(),
+            Carried::Streamed(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Carried::Whole(body) => body.size_hint(),
+            Carried::Streamed(body) => body.size_hint(),
+        }
     }
 }
 
@@ -172,7 +289,7 @@ pub(super) struct Proxy {
 
 #[async_trait]
 impl Answers for Proxy {
-    type Body = Body;
+    type Body = Carried;
     type Opening = Opening;
 
     async fn tunnel(&self, host: &Host) -> Tunnel<Opening> {
@@ -196,7 +313,7 @@ impl Answers for Proxy {
         request: Request<Incoming>,
         host: Host,
         opening: Option<Opening>,
-    ) -> Result<Response<Body>, Closed> {
+    ) -> Result<Response<Carried>, Closed> {
         let from = self.from.clone();
         self.shared
             .asked_outside(request, from, host, opening)
@@ -232,13 +349,17 @@ impl Shared {
         from: String,
         host: Host,
         opening: Option<Opening>,
-    ) -> Result<Response<Body>, Closed> {
+    ) -> Result<Response<Carried>, Closed> {
         if host.is_here() {
-            return self.pass(request, host).await;
+            // Unrecorded, as it is where the client goes past the proxy.
+            let answer = self.outside().stream(request, &host).await;
+            return answer.map_err(|_| Closed);
         }
         let service = !host.https && host.port == 80 && host.name != from;
         let target = if service && self.options.services.contains_key(&host.name) {
             Target::service(&host.name)
+        } else if self.passes_on() {
+            return self.passed_on(request, &from, &host).await;
         } else {
             Target {
                 to: host.authority(),
@@ -246,31 +367,40 @@ impl Shared {
                 outside: Some(host),
             }
         };
-        self.serve(request, from, target, opening).await
+        let answer = self.serve(request, from, target, opening).await;
+        answer.map(|answer| answer.map(Carried::Whole))
     }
 
-    /// Passes on, unrecorded, a request to this machine that came through the
-    /// proxy all the same.
-    async fn pass(&self, request: Request<Incoming>, host: Host) -> Result<Response<Body>, Closed> {
-        let (parts, body) = request.into_parts();
-        let body = Limited::new(body, MAX_BODY).collect().await;
-        let asked = Asked {
-            to: host.authority(),
-            host: parts.headers.get("host").cloned(),
-            method: parts.method.as_str().to_owned(),
-            path: parts
-                .uri
-                .path_and_query()
-                .map_or("/", |p| p.as_str())
-                .into(),
-            headers: parts.headers,
-            body: body.map_err(|_| Closed)?.to_bytes(),
-            outside: None,
-        };
-        let answer = self.outside().forward(&asked, &host).await;
-        answer
-            .map(|answer| respond(&asked.method, answer))
-            .map_err(|_| Closed)
+    /// Whether nothing is to come between a service and other hosts.
+    fn passes_on(&self) -> bool {
+        let faults = self.options.world.faults.as_ref();
+        self.lock().gate.is_open() && faults.is_none_or(Vec::is_empty)
+    }
+
+    async fn passed_on(
+        &self,
+        request: Request<Incoming>,
+        from: &str,
+        host: &Host,
+    ) -> Result<Response<Carried>, Closed> {
+        let mut url = format!("{}{}", host.origin(), path(&request));
+        if wants_websocket(request.headers()) {
+            url = url.replacen("http", "ws", 1);
+        }
+        let origin = called_by(from, request.headers());
+        let method = request.method().as_str().to_owned();
+        let mut call = Call::open(self, from, &host.authority(), &method, url, origin);
+        call.told_request();
+        match self.outside().stream(request, host).await {
+            Ok(answer) => {
+                call.opened(answer.status().as_u16());
+                Ok(answer)
+            }
+            Err(why) => {
+                call.failed(&why);
+                Err(Closed)
+            }
+        }
     }
 
     /// Records a connection to `host` with nothing in it that Spul can
@@ -288,12 +418,12 @@ impl Shared {
         call.told_request();
         match failed {
             Some(why) => call.failed(why),
-            None => call.opened(),
+            None => call.opened(200),
         }
     }
 
     fn connection(&self, from: &str, host: &Host) -> Call<'_> {
-        let origin = Origin::process(format!("service:{from}"));
+        let origin = called_by(from, &HeaderMap::new());
         let url = connection_url(&host.name, host.port);
         Call::open(self, from, &host.authority(), "CONNECT", url, origin)
     }

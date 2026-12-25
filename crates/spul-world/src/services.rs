@@ -997,7 +997,9 @@ impl Target {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+        // `OPTIONS *` asks of no path.
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        format!("{}{slash}{path}", self.base)
     }
 }
 
@@ -1036,16 +1038,7 @@ impl Shared {
             .map_or("/", |p| p.as_str())
             .to_owned();
         let method = parts.method.as_str().to_owned();
-        let (trace_id, span_id) = parts
-            .headers
-            .get("traceparent")
-            .and_then(trace_and_span)
-            .unzip();
-        let origin = Origin {
-            trace_id,
-            span_id,
-            ..Origin::process(format!("service:{from}"))
-        };
+        let origin = called_by(&from, &parts.headers);
         let socket = target.outside.is_some() && wants_websocket(&parts.headers);
         let mut url = target.url(&path);
         if socket {
@@ -1259,6 +1252,17 @@ async fn exchange(
         headers: parts.headers,
         body,
     })
+}
+
+/// Who makes a call: the service `from`, in the trace its headers name.
+fn called_by(from: &str, headers: &HeaderMap) -> Origin {
+    let traced = headers.get("traceparent").and_then(trace_and_span);
+    let (trace_id, span_id) = traced.unzip();
+    Origin {
+        trace_id,
+        span_id,
+        ..Origin::process(format!("service:{from}"))
+    }
 }
 
 /// Whether a request asks to go on as a WebSocket.
@@ -1494,11 +1498,11 @@ impl<'a> Call<'a> {
         self.shared.tell(self.base.clone());
     }
 
-    /// Ends such a one that was let through.
-    fn opened(mut self) {
+    /// Ends such a one that was let through, once its answer begins.
+    fn opened(mut self, status: u16) {
         let step = Step {
             phase: NetworkPhase::Response,
-            status: Some(200),
+            status: Some(status),
             ..self.base.clone()
         };
         self.end(step, |_| {});
