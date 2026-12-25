@@ -23,6 +23,14 @@ const patched = new WeakSet<object>();
 let installed = false;
 let resolving = false;
 
+/**
+ * The library a name stands for. A Next.js build links each package that its
+ * bundle leaves out under its name and a hash, as `pg-85b8942e104e8888`.
+ */
+function library(name: string): string {
+  return patches.has(name) ? name : name.replace(/-[0-9a-f]{16}$/, "");
+}
+
 // A loader that a service runs under (tsx) takes over how `require` runs a
 // file, and turns an ES module into a CommonJS one: another copy than the one
 // an import gets. So the probe requires with Node.js's own ways, as they were
@@ -44,14 +52,6 @@ function requireFrom(from: string, specifier: string): unknown {
   } finally {
     replaceExtensions(theirs);
   }
-}
-
-/**
- * The library a name stands for. A Next.js build links each package that its
- * bundle leaves out under its name and a hash, as `pg-85b8942e104e8888`.
- */
-function library(name: string): string {
-  return patches.has(name) ? name : name.replace(/-[0-9a-f]{16}$/, "");
 }
 
 function apply(name: string, exports: unknown, file: () => string): void {
