@@ -435,6 +435,8 @@ pub struct Bounds {
 }
 
 /// Finds an element by meaning, never by structure or position.
+/// When several elements match and exactly one of them is not hidden, it is
+/// that one; otherwise several matches are ambiguous.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Locator {
