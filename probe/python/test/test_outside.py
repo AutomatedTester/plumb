@@ -449,3 +449,12 @@ print(json.dumps([said, blocked]))
     )
     assert blocked == []
     assert "Spul" not in said[0]
+
+
+def test_httpx_makes_its_clients_in_an_open_world(proxy):
+    code = """
+        import httpx
+        httpx.Client().close()
+        print(json.dumps(os.environ["NO_PROXY"]))
+    """
+    assert run(code, {**proxy.env(), "SPUL_OUTSIDE": "open"}) == "localhost,127.0.0.1,::1"
