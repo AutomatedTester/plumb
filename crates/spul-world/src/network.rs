@@ -1939,7 +1939,7 @@ impl Task {
             .filter(|_| !is_browser_favicon(params))
             .filter(|_| !self.gate.serves_file(&method, &url, navigation))
             .and_then(|s| s.names(&url).map(|named| (s, named)));
-        let needs_body = service.is_some() || self.gate.asks_tape(&method, &url);
+        let needs_body = service.is_some() || self.gate.asks_tape(&method, &url, navigation);
         if needs_body && self.fetches_body(params) {
             let key = (id.clone(), redirect_count);
             lock(&self.state).reading.insert(key.clone());
