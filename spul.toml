@@ -317,8 +317,9 @@ migrations = "examples/checkout/db/pricing/migrations"
 [build.targets."py:shop-fastapi"]
 env = ["DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"]
 
-# The suite runs on it as it runs in production: it serves the pages that
-# the React shop builds, and a worker beside it sends the receipts.
+# The suite runs on it as it runs in production, but in one process: it
+# serves the pages that the React shop builds, and a worker beside it sends
+# the receipts.
 [build.targets."npm:@spul/shop-fastapi"]
 deps = ["cargo:spul", "py:shop-fastapi", "npm:shop-react", "py:spul-probe", "npm:@spul/client"]
 inputs = ["examples/shop/suite", "e2e/src"]
@@ -339,7 +340,7 @@ match = { method = "POST", url = "https://api.resend.com/emails" }
 response = { status = 200, json = { id = "49a3999c-0ce1-4ea6-ab68-afcd6dc2e794" } }
 
 [services.shop-fastapi]
-start = [".venv/bin/python", "-m", "fastapi", "run", "--port", "4013"]
+start = [".venv/bin/python", "-m", "fastapi", "run"]
 workers = [[".venv/bin/python", "-m", "procrastinate", "--app", "app.jobs.jobs", "worker"]]
 dir = "examples/shop-fastapi"
 runtime = "python"
@@ -357,4 +358,6 @@ engine = "postgres"
 [databases.shop-fastapi.migrate]
 command = [".venv/bin/python", "-m", "alembic", "upgrade", "heads"]
 dir = "examples/shop-fastapi"
-inputs = ["examples/shop-fastapi/migrations", "examples/shop-fastapi/uv.lock"]
+inputs = [
+  "examples/shop-fastapi/migrations", "examples/shop-fastapi/pyproject.toml", "examples/shop-fastapi/uv.lock",
+]

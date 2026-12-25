@@ -30,8 +30,9 @@ cargo build -p spul
 
 npm ci
 npm run typecheck
+# The Python projects that the npm packages build with and test.
+./target/debug/spul build py:checkout-pricing py:shop-fastapi
 npm run build
-./target/debug/spul build py:checkout-pricing   # the checkout's pricing service, which its npm tests run
 SPUL_BIN=$PWD/target/debug/spul npm test
 ```
 
