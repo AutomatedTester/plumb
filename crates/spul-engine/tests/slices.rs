@@ -1017,7 +1017,7 @@ async fn a_request_settles_once_its_pg_boss_job_has_run_in_a_worker() {
     // Tried again at once, and given up.
     api.post("/orders", json!({"email": "bounces@example.com"}))
         .await;
-    let last = steps(&api).last().unwrap();
+    let last = steps(&api).next_back().unwrap();
     assert_eq!(last, "finished undelivered");
     // One that was never sent is not waited for.
     let before = steps(&api).count();
