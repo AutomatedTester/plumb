@@ -166,7 +166,11 @@ module SpulProbe
 
     # The first whole millisecond in which a queue finds a job due at `time`.
     # It compares microseconds, which is as much as a database keeps.
-    def self.due(time) = (time.to_r.round(6) * 1000).ceil
+    def self.due(time)
+      # A DateTime has no to_r.
+      time = time.to_time if time.respond_to?(:to_time)
+      (time.to_r.round(6) * 1000).ceil
+    end
 
     # Runs the job, which is what the block does.
     def run(&)

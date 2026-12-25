@@ -84,16 +84,6 @@ module SpulProbe
       end
     end
 
-    # What Solid Queue queues by itself, a recurring task or what a batch ends
-    # with, comes to it without Active Job.
-    module SolidQueue
-      def enqueue(job, ...)
-        return super if Thread.current[ENQUEUING]&.any? { |handed| handed.equal?(job) }
-
-        super.tap { ActiveJob.queued(job, table: true) }
-      end
-    end
-
     # Runs what a queue has handed back.
     module Execute
       def execute(data)
@@ -105,11 +95,55 @@ module SpulProbe
       end
     end
 
-    # A job taken off Solid Queue. One that failed for good is off it already.
-    module Discard
-      def discard = type == :failed ? super : ActiveJob.cancelling([job_id]) { super }
+    # What Solid Queue queues by itself, a recurring task or what a batch ends
+    # with, comes to it without Active Job.
+    module SolidQueue
+      def enqueue(job, ...)
+        handed = Thread.current[ENQUEUING]
+        ours = handed&.any? { |one| one.equal?(job) }
+        taken = Taking.now { super }
+        if !ours
+          ActiveJob.queued(job, table: true)
+        elsif !taken.persisted?
+          # A duplicate it dropped, though Active Job calls it enqueued.
+          handed.delete_if { |one| one.equal?(job) }
+        end
+        taken
+      end
+
+      def enqueue_all(...) = Taking.now { super }
     end
 
+    # Whether the calling thread is putting jobs on Solid Queue. One that is
+    # dropped meanwhile never was on it.
+    module Taking
+      KEY = :spul_taking
+
+      def self.now
+        before = Thread.current[KEY]
+        Thread.current[KEY] = true
+        yield
+      ensure
+        Thread.current[KEY] = before
+      end
+    end
+
+    # A job on Solid Queue that goes before it starts, whether the application
+    # takes it off or the queue drops it once due. One that a worker has, or
+    # that failed for good, is off it already.
+    module Waiting
+      def destroy
+        return super if Thread.current[Taking::KEY] || !Service.current&.connected? || spul_started?
+
+        ActiveJob.cancelling([id]) { super }
+      end
+
+      private
+
+      def spul_started? = Postgres.quietly { finished? || claimed? || failed? }
+    end
+
+    # Many at once.
     module DiscardAll
       private
 
@@ -140,11 +174,11 @@ module SpulProbe
       Constants.on("ActiveJob::Core") { |core| core.prepend(Core) }
       Constants.on("ActiveJob::Enqueuing") { |enqueuing| enqueuing.prepend(Enqueuing) }
       Constants.on("ActiveJob::Continuable") { |continuable| continuable.prepend(Continuable) }
-      Constants.on("SolidQueue::Job") { |jobs| jobs.singleton_class.prepend(SolidQueue) }
-      Constants.on("SolidQueue::Execution") do |execution|
-        execution.prepend(Discard)
-        execution.singleton_class.prepend(DiscardAll)
+      Constants.on("SolidQueue::Job") do |job|
+        job.singleton_class.prepend(SolidQueue)
+        job.prepend(Waiting)
       end
+      Constants.on("SolidQueue::Execution") { |execution| execution.singleton_class.prepend(DiscardAll) }
       Constants.on("ActiveJob::Execution") { |execution| execution.prepend(Execution) }
       Constants.on("ActiveJob::Execution::ClassMethods") { |methods| methods.prepend(Execute) }
     end
