@@ -10,15 +10,12 @@
 // - What pg-boss asks of the database for itself is neither work nor
 //   recorded. What a handler asks of it is.
 //
-// pg-boss's `Manager` is what every call goes through; it is patched there.
-// A server's build often has pg-boss inside its own files, where no hook on
-// modules sees it, so its class is known by what it can do, as the first is
-// made: it is an `EventEmitter`, which is Node.js's own wherever pg-boss is.
-// A version without what is needed is left as it is, with a warning.
+// pg-boss is an ES module of classes, and its `Manager` is what every call
+// goes through; it is patched there. A version without what is needed is
+// left as it is, with a warning.
 
-import { EventEmitter } from "node:events";
 import type { AsyncLocalStorage } from "node:async_hooks";
-import { inBackground, type Natives, type VirtualClock } from "./clock.ts";
+import type { Natives, VirtualClock } from "./clock.ts";
 import { parseTraceparent, type Trace } from "./http.ts";
 import type { JobProbe, Run, Steps } from "./jobs.ts";
 import type { Work } from "./work.ts";
@@ -30,7 +27,7 @@ const COMMIT_POLL_MS = 10;
 /** How long a job waits for the service's clock to be where the database's is. */
 const CATCH_UP_MS = 5000;
 /** Where a job's trace is kept, beside what OpenTelemetry keeps there. */
-const CARRIER_KEY = "spul-traceparent";
+export const CARRIER_KEY = "spul-traceparent";
 
 /** Whose statements are running: pg-boss's own, or the application's. */
 export type Asking = "pg-boss" | "application";
@@ -51,9 +48,17 @@ export interface BossProbe extends JobProbe {
 
 type Method = (this: never, ...args: never[]) => unknown;
 
-interface Database {
-  executeSql(text: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>;
-  withTransaction?(fn: (tx: Database) => unknown): Promise<unknown>;
+export interface Database {
+  executeSql(text: string, values?: unknown[], ...rest: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>;
+  withTransaction?(fn: (tx: Database) => unknown, ...rest: unknown[]): Promise<unknown>;
+}
+
+export interface PgBossClock {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+  setInterval(fn: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
 }
 
 interface PgBossJob {
@@ -63,42 +68,33 @@ interface PgBossJob {
 
 interface PgBossWorker {
   name: string;
-  clock: PgBossClock;
+  clock: object;
   fetch(): Promise<PgBossJob[] | undefined>;
   onFetch(jobs: PgBossJob[]): Promise<void>;
   notify(): void;
 }
 
-interface Manager {
+export interface Manager {
   db: Database;
   config: { schema: string; clock?: PgBossClock; __test__enableSpies?: boolean };
   workers: Map<string, PgBossWorker>;
 }
 
 type Options = Record<string, unknown> & { db?: Database };
-type Carrier = Record<string, string> | null;
+export type Carrier = Record<string, string> | null;
 
-/** What every version of `Manager` has. `PgBoss` itself has it too, and schedules besides. */
-const KNOWN = ["insert", "fetch", "complete", "fail", "work", "resume", "deleteQueue"] as const;
-const known = (proto: object) => KNOWN.every((name) => Object.hasOwn(proto, name));
-const isManager = (proto: object) => known(proto) && !Object.hasOwn(proto, "schedule");
-
-interface PgBossClock {
-  setTimeout(fn: () => void, ms: number): unknown;
-  setInterval(fn: () => void, ms: number): unknown;
-  /** Only one an application drives has it. */
-  attach?: unknown;
-}
-const drivesItself = (clock: PgBossClock) => typeof clock.attach !== "function";
-const clocks = new WeakSet<object>();
-
-/** Has what pg-boss times for itself count as that. By its files alone it cannot be told once a build has made them the service's. */
-function keepApart(clock: PgBossClock | undefined): void {
-  if (!clock || !drivesItself(clock) || clocks.has(clock)) return;
-  clocks.add(clock);
-  const { setTimeout, setInterval } = clock;
-  clock.setTimeout = (fn, ms) => inBackground(() => setTimeout(fn, ms));
-  clock.setInterval = (fn, ms) => inBackground(() => setInterval(fn, ms));
+/** What of pg-boss's modules is used. */
+export interface PgBossModules {
+  Manager: { prototype: object };
+  /** Whether a worker's clock is pg-boss's own, and not one the application drives. */
+  isOwnClock(clock: object): boolean;
+  /** Where the trace is kept with a job. Without it, `carried` and `traceOf` do that. */
+  Telemetry?: { prototype: object };
+  /** The arguments of each call to the manager, as it is to have them. */
+  carried?(args: unknown[]): unknown[];
+  traceOf?(job: object): Trace | undefined;
+  /** Whether a manager can be followed at all. */
+  follows?(manager: Manager): boolean;
 }
 
 const MANAGER = ["createJob", "insert", "upsert", "update", "work", "addWorker", "fetch", "complete", "fail"] as const;
@@ -145,22 +141,6 @@ function idsOf(arg: unknown): string[] {
   return all.map((it: unknown) => (typeof it === "string" ? it : (it as PgBossJob)?.id)).filter((id) => typeof id === "string");
 }
 
-/** A statement that adds jobs, from a list of them as JSON. */
-const ADDS_JOBS = /"__traceContext" jsonb/;
-
-/** A list of jobs to add, as JSON, each with `trace`. Any other value is left as it is. */
-function withTrace(value: unknown, trace: Trace): unknown {
-  if (typeof value !== "string" || !value.startsWith("[{")) return value;
-  const jobs = JSON.parse(value) as Array<{ __traceContext?: Carrier }>;
-  return JSON.stringify(jobs.map((it) => ({ ...it, __traceContext: { ...it.__traceContext, [CARRIER_KEY]: trace.header } })));
-}
-
-function traceOf(carrier: unknown): Trace | undefined {
-  // A driver may give JSON back as text.
-  const it = (typeof carrier === "string" ? JSON.parse(carrier) : carrier) as Carrier;
-  return parseTraceparent(it?.[CARRIER_KEY]);
-}
-
 /** What a failed job's row says went wrong. */
 function errorOf(output: unknown): unknown {
   const message = (output as { message?: unknown } | null)?.message;
@@ -184,58 +164,14 @@ async function read(manager: Manager, where: string, values: unknown[], db = man
 const byId = (manager: Manager, queue: string, ids: string[], db?: Database) =>
   read(manager, "name = $1 AND id = ANY($2::uuid[])", [queue, ids], db);
 
-/** Whether the object being made is made in the constructor of the class `name`. */
-function isMadeBy(name: string): boolean {
-  // The error's line, this function, `init`, `EventEmitter`, the object's own constructor, and what called that.
-  const limit = Error.stackTraceLimit;
-  Error.stackTraceLimit = 5;
-  const by = (new Error().stack ?? "").split("\n")[5] ?? "";
-  Error.stackTraceLimit = limit;
-  return by.includes(`at new ${name || "<anonymous>"} (`);
-}
-
-/** Patches pg-boss, each copy of it that the service makes something of. */
-export function onPgBoss(probe: BossProbe): void {
-  const emitter = EventEmitter as unknown as { init: (this: object, ...args: unknown[]) => void };
-  const init = emitter.init;
-  const seen = new WeakSet<object>();
-  const managers = new WeakSet<object>();
-  // The class of the `PgBoss` made last, for as long as it can be at it.
-  let making: string | undefined;
-  emitter.init = function (...args) {
-    const proto = Object.getPrototypeOf(this) as Record<string, unknown> | null;
-    if (proto && !seen.has(proto)) {
-      seen.add(proto);
-      // `PgBoss` makes its parts as it is made itself. Some set a timer as
-      // they start, for how busy the process is.
-      const { start } = proto;
-      if (making !== undefined && typeof start === "function" && isMadeBy(making)) {
-        proto.start = function (this: object, ...given: unknown[]) {
-          return inBackground(() => (start as Method).apply(this as never, given as never[]));
-        };
-      }
-      if (isManager(proto)) {
-        try {
-          instrument(proto as Record<string, Method>, probe);
-          managers.add(proto);
-        } catch (e) {
-          process.emitWarning(`the Spul service probe could not instrument pg-boss: ${String(e)}`);
-        }
-      }
-    }
-    if (proto && known(proto) && !managers.has(proto)) {
-      making = this.constructor.name;
-      queueMicrotask(() => (making = undefined));
-    }
-    // It has its configuration once its constructor is done.
-    if (proto && managers.has(proto)) queueMicrotask(() => keepApart((this as Manager).config?.clock));
-    return init.apply(this, args);
-  };
-}
-
-/** Patches the prototype of pg-boss's `Manager`. Throws when this version has not got what is needed. */
-function instrument(proto: Record<string, Method>, probe: BossProbe): void {
-  const missing = [...MANAGER, ...CHANGES, ...CLEARS].filter((name) => typeof proto[name] !== "function");
+/** Patches pg-boss's classes. Throws when this version has not got them. */
+export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void {
+  const proto = modules.Manager.prototype as Record<string, Method>;
+  const telemetry = modules.Telemetry?.prototype as Record<string, Method> | undefined;
+  const missing = [
+    ...[...MANAGER, ...CHANGES, ...CLEARS].filter((name) => typeof proto[name] !== "function"),
+    ...["send", "process"].filter((name) => telemetry && typeof telemetry[name] !== "function"),
+  ];
   if (missing.length) throw new Error(`this version has no ${missing.join(", ")}`);
 
   const { clock, own } = probe;
@@ -374,39 +310,9 @@ function instrument(proto: Record<string, Method>, probe: BossProbe): void {
     const original = proto[name] as (...args: unknown[]) => unknown;
     const patched = make((manager, ...args) => original.apply(manager, args));
     proto[name] = function (this: Manager, ...args: unknown[]) {
-      carry(this.db);
-      for (const arg of args as Array<{ db?: Database; options?: Options } | undefined>) {
-        carry(arg?.db);
-        carry(arg?.options?.db);
-      }
-      return patched(this, ...args);
+      if (modules.follows?.(this) === false) return original.apply(this, args);
+      return patched(this, ...(modules.carried?.(args) ?? args));
     } as Method;
-  };
-
-  // The trace, kept with the job where OpenTelemetry's context is.
-  const traces = new Map<string, Trace>();
-  const carriers = new WeakSet<object>();
-  /** Has what pg-boss asks of `db` take the trace to the jobs it adds, and bring that of those it claims. */
-  const carry = (db: Database | undefined) => {
-    if (typeof db?.executeSql !== "function" || carriers.has(db)) return;
-    carriers.add(db);
-    const { executeSql, withTransaction } = db;
-    db.executeSql = async function (text, values) {
-      const trace = probe.trace.getStore();
-      const result = await executeSql.call(this, text, trace && ADDS_JOBS.test(text) ? values?.map((it) => withTrace(it, trace)) : values);
-      for (const row of result?.rows ?? []) {
-        const trace = row.__traceContext && typeof row.id === "string" ? traceOf(row.__traceContext) : undefined;
-        if (trace) traces.set(row.id as string, trace);
-      }
-      return result;
-    };
-    if (typeof withTransaction !== "function") return;
-    db.withTransaction = function (fn) {
-      return withTransaction.call(this, (tx) => {
-        carry(tx);
-        return fn(tx);
-      });
-    };
   };
 
   // Queuing.
@@ -520,10 +426,11 @@ function instrument(proto: Record<string, Method>, probe: BossProbe): void {
   // that had it is done with it.
   const latest = new Map<string, Attempt>();
   const attempts = new WeakMap<object, Attempt>();
+  const traces = new Map<string, Trace | undefined>();
   const start = (queue: string, it: PgBossJob, fetched = false) => {
     const key = keyOf(queue, it.id);
-    const run = job(queue, it.id).started(traces.get(it.id));
-    traces.delete(it.id);
+    const run = job(queue, it.id).started(traces.get(key) ?? modules.traceOf?.(it));
+    traces.delete(key);
     const attempt: Attempt = { id: it.id, run, retries: it.retryCount ?? 0, fetched, over: false };
     latest.set(key, attempt);
     attempts.set(it, attempt);
@@ -617,9 +524,9 @@ function instrument(proto: Record<string, Method>, probe: BossProbe): void {
     clearInterval: (handle: NodeJS.Timeout) => own.clearInterval(handle),
   };
   patch("addWorker", (add) => (manager, worker: PgBossWorker) => {
-    // One the application drives with a clock of its own polls by that.
-    if (!internal(worker.name) && drivesItself(worker.clock)) {
-      worker.clock = polls;
+    if (!internal(worker.name)) {
+      // One the application drives with a clock of its own polls by that.
+      if (modules.isOwnClock(worker.clock)) worker.clock = polls;
       const { fetch, onFetch, name } = worker;
       let end = () => {};
       worker.fetch = async () => {
@@ -693,4 +600,23 @@ function instrument(proto: Record<string, Method>, probe: BossProbe): void {
       throw e;
     }
   };
+
+  if (!telemetry) return;
+  // The trace, kept with the job as OpenTelemetry's context is.
+  type Send = (operation: string, queue: string | null, count: unknown, fn: (carrier: Carrier) => unknown, ids: unknown) => unknown;
+  const send = telemetry.send as unknown as Send;
+  telemetry.send = function (this: unknown, operation, queue, count, fn, ids) {
+    const trace = probe.trace.getStore();
+    const carried = (carrier: Carrier) => fn(trace ? { ...carrier, [CARRIER_KEY]: trace.header } : carrier);
+    return send.call(this, operation, queue, count, carried, ids);
+  } as Send as unknown as Method;
+  type Process = (queue: string, jobs: PgBossJob[], carrierOf: (job: PgBossJob) => Carrier | undefined, fn: unknown) => unknown;
+  const processJobs = telemetry.process as unknown as Process;
+  telemetry.process = function (this: unknown, queue, jobs, carrierOf, fn) {
+    for (const it of jobs) {
+      const trace = parseTraceparent(carrierOf(it)?.[CARRIER_KEY]);
+      if (trace) traces.set(keyOf(queue, it.id), trace);
+    }
+    return processJobs.call(this, queue, jobs, carrierOf, fn);
+  } as Process as unknown as Method;
 }

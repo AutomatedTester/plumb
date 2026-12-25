@@ -467,7 +467,6 @@ export function inBackground<T>(fn: () => T): T {
  * - `service`: the service, or a library on its behalf.
  */
 export function whose(): "runtime" | "background" | "service" {
-  if (background) return "background";
   const limit = Error.stackTraceLimit;
   Error.stackTraceLimit = 4;
   const stack = new Error().stack ?? "";
@@ -478,7 +477,7 @@ export function whose(): "runtime" | "background" | "service" {
   // service's code.
   const by = stack.split("\n")[3] ?? "";
   if (DATABASE_DRIVER.test(by)) return "runtime";
-  return IN_THE_BACKGROUND.test(by) ? "background" : "service";
+  return background || IN_THE_BACKGROUND.test(by) ? "background" : "service";
 }
 
 /** Node.js's delays: whole milliseconds, out-of-range ones read as `min`. */

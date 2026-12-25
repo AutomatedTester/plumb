@@ -13,9 +13,10 @@
 // before the service would have run it.
 
 import Module, { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-type Patch = (exports: never) => void;
+/** `load` gives the exports of a file of the library, by its path from the one loaded. */
+type Patch = (exports: never, load: (path: string) => never) => void;
 
 const patches = new Map<string, Patch>();
 const patched = new WeakSet<object>();
@@ -45,12 +46,13 @@ function requireFrom(from: string, specifier: string): unknown {
   }
 }
 
-function apply(name: string, exports: unknown): void {
+function apply(name: string, exports: unknown, file: () => string): void {
   const patch = patches.get(name);
   if (!patch || exports === null || typeof exports !== "object" || patched.has(exports)) return;
   patched.add(exports);
   try {
-    patch(exports as never);
+    const load = (path: string) => requireFrom(file(), fileURLToPath(new URL(path, file()))) as never;
+    patch(exports as never, load);
   } catch (e) {
     process.emitWarning(`the Spul service probe could not instrument ${name}: ${String(e)}`);
   }
@@ -68,7 +70,7 @@ function install(): void {
           resolving = true;
           try {
             const from = context.parentURL ?? pathToFileURL(`${process.cwd()}/`).href;
-            apply(specifier, requireFrom(from, specifier));
+            apply(specifier, requireFrom(from, specifier), () => (resolved as { url: string }).url);
           } catch {
             // Not loadable by require (an ES module only): left as it is.
           } finally {
@@ -84,13 +86,16 @@ function install(): void {
   const load = M._load;
   M._load = function (this: unknown, request: string, ...rest: unknown[]) {
     const exports = load.call(this, request, ...rest);
-    if (patches.has(request)) apply(request, exports);
+    if (patches.has(request)) {
+      const resolve = (Module as unknown as { _resolveFilename: (request: string, ...rest: unknown[]) => string })._resolveFilename;
+      apply(request, exports, () => pathToFileURL(resolve(request, ...rest)).href);
+    }
     return exports;
   };
 }
 
 /** Calls `patch` with library `name`'s exports once, when the service first loads it. */
-export function onModule<T>(name: string, patch: (exports: T) => void): void {
+export function onModule<T>(name: string, patch: (exports: T, load: <F>(path: string) => F) => void): void {
   patches.set(name, patch as unknown as Patch);
   install();
 }
