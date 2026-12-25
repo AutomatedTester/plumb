@@ -186,13 +186,26 @@ test("pg-boss in a service's own files can be extended, and given a clock and a 
 });
 
 for (const where of ["installed", "in the service's own files"]) {
-  test(`the first job of a flow runs in its request's trace, with pg-boss ${where}`, async (t) => {
-    const dir = where === "installed" ? fixture : await bundled(t, { web: "web.mjs", worker: "worker.mjs" });
-    const { web, worker } = await shop(t, 7, undefined, [], dir);
-    const { first } = await web.post("/parcels", { email: "ada@example.com" });
+  const parts = async (t: TestContext) =>
+    shop(t, 7, undefined, [], where === "installed" ? fixture : await bundled(t, { web: "web.mjs", worker: "worker.mjs" }));
+
+  test(`the first jobs of flows run in its request's trace, with pg-boss ${where}`, async (t) => {
+    const { web, worker } = await parts(t);
+    const flows = [await web.post("/parcels", { email: "ada@example.com" }), await web.post("/parcels/saved", { email: "bo@example.com" })];
     const { conn } = await worker();
-    const finished = await step(conn, "finished", "receipt");
-    assert.deepEqual([finished.body.id, finished.origin.trace_id], [first, TRACE_ID]);
+    const finished = [];
+    for (const n of [0, 1]) finished.push(await step(conn, "finished", "receipt", n));
+    assert.deepEqual(finished.map((it) => it.body.id).sort(), flows.map((it) => it.first).sort());
+    assert.deepEqual(finished.map((it) => it.origin.trace_id), [TRACE_ID, TRACE_ID]);
+  });
+
+  test(`a handler can complete its job in the transaction it is given, with pg-boss ${where}`, async (t) => {
+    const { web, worker, rows } = await parts(t);
+    const { job } = await web.post("/payouts", { email: "ada@example.com" });
+    const { conn } = await worker();
+    const finished = await step(conn, "finished", "payout");
+    assert.deepEqual([finished.body.id, finished.origin.trace_id], [job, TRACE_ID]);
+    assert.deepEqual(await rows("SELECT email FROM orders"), [{ email: "ada@example.com" }]);
   });
 }
 
