@@ -133,6 +133,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path in ("/up", "/count", "/recount"):
             return self.answer(200, {})
+        if self.path == "/databases":
+            named = {k: v.rsplit("/", 1)[1] for k, v in os.environ.items() if k.endswith("DATABASE_URL")}
+            return self.answer(200, named)
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
             return self.answer(200, {})
@@ -716,6 +719,190 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
         assert_eq!(said.origin.unwrap().process, "service:pricing");
         let text = said.body["text"].as_str().unwrap();
         assert!(text.contains("exited") && text.contains('3'), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_service_runs_on_the_databases_its_projects_command_built() {
+    let dir = repo(
+        BOTH,
+        "database = \"prices\"\n\n[databases.prices]\nengine = \"postgres\"\n\
+         also = { QUEUE_DATABASE_URL = \"queue\" }\n\
+         migrate = { command = [\"python3\", \"migrate.py\"], inputs = [\"migrate.py\"] }",
+    );
+    let tool = "import os\nassert os.environ['QUEUE_DATABASE_URL']\n\
+                open('ran', 'a').write(os.environ['DATABASE_URL'][:8])\n";
+    std::fs::write(dir.path().join("migrate.py"), tool).unwrap();
+    let daemon = daemon(dir.path());
+    let test = json!({"client": "none", "test": "@acme/shop::orders"});
+    for _ in 0..2 {
+        let new = match call(&daemon, Method::SessionNew, test.clone()).await {
+            Ok(new) => new,
+            Err(e) => {
+                let cannot = ["no Postgres found", "run as root"];
+                let cannot = cannot.iter().any(|why| e.message.contains(why));
+                let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
+                assert!(cannot && !required, "{}", e.message);
+                return eprintln!("skipped: {}", e.message);
+            }
+        };
+        let session = json!({"session": new["session"]});
+        let mut ask = json!({"service": "pricing", "method": "GET", "path": "/databases"});
+        ask["session"] = new["session"].clone();
+        let reply = call(&daemon, Method::HttpSend, ask).await.unwrap();
+        let wanted = json!({"DATABASE_URL": "prices", "QUEUE_DATABASE_URL": "prices_queue"});
+        assert_eq!(reply["body"], wanted);
+        call(&daemon, Method::SessionEnd, session).await.unwrap();
+    }
+    // Built once for both.
+    let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+    assert_eq!(ran, "postgres");
+}
+
+/// What pricing's worker does: tells the shop that it is up, then asks it
+/// something a second later on its own clock, or ends if it is told to.
+const WORKER: &str = r#"
+import asyncio, os, sys, urllib.request
+
+def ask(path):
+    urllib.request.urlopen(os.environ["SPUL_SERVICE_SHOP_URL"] + path).close()
+
+async def work():
+    later = asyncio.create_task(asyncio.sleep(1))
+    await asyncio.sleep(0)
+    ask("/count")
+    await later
+    if "ENDS" in os.environ:
+        print("no such queue", flush=True)
+        os._exit(4)
+    ask("/up")
+    await asyncio.Event().wait()
+
+if "PORT" in os.environ or "FAILS" in os.environ:
+    sys.exit("the queue is not there")
+asyncio.run(work())
+"#;
+
+/// A repository whose pricing service has a worker, and a table that goes on
+/// with `pricing`.
+fn with_worker(pricing: &str) -> tempfile::TempDir {
+    let dir = repo(
+        BOTH,
+        &format!("workers = [[\"python3\", \"worker.py\"]]\n{pricing}"),
+    );
+    std::fs::write(dir.path().join("worker.py"), WORKER).unwrap();
+    dir
+}
+
+/// Waits until the services and workers have made this many calls that were
+/// answered. A session does not wait for a worker's own code to run.
+async fn answered(api: &Api, calls: usize) {
+    let done = || {
+        let events = api.events(Stream::Network).into_iter();
+        events.filter(|e| e.body["phase"] == "response").count()
+    };
+    let all = async {
+        while done() < calls {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let all = tokio::time::timeout(Duration::from_secs(30), all);
+    all.await.expect("the calls are answered");
+}
+
+#[tokio::test]
+async fn a_worker_runs_beside_its_service_on_the_worlds_clock() {
+    let dir = with_worker("");
+    let api = start(dir.path()).await.unwrap();
+    answered(&api, 1).await;
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    let shops = [
+        "received /count",
+        "answered /count",
+        "received /up",
+        "answered /up",
+    ];
+    assert_eq!(
+        service_events(&api),
+        shops.map(|e| format!("service:shop {e}"))
+    );
+    let calls = api.events(Stream::Network);
+    assert_eq!(calls[0].origin.as_ref().unwrap().process, "service:pricing");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_worker_that_does_not_start_is_a_tool_error_with_its_output() {
+    let dir = with_worker("env = { FAILS = \"1\" }");
+    // Python loads no probe with -S, so nothing connects before it exits.
+    rewrite(
+        dir.path(),
+        "spul.toml",
+        "\"worker.py",
+        "\"-S\", \"worker.py",
+    );
+    let error = start(dir.path()).await.err().unwrap();
+    assert_eq!(error.data.kind, ErrorKind::ToolError);
+    for part in ["worker 1 of service pricing", "the queue is not there"] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+    // Its service stopped too, and left its port free.
+    rewrite(dir.path(), "spul.toml", "\"-S\", ", "");
+    rewrite(dir.path(), "spul.toml", "FAILS", "WORKS");
+    let api = start(dir.path()).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_service_that_exits_while_its_worker_is_awaited_says_why() {
+    // The worker's program loads its probe only a while after it started.
+    let slow = "import subprocess, sys, time\ntime.sleep(20)\n\
+                subprocess.call([sys.executable, 'worker.py'])\n";
+    let dir = with_worker("env = { FADES = \"1\" }");
+    std::fs::write(dir.path().join("slow.py"), slow).unwrap();
+    rewrite(dir.path(), "spul.toml", "\"worker.py", "\"-S\", \"slow.py");
+    let fades = "if \"FADES\" in os.environ:\n    def fade():\n        \
+                 threading.Event().wait(0.5)\n        print('lost the database', flush=True)\n        \
+                 os._exit(3)\n    threading.Thread(target=fade).start()\n\n\
+                 http.server.ThreadingHTTPServer((";
+    rewrite(
+        dir.path(),
+        "app.py",
+        "http.server.ThreadingHTTPServer((",
+        fades,
+    );
+    let error = start(dir.path()).await.err().unwrap();
+    for part in ["service pricing exited", "3", "lost the database"] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_without_a_probe_runs_too() {
+    let dir = with_worker("probe = false");
+    let api = start(dir.path()).await.unwrap();
+    // On real time, which nothing here waits for.
+    answered(&api, 2).await;
+    api.send("shop", "GET", "/up").await;
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    assert_eq!(run.nondeterminism, ["service:pricing has no probe"]);
+}
+
+#[tokio::test]
+async fn a_worker_that_exits_fails_the_test_and_the_run_says_which() {
+    let dir = with_worker("env = { ENDS = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    answered(&api, 1).await;
+    let params = json!({"ms": 1000});
+    api.call(Method::ClockAdvance, params).await.unwrap();
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+    let said = api.events(Stream::Log).pop().unwrap();
+    assert_eq!(said.origin.unwrap().process, "service:pricing");
+    let text = said.body["text"].as_str().unwrap();
+    for part in ["worker 1", "4", "no such queue"] {
+        assert!(text.contains(part), "{text}");
     }
 }
 
