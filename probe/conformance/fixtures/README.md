@@ -33,6 +33,7 @@ query checks for it.
 what it signed for `api.mail.test`, with its key, and one that signed
 nothing. They are for these tests alone. `node/clients.mjs` is another service,
 which asks other machines through the clients that Node.js libraries bring.
+`python/clients.py` is what the Python fixtures share.
 
 A fixture uses the probe's API only where the probe is loaded, and runs
 unchanged without it.
