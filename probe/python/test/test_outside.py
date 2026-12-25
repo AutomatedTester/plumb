@@ -57,7 +57,7 @@ class Proxy:
 
     def env(self):
         url = "http://127.0.0.1:%d" % self.port
-        here = "localhost,127.0.0.1,::1"
+        here = "localhost,127.0.0.1,::1,[::1]"  # As Spul sets it.
         return {
             **{name: url for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")},
             "NO_PROXY": here,
@@ -449,3 +449,20 @@ print(json.dumps([said, blocked]))
     )
     assert blocked == []
     assert "Spul" not in said[0]
+
+
+def test_httpx_makes_its_clients_in_an_open_world(proxy):
+    code = """
+        import httpx
+        httpx.Client().close()
+        print(json.dumps(os.environ["NO_PROXY"]))
+    """
+    assert run(code, {**proxy.env(), "SPUL_OUTSIDE": "open"}) == "localhost,127.0.0.1,::1"
+
+
+def test_a_no_proxy_of_the_services_own_is_kept(proxy):
+    code = """
+        import urllib.request
+        print(json.dumps(bool(urllib.request.proxy_bypass("internal.shop.test"))))
+    """
+    assert run(code, {"NO_PROXY": "internal.shop.test"}) is True
