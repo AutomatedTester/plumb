@@ -349,6 +349,7 @@ ready = "/"
 
 [services.shop-django.env]
 ALLOWED_HOSTS = "shop-django,localhost"
+DEBUG = "false"
 SHOP_HTTPS = "false"
 SECRET_KEY = "for-tests-alone"
 POSTMARK_SERVER_TOKEN = "for-tests-alone"
@@ -362,9 +363,9 @@ engine = "postgres"
 [databases.shop-django.migrate]
 command = [".venv/bin/python", "manage.py", "migrate"]
 dir = "examples/shop-django"
-env = { SECRET_KEY = "for-tests-alone", POSTMARK_SERVER_TOKEN = "for-tests-alone" }
+env = { DEBUG = "false", SECRET_KEY = "for-tests-alone", POSTMARK_SERVER_TOKEN = "for-tests-alone" }
 inputs = [
   "examples/shop-django/basket/migrations", "examples/shop-django/catalogue/migrations",
   "examples/shop-django/customers/migrations", "examples/shop-django/orders/migrations",
-  "examples/shop-django/uv.lock",
+  "examples/shop-django/config/settings.py", "examples/shop-django/uv.lock",
 ]
