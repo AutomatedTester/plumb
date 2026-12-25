@@ -31,22 +31,26 @@ function library(name: string): string {
   return patches.has(name) ? name : name.replace(/-[0-9a-f]{16}$/, "");
 }
 
-// Loaders that a service runs under (tsx) take over how `require` runs a
-// file, and turn an ES module into a CommonJS one: another copy than the one
-// an import gets. So the probe requires with Node.js's own, taken before.
+// A loader that a service runs under (tsx) takes over how `require` runs a
+// file, and turns an ES module into a CommonJS one: another copy than the one
+// an import gets. So the probe requires with Node.js's own ways, as they were
+// before the loader came.
 type Extensions = Record<string, unknown>;
 const extensions = (Module as unknown as { _extensions: Extensions })._extensions;
-const runtimes: Extensions = { ...extensions };
+const own: Extensions = { ...extensions };
+
+function replaceExtensions(wanted: Extensions): void {
+  for (const key of Object.keys(extensions)) delete extensions[key];
+  Object.assign(extensions, wanted);
+}
 
 function requireFrom(from: string, specifier: string): unknown {
   const theirs = { ...extensions };
-  for (const key of Object.keys(extensions)) if (!(key in runtimes)) delete extensions[key];
-  Object.assign(extensions, runtimes);
+  replaceExtensions(own);
   try {
     return createRequire(from)(specifier);
   } finally {
-    for (const key of Object.keys(extensions)) delete extensions[key];
-    Object.assign(extensions, theirs);
+    replaceExtensions(theirs);
   }
 }
 
