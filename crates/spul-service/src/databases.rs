@@ -14,12 +14,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use spul_protocol::services::{unbuilt, BuiltBy, Database};
 use spul_protocol::tool::{ToolError, ToolResult};
+use tokio::sync::{watch, RwLock};
 
 use crate::postgres::{sql_files, unreadable, Postgres, Template};
 use crate::run::{is_withheld, Process};
@@ -31,8 +33,12 @@ const MIGRATE_TIMEOUT: Duration = Duration::from_secs(300);
 /// their migrations change. Clones share what they keep.
 #[derive(Debug, Clone, Default)]
 pub struct Databases {
-    slots: Arc<Mutex<HashMap<Vec<String>, Slot>>>,
+    slots: Arc<Mutex<HashMap<Vec<String>, Arc<Slot>>>>,
     led: Arc<BTreeMap<String, String>>,
+    /// Held to read by each call that builds or copies them.
+    under_way: Arc<RwLock<()>>,
+    /// Whether they are to be built no more.
+    stopping: Arc<watch::Sender<bool>>,
 }
 
 /// How one database is built, with those beside it.
@@ -116,9 +122,23 @@ impl Recipe {
     }
 }
 
-/// What is kept of one set of databases. Locked while they are built, so
-/// that slices starting together build them once.
-type Slot = Arc<tokio::sync::Mutex<Option<Built>>>;
+/// One set of databases.
+#[derive(Debug, Default)]
+struct Slot {
+    /// Locked while they are built, so that slices starting together build
+    /// them once.
+    kept: tokio::sync::Mutex<Kept>,
+    /// How many builds of them have failed.
+    failures: AtomicU64,
+}
+
+/// What is kept of one set of databases: the last build, or why it failed,
+/// with the hash of what it was from.
+#[derive(Debug, Default)]
+struct Kept {
+    built: Option<Built>,
+    failed: Option<([u8; 32], ToolError)>,
+}
 
 #[derive(Debug)]
 struct Built {
@@ -140,12 +160,33 @@ impl Databases {
     /// Starts a server with `databases`, each as its recipe leaves it. A
     /// migration or a command that fails is a tool error that names it.
     pub async fn serve(&self, databases: &BTreeMap<String, Recipe>) -> ToolResult<Postgres> {
+        let _under_way = self.under_way.read().await;
+        let mut stopping = self.stopping.subscribe();
+        // Dropping the build ends its command and its server.
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => Err(ToolError::Internal(
+                "Spul is shutting down: it builds no more databases".into(),
+            )),
+            served = self.built(databases) => served,
+        }
+    }
+
+    async fn built(&self, databases: &BTreeMap<String, Recipe>) -> ToolResult<Postgres> {
         let Some(from) = hash(databases)? else {
             return self.build(databases).await;
         };
         let slot = self.slot(databases);
-        let mut kept = slot.lock().await;
-        if let Some(built) = kept.as_ref().filter(|built| built.from == from) {
+        let came = slot.failures.load(Ordering::SeqCst);
+        let mut kept = slot.kept.lock().await;
+        // A build that failed while this waited is not tried again at once.
+        // One that hangs would otherwise take its whole time for each.
+        if slot.failures.load(Ordering::SeqCst) != came {
+            if let Some((_, why)) = kept.failed.as_ref().filter(|(of, _)| *of == from) {
+                return Err(why.clone());
+            }
+        }
+        if let Some(built) = kept.built.as_ref().filter(|built| built.from == from) {
             let template = built.template.clone();
             drop(kept);
             if let Ok(postgres) = template.clone().serve().await {
@@ -153,8 +194,8 @@ impl Databases {
             }
             // Something cleaned up temporary files, or moved Postgres: they
             // are built again, unless another slice has done so by now.
-            kept = slot.lock().await;
-            if let Some(built) = kept.as_ref().filter(|b| b.from == from) {
+            kept = slot.kept.lock().await;
+            if let Some(built) = kept.built.as_ref().filter(|b| b.from == from) {
                 if !Arc::ptr_eq(&built.template, &template) {
                     let template = built.template.clone();
                     drop(kept);
@@ -162,16 +203,28 @@ impl Databases {
                 }
             }
         }
-        *kept = None;
-        let template = Arc::new(self.build(databases).await?.into_template().await?);
+        *kept = Kept::default();
+        let template = match self.template(databases).await {
+            Ok(template) => template,
+            Err(why) => {
+                kept.failed = Some((from, why.clone()));
+                slot.failures.fetch_add(1, Ordering::SeqCst);
+                return Err(why);
+            }
+        };
         // A migration saved while they were built may be in them or not, so
         // they are for this slice alone.
         if hash(databases)? == Some(from) {
             let template = template.clone();
-            *kept = Some(Built { from, template });
+            kept.built = Some(Built { from, template });
         }
         drop(kept);
         template.serve().await
+    }
+
+    async fn template(&self, databases: &BTreeMap<String, Recipe>) -> ToolResult<Arc<Template>> {
+        let postgres = self.build(databases).await?;
+        Ok(Arc::new(postgres.into_template().await?))
     }
 
     async fn build(&self, databases: &BTreeMap<String, Recipe>) -> ToolResult<Postgres> {
@@ -185,14 +238,17 @@ impl Databases {
         Ok(postgres)
     }
 
-    fn slot(&self, databases: &BTreeMap<String, Recipe>) -> Slot {
+    fn slot(&self, databases: &BTreeMap<String, Recipe>) -> Arc<Slot> {
         let names = databases.keys().cloned().collect();
         let mut slots = self.slots.lock().expect("databases lock");
         slots.entry(names).or_default().clone()
     }
 
-    /// Deletes what it keeps. Servers already started go on.
-    pub fn forget(&self) {
+    /// Ends what is being built, waits until that has gone, and deletes what
+    /// it keeps. It builds no more. Servers already started go on.
+    pub async fn stop(&self) {
+        self.stopping.send_replace(true);
+        drop(self.under_way.write().await);
         self.slots.lock().expect("databases lock").clear();
     }
 }
@@ -213,11 +269,11 @@ fn hash(databases: &BTreeMap<String, Recipe>) -> ToolResult<Option<[u8; 32]>> {
                 add(name.as_bytes());
                 add(format!("{how:?}").as_bytes());
                 for input in inputs {
-                    hash_input(input, &mut add).map_err(|e| {
+                    hash_input(input, &mut add).map_err(|(path, e)| {
                         ToolError::Internal(format!(
                             "cannot read {}, an input of the command that builds database \
                              {name}: {e}",
-                            input.display()
+                            path.display()
                         ))
                     })?;
                 }
@@ -242,28 +298,36 @@ fn hash(databases: &BTreeMap<String, Recipe>) -> ToolResult<Option<[u8; 32]>> {
 }
 
 /// Adds a file, or every file under a directory by name, but what tools write
-/// there: hidden directories, Python's caches and installed packages. The
-/// build graph leaves those out of a database's node too.
-fn hash_input(input: &Path, add: &mut impl FnMut(&[u8])) -> std::io::Result<()> {
-    if !std::fs::metadata(input)?.is_dir() {
-        add(&std::fs::read(input)?);
+/// there: hidden directories, Python's caches and installed packages. What the
+/// build graph leaves out besides, such as build output, only has them built
+/// again more often. An error comes with the path it is about.
+fn hash_input(input: &Path, add: &mut impl FnMut(&[u8])) -> Result<(), (PathBuf, std::io::Error)> {
+    let at = |path: &Path| {
+        let path = path.to_path_buf();
+        move |e| (path, e)
+    };
+    if !std::fs::metadata(input).map_err(at(input))?.is_dir() {
+        add(&std::fs::read(input).map_err(at(input))?);
         return Ok(());
     }
-    let mut entries = std::fs::read_dir(input)?.collect::<Result<Vec<_>, _>>()?;
+    let entries = std::fs::read_dir(input).map_err(at(input))?;
+    let entries = entries.collect::<Result<Vec<_>, _>>();
+    let mut entries = entries.map_err(at(input))?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        let name = entry.file_name();
+        let (path, name) = (entry.path(), entry.file_name());
         let text = name.to_string_lossy();
-        // A link to a directory is not followed: it may lead back here.
-        if entry.file_type()?.is_dir() {
+        if entry.file_type().map_err(at(&path))?.is_dir() {
             if text.starts_with('.') || matches!(&*text, "node_modules" | "__pycache__") {
                 continue;
             }
-        } else if std::fs::metadata(entry.path()).map_or(true, |file| file.is_dir()) {
+        } else if !std::fs::metadata(&path).is_ok_and(|file| file.is_file()) {
+            // Not a link to a directory, which may lead back here, nor a
+            // server's socket or pipe, which nothing can be read from.
             continue;
         }
         add(name.as_encoded_bytes());
-        hash_input(&entry.path(), add)?;
+        hash_input(&path, add)?;
     }
     add(b"");
     Ok(())
@@ -400,10 +464,12 @@ mod tests {
             Err(e) => return eprintln!("skipped: {e}"),
         }
         // As a cleaner of temporary files does.
-        let kept = databases
-            .slot(&from)
+        let slot = databases.slot(&from);
+        let kept = slot
+            .kept
             .lock()
             .await
+            .built
             .as_ref()
             .unwrap()
             .template

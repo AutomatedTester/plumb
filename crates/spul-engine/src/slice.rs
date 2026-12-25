@@ -1708,7 +1708,6 @@ impl Slices {
         }
         // It starts no more services, and finishes its run.
         drop(self.checking.lock().await);
-        self.databases.forget();
     }
 
     pub(crate) async fn http_send(

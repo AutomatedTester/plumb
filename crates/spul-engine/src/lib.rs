@@ -492,6 +492,8 @@ impl Engine for Wired {
             drop(turn.lock());
             drop(asking.write());
         });
+        // First, so that no session that starts waits for them.
+        self.databases.stop().await;
         self.browsers.shutdown().await;
         self.slices.shutdown().await;
         let _ = tokio::time::timeout(STOP_CEILING, stopping).await;

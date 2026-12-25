@@ -152,6 +152,7 @@ impl Process {
                 }
             }
         }
+        self.group = None;
         #[cfg(windows)]
         if let Some(family) = self.family.take() {
             let _ = tokio::task::spawn_blocking(move || family.end(STOP_GRACE)).await;
@@ -176,6 +177,17 @@ impl Process {
     async fn drain(&mut self) {
         for reader in self.readers.drain(..) {
             let _ = timeout(DRAIN, reader).await;
+        }
+    }
+}
+
+impl Drop for Process {
+    /// Ends what still runs of it at once, where nothing has stopped it.
+    fn drop(&mut self) {
+        if let Some(group) = self.group.take() {
+            let mut kill = std::process::Command::new("kill");
+            kill.args(["-KILL", "--", &format!("-{group}")]);
+            let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     }
 }

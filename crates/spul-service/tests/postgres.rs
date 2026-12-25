@@ -383,3 +383,97 @@ async fn a_command_or_an_input_that_is_not_there_is_a_tool_error() {
         assert!(why.contains(wanted), "{why}");
     }
 }
+
+/// Whether anything still says that it runs, by adding to `beats`.
+#[cfg(unix)]
+async fn beats(dir: &Path) -> bool {
+    let read = || std::fs::read(dir.join("beats")).unwrap_or_default().len();
+    let before = read();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    read() != before
+}
+
+/// A command whose child adds to `beats` until it is ended.
+#[cfg(unix)]
+fn beating(dir: &Path, then: &str) -> BTreeMap<String, Recipe> {
+    let script = format!("(while :; do echo x >> beats; sleep 0.02; done) & {then}");
+    let migrate = json!({"command": ["sh", "-c", script], "inputs": ["input"]});
+    write(dir, "input", "1");
+    recipe(
+        dir,
+        "shop",
+        json!({"engine": "postgres", "migrate": migrate}),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_command_leaves_running_is_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = beating(dir.path(), "sleep 0.2");
+    let Some(pg) = serve(&Databases::default(), &from).await else {
+        return;
+    };
+    assert!(dir.path().join("beats").exists());
+    assert!(!beats(dir.path()).await);
+    pg.stop().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_ends_a_build_and_what_its_command_started() {
+    let Some(pg) = server().await else { return };
+    pg.stop().await.unwrap();
+    let databases = Databases::default();
+    let dir = tempfile::tempdir().unwrap();
+    let from = beating(dir.path(), "sleep 60");
+    let building = tokio::spawn({
+        let databases = databases.clone();
+        async move { databases.serve(&from).await.map(drop) }
+    });
+    while !dir.path().join("beats").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    databases.stop().await;
+    assert!(!beats(dir.path()).await);
+    let why = building.await.unwrap().unwrap_err().to_string();
+    assert!(why.contains("shutting down"), "{why}");
+}
+
+#[tokio::test]
+async fn calls_that_wait_for_a_build_that_fails_fail_with_it() {
+    let databases = Databases::default();
+    let (dir, from) = project(json!({}));
+    let tool = "import time\nopen('ran', 'a').write('x')\ntime.sleep(1)\nexit('no')\n";
+    write(dir.path(), "app/migrate.py", tool);
+    let three = tokio::join!(
+        databases.serve(&from),
+        databases.serve(&from),
+        databases.serve(&from)
+    );
+    for result in [three.0, three.1, three.2] {
+        let Err(why) = result else {
+            panic!("the command fails");
+        };
+        if !why.to_string().contains("database shop") {
+            cannot_run(why);
+            return;
+        }
+    }
+    assert_eq!(times_run(dir.path()), 1);
+    // A later call tries again.
+    assert!(databases.serve(&from).await.is_err());
+    assert_eq!(times_run(dir.path()), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_or_a_dead_link_among_the_inputs_is_passed_over() {
+    let (dir, from) = project(json!({}));
+    let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("app/db/s")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.path().join("app/db/link")).unwrap();
+    let Some(pg) = serve(&Databases::default(), &from).await else {
+        return;
+    };
+    pg.stop().await.unwrap();
+}

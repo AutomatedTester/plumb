@@ -310,6 +310,17 @@ fn a_migration_and_what_seeds_a_database_reach_the_services_on_it() {
 }
 
 #[test]
+fn the_hash_of_migrations_alone_is_what_tapes_were_recorded_from() {
+    let dir = repo();
+    let graph = graph(dir.path()).unwrap();
+    let hash = &graph.node_of("database:cart").unwrap().hash;
+    assert_eq!(
+        hash,
+        "sha256:a67b92eeaa0df94c98cbce7a98578e9f55ebd18bc15551e7a1cf748bbee0561d"
+    );
+}
+
+#[test]
 fn a_command_and_its_inputs_are_what_a_database_is_built_from() {
     let built = "migrate = { command = [\"bin/migrate\"], inputs = [\"app/db\", \"deep.ts\"] }";
     let toml = TOML.replace("migrations = \"app/db\"", built);
