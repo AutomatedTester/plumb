@@ -144,12 +144,14 @@ pub async fn check(root: &Path, paths: Vec<PathBuf>) -> u8 {
     }
 }
 
-/// A path as the user knows it: relative to the repository when inside it.
+/// A path as the user knows it: relative to the repository when inside it,
+/// and then spelled the same on every system.
 fn shown(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+    match path.strip_prefix(root) {
+        Ok(inside) if cfg!(windows) => inside.display().to_string().replace('\\', "/"),
+        Ok(inside) => inside.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -175,7 +177,7 @@ mod tests {
         }
         let found: Vec<_> = find(&[root.to_path_buf()])
             .into_iter()
-            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .map(|p| shown(root, &p))
             .collect();
         assert_eq!(
             found,

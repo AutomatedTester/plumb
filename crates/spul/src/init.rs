@@ -361,7 +361,19 @@ fn contents(path: &Path) -> io::Result<Option<Vec<u8>>> {
 fn names(root: &Path, dir: &str) -> Result<Vec<String>, (String, io::Error)> {
     let entries = match fs::read_dir(root.join(dir)) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Windows says so too when a file is where a directory above it
+            // would be made.
+            let at = root.join(dir);
+            if at
+                .ancestors()
+                .find(|a| a.exists())
+                .is_some_and(Path::is_file)
+            {
+                return Err((dir.into(), io::Error::other("a file is in its place")));
+            }
+            return Ok(Vec::new());
+        }
         Err(e) => return Err((dir.into(), e)),
     };
     let mut found: Vec<String> = entries
