@@ -324,11 +324,28 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
       <button onclick="add({ src: 'http://nowhere.test/' })">Broken</button>
       <button onclick="add({ src: '/none' })">None</button>
       <button onclick="add({ src: '/file' })">File</button>
-      <button onclick="add({ src: 'http://other.test/within' })">Within</button>"#;
+      <button onclick="add({ src: 'http://other.test/within' })">Within</button>
+      <button onclick="add({ src: '/seen' })">Seen</button>
+      <button onclick="add({ src: 'http://other.test/seen' })">Seen elsewhere</button>
+      <button onclick="add({ src: '/later' })">Later</button>"#;
+    // Work that begins some tasks after the frame's load event.
+    let seen = "<p>Seen</p><script>onload = () => new IntersectionObserver((_, o) => {
+      o.disconnect();
+      setTimeout(() => {}, 20);
+      }).observe(document.querySelector('p'))</script>";
+    let later = "<script>onload = () => {
+      const { port1, port2 } = new MessageChannel();
+      let left = 3;
+      port1.onmessage = () => --left ? port2.postMessage(0) : setTimeout(() => {}, 20);
+      port2.postMessage(0);
+      }</script>";
     let pages = [
         ("/", page),
         ("/framed", framed),
         ("http://other.test/framed", framed),
+        ("/seen", seen),
+        ("http://other.test/seen", seen),
+        ("/later", later),
         (
             "http://other.test/within",
             "<iframe src='http://app.test/none'></iframe>",
@@ -338,6 +355,9 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
         ("Write", 20.0),
         ("Same", 20.0),
         ("Other", 20.0),
+        ("Seen", 20.0),
+        ("Seen elsewhere", 20.0),
+        ("Later", 20.0),
         // A frame that says nothing, or never loads, holds nothing up.
         ("Empty", 0.0),
         ("Still", 0.0),
@@ -356,6 +376,27 @@ async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
         assert_eq!(app.says().await.len(), usize::from(button == "Write"));
         app.end().await;
     }
+}
+
+#[tokio::test]
+async fn a_frame_that_a_page_writes_hears_nothing_from_spul() {
+    let page = r#"<button onclick="fill()">Write</button><script>
+      function fill() {
+        const { contentDocument: d } = document.body.appendChild(document.createElement('iframe'));
+        d.open();
+        d.write("<script>addEventListener('message', (e) => parent.say(JSON.stringify(e.data)));" +
+          "setTimeout(() => parent.say('Written'), 20)<" + "/script>");
+        d.close();
+      }
+      </script>"#;
+    let Some(app) = app("", &[("/", page)]).await else {
+        return;
+    };
+    app.tap("Write").await;
+    // The page's own clock follows its frames'.
+    assert_eq!(app.says().await, ["Written at 0"]);
+    assert_eq!(app.at().await, 20.0);
+    app.end().await;
 }
 
 #[tokio::test]

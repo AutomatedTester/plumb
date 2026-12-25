@@ -1041,6 +1041,8 @@ interface FakeFrame {
   contentWindow: { closed: boolean } | null;
   src?: string;
   loading?: string;
+  sandbox?: { contains: (token: string) => boolean };
+  hasAttribute?: (name: string) => boolean;
 }
 
 /** A top window whose document holds these iframe elements. */
@@ -1107,25 +1109,55 @@ test("a frame with no probe, which cannot answer, is waited for only so long", a
   assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
 });
 
-test("a frame that is asked says how it stands, then answers", async () => {
+test("a frame that is asked looks a few times, says how it stands, then answers", async () => {
   const frame = installedFrame();
   await tick();
   frame.posted.length = 0;
-  frame.win.setTimeout(() => {}, 10);
   const answers: unknown[] = [];
   let stopped = false;
   frame.fire("message", {
     data: { spulAsk: true },
     source: {
       postMessage: (data: unknown) => {
-        assert.deepEqual(frame.data(), [{ spulFrame: ["timer 10ms"] }]);
+        assert.deepEqual(frame.data().at(-1), { spulFrame: ["timer 10ms"] });
         answers.push(data);
       },
     },
     stopImmediatePropagation: () => (stopped = true),
   });
-  assert.deepEqual(answers, [{ spulAnswer: true }]);
   assert.ok(stopped, "the page's own message listeners do not see the question");
+  // An observer's work, say, which begins tasks after the frame has loaded.
+  frame.win.setTimeout(() => {}, 10);
+  await tick();
+  assert.deepEqual(answers, [{ spulAnswer: true }]);
+});
+
+test("a frame of the page's own origin is asked without a message, which it could hear", async () => {
+  let answer: (() => void) | undefined;
+  const contentWindow = {
+    closed: false,
+    postMessage: () => assert.fail(),
+    __spulProbe: { handlers: {}, ask: (answered: () => void) => void (answer = answered) },
+  };
+  const top = withFrames([{ contentWindow }]);
+  top.t.recheck();
+  await tick();
+  top.loaded({ contentWindow });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe about:blank"] });
+  answer!();
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a frame that may run no scripts is not asked", async () => {
+  const contentWindow = { closed: false, postMessage: () => assert.fail() };
+  const top = withFrames([{ contentWindow, sandbox: { contains: () => false }, hasAttribute: () => true }]);
+  top.t.recheck();
+  await tick();
+  top.loaded({ contentWindow });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
 });
 
 test("what a frame reports as it loads is heard before the page is idle", async () => {
