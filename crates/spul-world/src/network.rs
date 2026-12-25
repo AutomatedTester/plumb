@@ -2760,14 +2760,17 @@ impl Task {
         (service.is_some() || !open).then(|| format!("{method} {url}"))
     }
 
-    /// Whether the gate records a request like `request`, from the network.
-    fn to_record(&self, request: &Value) -> bool {
+    /// Whether the gate records the request of an event, from the network.
+    fn to_record(&self, params: &Value) -> bool {
+        let request = &params["request"];
         let (Some(method), Some(url)) = (request["method"].as_str(), request["url"].as_str())
         else {
             return false;
         };
         let service = self.services.as_ref().and_then(|s| s.names(url));
-        service.is_none() && matches!(self.gate.clone().decide(method, url), Ok(Decision::Record))
+        let mut gate = self.gate.clone();
+        let decision = gate.decide_sent(method, url, loads_page(params), None);
+        service.is_none() && matches!(decision, Ok(Decision::Record))
     }
 
     /// The name of a redirect's next hop that the browser never announced
@@ -2924,7 +2927,7 @@ impl Task {
         // and no next hop.
         let key = (id.to_owned(), redirect_count);
         let hidden = self.hidden_failure(&key, params);
-        let to_record = self.to_record(&params["request"]);
+        let to_record = self.to_record(params);
         let decided = {
             let mut state = lock(&self.state);
             state.waiting.remove(&key);
