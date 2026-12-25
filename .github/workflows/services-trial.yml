@@ -36,21 +36,25 @@ jobs:
           for d in probe/python probe/conformance/samples/flask; do
             (cd $d && python -m venv .venv && .venv/Scripts/python -m pip install -q $(python -c "import tomllib;p=tomllib.load(open('pyproject.toml','rb'))['project'];print(' '.join(x.replace(' ','') for x in p['dependencies']+p['optional-dependencies']['test']))"))
           done
-      - name: The outside, again and again
+      - name: Redis, by a server that works alike
+        continue-on-error: true
+        run: |
+          choco install memurai-developer -y --no-progress > out/choco.log 2>&1 || tail -20 out/choco.log
+          net stop Memurai || true
+          ls "/c/Program Files/Memurai/memurai.exe"
+          echo 'SPUL_REDIS_SERVER=C:\Program Files\Memurai\memurai.exe' >> "$GITHUB_ENV"
+          echo "SPUL_REQUIRE_REDIS=1" >> "$GITHUB_ENV"
+      - name: Redis and BullMQ
         if: ${{ !cancelled() }}
         run: |
-          cd probe/conformance
-          for i in $(seq 1 12); do node --test --test-timeout=60000 --test-reporter=tap test/outside.test.ts > ../../out/outside-$i.log 2>&1 || true; grep -aE "^# (pass|fail)" ../../out/outside-$i.log | tr '\n' ' '; echo; grep -aE "not ok|error:" -A12 ../../out/outside-$i.log | grep -v duration | head -60 || true; done
-      - name: The two slices tests, again and again
-        if: ${{ !cancelled() }}
-        run: |
-          cargo nextest run -p spul-engine --test slices --stress-count 12 --no-fail-fast a_connection_past_the_proxy timers_of_the_worker > out/slices.log 2>&1 < /dev/null || true
-          grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" out/slices.log | head -80
+          cargo nextest run -p spul-service --test redis --stress-count 5 --no-fail-fast > out/redis.log 2>&1 < /dev/null || true
+          cargo nextest run -p spul-engine --test slices --stress-count 4 --no-fail-fast bullmq at_once > out/bullmq.log 2>&1 < /dev/null || true
+          grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" -A3 out/redis.log out/bullmq.log | cut -c1-600 | head -80
       - name: The service tests, again and again
         if: ${{ !cancelled() }}
         run: |
-          cargo nextest run -p spul-service --test services --test postgres --stress-count 10 --no-fail-fast stopping_a_service command > out/service.log 2>&1 < /dev/null || true
-          grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" out/service.log | head -80
+          cargo nextest run -p spul-service --test services --stress-count 25 --no-fail-fast stopping_a_service > out/service.log 2>&1 < /dev/null || true
+          grep -aE "FAIL|panicked|left:|right:|Summary|exited|Error" -A3 out/service.log | cut -c1-600 | head -80
       - name: The samples
         if: ${{ !cancelled() }}
         run: |
