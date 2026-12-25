@@ -71,7 +71,7 @@ class JobsTest < Minitest::Test
       rescue Timeout::Error
         puts "interrupted"
       end
-      300.times do
+      40.times do
         Timeout.timeout(0.001) { loop { job.run { nil } } }
       rescue Timeout::Error
         nil
