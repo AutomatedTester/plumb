@@ -312,7 +312,7 @@ fn paths_of(path: &Path) -> Vec<Alias> {
 
 /// A `tsconfig.json` without the comments and trailing commas that JSON does
 /// not allow.
-fn plain_json(text: &str) -> String {
+pub(crate) fn plain_json(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut quoted = false;
