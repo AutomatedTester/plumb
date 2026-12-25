@@ -42,9 +42,11 @@ jobs:
           # Everything but the parts below, and the static checks.
           - { part: spul ci, filter: "!cargo:,!npm:@spul/skill-scenarios,!npm:@spul/checkout" }
           - { part: checkout, filter: "npm:@spul/checkout" }
-          # The scenarios play one at a time, so two machines share the files.
-          - { part: skills 1, filter: "npm:@spul/skill-scenarios", node: "--test-shard=1/2" }
-          - { part: skills 2, filter: "npm:@spul/skill-scenarios", node: "--test-shard=2/2" }
+          # The scenarios play one at a time, so three machines share the
+          # files.
+          - { part: skills 1, filter: "npm:@spul/skill-scenarios", node: "--test-shard=1/3" }
+          - { part: skills 2, filter: "npm:@spul/skill-scenarios", node: "--test-shard=2/3" }
+          - { part: skills 3, filter: "npm:@spul/skill-scenarios", node: "--test-shard=3/3" }
           - { part: Rust engine, filter: "cargo:spul-engine" }
           - { part: Rust act and browser, filter: "cargo:spul-act,cargo:spul-browser" }
           - { part: "Rust build, gaps and bench", filter: "cargo:spul-build,cargo:spul-gaps,cargo:spul-bench" }
