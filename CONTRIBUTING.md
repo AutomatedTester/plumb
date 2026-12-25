@@ -64,6 +64,11 @@ it lists `.`. Its scripts run with the package manager that `packageManager`
 names, or else the one whose lockfile it has: `build`, then `test` (or
 `test:unit`), and `typecheck` (or `type-check` or `check-types`). Two packages
 of one name are an error.
+`node:test`, Vitest, Jest and Angular's `ng test` report each test by name,
+Vitest and Jest as `<package>::<file> > <suite> > <test>`: Spul has them write
+a report beside what they print, whatever the script calls them through, with
+nothing to set up. A script that says itself where to write one (`--outputFile`)
+passes or fails as a whole, as any other test script does.
 
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
