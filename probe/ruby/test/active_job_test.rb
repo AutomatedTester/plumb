@@ -22,8 +22,6 @@ class ActiveJobTest < Minitest::Test
       @accepting.report_on_exception = false
     end
 
-    def wait_for_process = Timeout.timeout(20) { sleep 0.02 until @peers.any? }
-
     def bodies(kind) = @peers.dup.flat_map(&:messages).select { |m| m.dig("body", "kind") == kind }
 
     # Waits until `count` records of jobs in this phase have arrived.
@@ -41,11 +39,13 @@ class ActiveJobTest < Minitest::Test
     skip PostgresServer.missing if PostgresServer.missing
     skip "no fork here" if mode == "fork" && !Process.respond_to?(:fork)
     env = { "DATABASE_URL" => PostgresServer.database("jobs_#{rand(1_000_000_000)}"), "MODE" => mode, **more }
+    runner = FakeDaemon.new(clock: "virtual", seed: 0)
+    # Rails takes a while to load, so both load at once.
+    runner.start(nil, file: APP, args: ["jobs"], env:)
+    jobs = Processes.new(runner)
     FakeDaemon.run(nil, file: APP, args: ["web"], env:) do |web, peer|
-      assert_equal "ready", web.line(20)
-      runner = FakeDaemon.new(clock: "virtual", seed: 0)
-      runner.start(nil, file: APP, args: ["jobs"], env:)
-      jobs = Processes.new(runner)
+      assert_equal %w[ready loaded], [web.line(60), runner.line(60)]
+      runner.go_on
       done = 0
       # Does it, and waits until all that the probe says of it has arrived.
       act = lambda do |line|
@@ -54,10 +54,10 @@ class ActiveJobTest < Minitest::Test
         peer.wait_for("the end of #{line}") { |m| m["items"]&.any? { |i| i["id"] == "done #{done}" } }
       end
       yield act, peer, jobs
-    ensure
-      runner&.end_politely
-      runner&.stop
     end
+  ensure
+    runner&.end_politely
+    runner&.stop
   end
 
   def queued(peer) = peer.messages.filter_map { |m| m["body"] }.select { |b| b["phase"] == "queued" }
@@ -112,7 +112,6 @@ class ActiveJobTest < Minitest::Test
 
   def test_a_job_is_due_exactly_when_its_queue_can_find_it
     running("async") do |act, web, jobs|
-      jobs.wait_for_process
       # A float of seconds holds neither of these times exactly.
       web.advance(7)
       act.call("NoteJob.perform_later")
@@ -128,7 +127,6 @@ class ActiveJobTest < Minitest::Test
 
   def test_a_job_taken_off_its_queue_is_cancelled
     running("async") do |act, web, jobs|
-      jobs.wait_for_process
       act.call("$one, *$two = Array.new(4) { NoteJob.set(wait: 1.hour).perform_later }")
       act.call("SolidQueue::Job.find_by(active_job_id: $one.job_id).discard")
       act.call("SolidQueue::Job.find_by(active_job_id: $two.pop.job_id).destroy")
@@ -151,7 +149,6 @@ class ActiveJobTest < Minitest::Test
 
   def test_a_job_its_queue_drops_is_cancelled
     running("async") do |act, web, jobs|
-      jobs.wait_for_process
       # Two of one kind at once: the second is not taken, or is dropped once due.
       act.call("OnceJob.perform_later('a'); OnceJob.perform_later('a')")
       assert_equal 1, queued(web).size
