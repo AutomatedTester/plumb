@@ -166,29 +166,28 @@ An app also reads the time in SQL: a column that defaults to `now()`, or a
 job queue that takes the jobs due by `now()`. In a session whose clock is
 virtual, `now()`, `transaction_timestamp()`, `statement_timestamp()` and
 `clock_timestamp()` give the session's time in every database Spul made,
-whatever the language or the library, with no change to the app:
+with no change to the app or its libraries:
 
-- Each database has a schema `spul`, which holds the session's time and
-  functions of those names that read it. The database's `search_path` is
-  `"$user", public, spul, pg_catalog`, so an unqualified name finds Spul's
-  function first, and what an app creates still goes in `public`. Postgres
-  does not copy that setting with a template, so each copy gets its own.
-- With no virtual clock, and while migrations run, the same functions give
-  the real time.
+- On its own server, Spul replaces those four functions in the template that
+  every database is made from. The new ones have the same names, in
+  `pg_catalog`, and read a table there with one row, `pg_catalog.spul_clock`,
+  which every role may read. While it is empty they give the real time, by
+  calling Postgres's own functions, which keep other names. A migration, a
+  dump and a framework that lists an app's tables see nothing new.
+- The table is empty while databases are built, and in a session with no
+  virtual clock.
 - The time is set before a session's services start, after a reset or a
   restored snapshot, and at each stop of the clock on its way to a new time,
   before any timer due then fires. A timer never finds the database behind it.
 - A column's default that is `CURRENT_TIMESTAMP` or another of SQL's keywords
-  for the time, which no function can replace, is rewritten to Spul's
-  function once the migrations have run.
-- A library that asks for `pg_catalog.now()` by its full name gets the real
-  time, unless Spul knows how to turn it. It knows pg-boss, which reads the
-  time in one function of its own, `job_now()`.
+  for the time, which are no functions, is rewritten to a function's call
+  once the databases are built.
 
-These still read the real clock: those keywords in a query or in a
-function's body, and a connection that sets a `search_path` of its own.
-Postgres itself always runs on real time, so its timeouts, locks and vacuum
-work as ever. A database that Spul did not make is left alone.
+These still read the real clock: the keywords in a query, in a function's
+body, or in the default of a table made after the services started; the
+constants `'now'` and `'today'`; and `age()` of one time. Postgres itself
+always runs on real time, so its timeouts, locks and vacuum work as ever. A
+database that Spul did not make is left alone.
 
 The time a queue reads is only half of what it needs. A worker that looks for
 jobs over and over goes on doing so on real time, and the probe says which
