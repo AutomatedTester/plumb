@@ -4,7 +4,9 @@
 
 import { after, before, test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import pg from "pg";
 import { FakeDaemon, type Connection, type Message, type RecordMessage } from "../src/daemon.ts";
 import { findPostgres, startPostgres, type Postgres } from "../src/postgres.ts";
@@ -43,8 +45,10 @@ interface Shop {
   rows(sql: string): Promise<unknown[]>;
 }
 
+const fixture = new URL("../fixtures/pg-boss/", import.meta.url);
+
 /** Starts the shop's web server, on a database of its own or of `other`; its worker starts when asked. `flags` are for the node that runs them. */
-async function shop(t: TestContext, seed = 7, other?: Shop, flags: string[] = []): Promise<Shop> {
+async function shop(t: TestContext, seed = 7, other?: Shop, flags: string[] = [], dir = fixture): Promise<Shop> {
   const name = other?.database ?? `shop${++shops}`;
   if (!other) postgres!.createDatabase(
     name,
@@ -55,7 +59,7 @@ async function shop(t: TestContext, seed = 7, other?: Shop, flags: string[] = []
   t.after(() => daemon.stop());
   let parts = 0;
   const start = async (file: string): Promise<Part> => {
-    const path = fileURLToPath(new URL(`../fixtures/pg-boss/${file}`, import.meta.url));
+    const path = fileURLToPath(new URL(file, dir));
     const probe: ProbeUnderTest = { ...node, start: [process.execPath, ...flags, path] };
     const env = { DATABASE_URL: url, SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: file, SPUL_SERVICE: "shop" };
     const starting = Service.start(probe, env);
@@ -134,6 +138,36 @@ test("the jobs of a service run by tsx are seen too", async (t) => {
   const { conn } = await worker();
   await step(conn, "finished", "receipt");
   assert.deepEqual(said(conn), ["started receipt", "finished receipt"]);
+});
+
+// As the build of a Next.js or Nuxt server leaves it, with only the database
+// driver outside: no hook on modules sees pg-boss, and its names are gone.
+test("the jobs of a service that has pg-boss in its own files are seen too", async (t) => {
+  // Where the driver is found, and nothing is part of the sources.
+  const modules = fileURLToPath(new URL("../node_modules/", import.meta.url));
+  mkdirSync(modules, { recursive: true });
+  const outdir = mkdtempSync(`${modules}.pg-boss-`);
+  t.after(() => rmSync(outdir, { recursive: true }));
+  await build({
+    entryPoints: ["web.mjs", "worker.mjs"].map((file) => fileURLToPath(new URL(file, fixture))),
+    outdir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    minify: true,
+    format: "esm",
+    platform: "node",
+    external: ["pg"],
+    banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' },
+  });
+  const { web, worker } = await shop(t, 7, undefined, [], pathToFileURL(`${outdir}/`));
+  const { job } = await web.post("/orders", { email: "ada@example.com" });
+  assert.equal((await step(web.conn, "queued", "receipt")).body.id, job);
+  const { conn } = await worker();
+  const finished = await step(conn, "finished", "receipt");
+  assert.equal(finished.origin.trace_id, TRACE_ID);
+  assert.deepEqual(said(conn), ["started receipt", "finished receipt"]);
+  await idle(conn);
+  assert.equal(conn.lastWork()!.next_due_ms, null);
 });
 
 test("a job whose transaction is rolled back was never queued", async (t) => {
