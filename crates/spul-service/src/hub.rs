@@ -259,6 +259,7 @@ impl Hub {
                         id: "first work report".into(),
                         detail: Some(format!("process {pid} has not reported its work yet")),
                         periodic: None,
+                        queued: None,
                         trace_id: None,
                     },
                 )),
@@ -652,6 +653,14 @@ impl Hub {
                 service: service.into(),
                 api,
                 detail,
+            }),
+            // No probe sends it yet: the engine will record it as a refused
+            // request, as spec/services.md says.
+            ServiceProbeMessage::Blocked { host, port } => event(HubEvent::Log {
+                session: session.into(),
+                service: service.into(),
+                level: LogLevel::Error,
+                text: format!("Spul refused a connection to {host}:{port}"),
             }),
             ServiceProbeMessage::Log { level, text } => event(HubEvent::Log {
                 session: session.into(),

@@ -77,8 +77,8 @@ impl<'a> Front<'a> {
     fn note(&self, message: &ProbeMessage) {
         let mut seen = self.seen.lock().expect("seen lock");
         match message {
-            ProbeMessage::Busy { reasons } => seen.reasons.clone_from(reasons),
-            ProbeMessage::Idle { version } => {
+            ProbeMessage::Busy { reasons, .. } => seen.reasons.clone_from(reasons),
+            ProbeMessage::Idle { version, .. } => {
                 seen.reasons.clear();
                 seen.version = *version;
             }
@@ -300,7 +300,7 @@ impl BrowserSession for Front<'_> {
                 self.note(&message);
                 Ok((document, message))
             }
-            version = self.waits() => Ok((None, ProbeMessage::Idle { version: version? })),
+            version = self.waits() => Ok((None, ProbeMessage::Idle { version: version?, soon_due_ms: None })),
         }
     }
     async fn show(&self) -> ToolResult<bool> {

@@ -122,7 +122,7 @@ async fn settle_with(
                 Err(_) => return Err(not_idle(ceiling, &pending)),
             };
         match message {
-            ProbeMessage::Busy { reasons } => {
+            ProbeMessage::Busy { reasons, .. } => {
                 let marks = match from {
                     SettleFrom::Input { .. } => reasons.len() == 1 && reasons[0] == INPUT,
                     SettleFrom::Load => reasons.iter().any(|r| r == LOAD),
@@ -139,7 +139,7 @@ async fn settle_with(
                 }
                 pending = reasons;
             }
-            ProbeMessage::Idle { version } if marks_left == 0 => {
+            ProbeMessage::Idle { version, .. } if marks_left == 0 => {
                 return Ok(Settled {
                     version,
                     logs,
@@ -203,6 +203,7 @@ mod tests {
     fn busy(reasons: &[&str]) -> ProbeMessage {
         ProbeMessage::Busy {
             reasons: reasons.iter().map(|r| r.to_string()).collect(),
+            soon_due_ms: None,
         }
     }
 
@@ -213,7 +214,10 @@ mod tests {
         let p = page_saying(vec![
             busy(&["input"]),
             busy(&["fetch GET /api/orders"]),
-            ProbeMessage::Idle { version: 7 },
+            ProbeMessage::Idle {
+                version: 7,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
@@ -225,9 +229,15 @@ mod tests {
     async fn a_load_after_the_input_says_the_page_was_replaced() {
         let p = page_saying(vec![
             busy(&["load"]), // the last navigation's, before this input
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
             busy(&["input"]),
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
@@ -238,7 +248,10 @@ mod tests {
             busy(&["input"]),
             busy(&["navigation"]),
             busy(&["load"]),
-            ProbeMessage::Idle { version: 1 },
+            ProbeMessage::Idle {
+                version: 1,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
@@ -249,9 +262,15 @@ mod tests {
     #[tokio::test]
     async fn an_idle_from_before_the_input_is_ignored() {
         let p = page_saying(vec![
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
             busy(&["input"]),
-            ProbeMessage::Idle { version: 4 },
+            ProbeMessage::Idle {
+                version: 4,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
@@ -264,9 +283,15 @@ mod tests {
         // Typing "42": a frame passed between the two keys.
         let p = page_saying(vec![
             busy(&["input"]),
-            ProbeMessage::Idle { version: 2 },
+            ProbeMessage::Idle {
+                version: 2,
+                soon_due_ms: None,
+            },
             busy(&["input"]),
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 2 }, SHORT)
             .await
@@ -279,9 +304,15 @@ mod tests {
     async fn a_busy_that_merely_includes_input_is_not_an_input_mark() {
         let p = page_saying(vec![
             busy(&["key pressed", "input"]),
-            ProbeMessage::Idle { version: 2 },
+            ProbeMessage::Idle {
+                version: 2,
+                soon_due_ms: None,
+            },
             busy(&["input"]),
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
@@ -291,7 +322,13 @@ mod tests {
 
     #[tokio::test]
     async fn after_a_load_the_first_idle_ends_the_wait() {
-        let p = page_saying(vec![busy(&["load"]), ProbeMessage::Idle { version: 1 }]);
+        let p = page_saying(vec![
+            busy(&["load"]),
+            ProbeMessage::Idle {
+                version: 1,
+                soon_due_ms: None,
+            },
+        ]);
         let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
         assert_eq!(s.version, 1);
     }
@@ -302,9 +339,15 @@ mod tests {
         // new page's probe starts busy with "load".
         let p = page_saying(vec![
             busy(&["timer"]),
-            ProbeMessage::Idle { version: 9 },
+            ProbeMessage::Idle {
+                version: 9,
+                soon_due_ms: None,
+            },
             busy(&["load", "fetch GET /app.js"]),
-            ProbeMessage::Idle { version: 1 },
+            ProbeMessage::Idle {
+                version: 1,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Load, SHORT).await.unwrap();
         assert_eq!(s.version, 1);
@@ -312,7 +355,10 @@ mod tests {
 
     #[tokio::test]
     async fn after_a_load_an_idle_without_the_new_page_is_not_idle() {
-        let p = page_saying(vec![ProbeMessage::Idle { version: 9 }]);
+        let p = page_saying(vec![ProbeMessage::Idle {
+            version: 9,
+            soon_due_ms: None,
+        }]);
         let err = settle(&p, SettleFrom::Load, SHORT).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
     }
@@ -320,10 +366,16 @@ mod tests {
     #[tokio::test]
     async fn after_an_advance_it_ends_on_the_idle_following_the_clock_mark() {
         let p = page_saying(vec![
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
             busy(&["clock"]),
             busy(&["fetch GET /api/runs"]),
-            ProbeMessage::Idle { version: 4 },
+            ProbeMessage::Idle {
+                version: 4,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Clock, SHORT).await.unwrap();
         assert_eq!(s.version, 4);
@@ -333,7 +385,10 @@ mod tests {
     async fn a_busy_that_merely_includes_clock_is_not_the_advance_mark() {
         let p = page_saying(vec![
             busy(&["fetch GET /a", "clock"]),
-            ProbeMessage::Idle { version: 3 },
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
         ]);
         let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
@@ -343,7 +398,13 @@ mod tests {
     async fn a_due_now_timer_still_in_flight_is_not_the_advance_mark() {
         // The page's own timer signalled just before the advance; its busy
         // ["timer"] and idle arrive first and must not end the settle.
-        let p = page_saying(vec![busy(&["timer"]), ProbeMessage::Idle { version: 3 }]);
+        let p = page_saying(vec![
+            busy(&["timer"]),
+            ProbeMessage::Idle {
+                version: 3,
+                soon_due_ms: None,
+            },
+        ]);
         let err = settle(&p, SettleFrom::Clock, SHORT).await.unwrap_err();
         assert_eq!(err.data.kind, ErrorKind::NotIdle);
     }
@@ -356,7 +417,10 @@ mod tests {
                 api: "Worker".into(),
                 detail: Some("/w.js".into()),
             },
-            ProbeMessage::Idle { version: 2 },
+            ProbeMessage::Idle {
+                version: 2,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
@@ -392,7 +456,10 @@ mod tests {
                 level: LogLevel::Warn,
                 text: "slow".into(),
             },
-            ProbeMessage::Idle { version: 2 },
+            ProbeMessage::Idle {
+                version: 2,
+                soon_due_ms: None,
+            },
         ]);
         let s = settle(&p, SettleFrom::Input { inputs: 1 }, SHORT)
             .await
