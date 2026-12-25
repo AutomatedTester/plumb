@@ -269,7 +269,7 @@ fn a_file_outside_the_repository_is_no_input() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    let targets = Npm::new(&t.path().join("repo")).targets().unwrap();
+    let targets = Npm::new(t.path().join("repo")).targets().unwrap();
     assert_eq!(targets.len(), 1);
     let repo = t.path().join("repo");
     for input in &targets[0].inputs {
