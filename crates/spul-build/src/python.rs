@@ -346,7 +346,12 @@ impl Project {
     /// Whether its tests are Django's: run by `manage.py test`, unless the
     /// project brings pytest, whose Django plugin then finds them.
     fn tested_by_django(&self) -> bool {
-        self.dir.join("manage.py").is_file() && !self.declares_pytest()
+        let pytest = |n: String| n == "pytest" || n.starts_with("pytest-");
+        let mut names = self
+            .test_requirements()
+            .into_iter()
+            .filter_map(requirement_name);
+        self.dir.join("manage.py").is_file() && !names.any(pytest)
     }
 
     fn venv_python(&self) -> PathBuf {
@@ -1309,7 +1314,7 @@ class Broken(SimpleTestCase):
         write(
             t.path(),
             "pyproject.toml",
-            "[project]\nname = \"shop\"\n[dependency-groups]\ndev = [\"pytest-django\", \"pytest\"]\n",
+            "[project]\nname = \"shop\"\n[dependency-groups]\ndev = [\"pytest-django\"]\n",
         );
         assert!(!by_django());
     }
