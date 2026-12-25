@@ -57,7 +57,7 @@ class Proxy:
 
     def env(self):
         url = "http://127.0.0.1:%d" % self.port
-        here = "localhost,127.0.0.1,::1"
+        here = "localhost,127.0.0.1,::1,[::1]"  # As Spul sets it.
         return {
             **{name: url for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")},
             "NO_PROXY": here,
