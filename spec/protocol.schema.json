@@ -388,7 +388,7 @@
           "additionalProperties": false
         },
         {
-          "description": "The document asked for url, a script, a style sheet or a preload that its HTML did not name. called: the browser reported a call to import(); always false in Firefox, which cannot tell. The probe reports the page busy until import.ended, and then until the code has run. See Code on demand in spec/probe.md. Replies null.",
+          "description": "The document asked for url, a script, a style sheet or a preload that its HTML did not name. called: this is a call to import(), as far as the browser can tell. The probe reports the page busy until import.ended, and then until the code has run. See Code on demand in spec/probe.md. Replies null.",
           "type": "object",
           "required": ["type", "url", "called"],
           "properties": { "type": { "const": "import.started" }, "url": { "type": "string" }, "called": { "type": "boolean" } },

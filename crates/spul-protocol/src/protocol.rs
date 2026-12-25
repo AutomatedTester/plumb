@@ -645,8 +645,8 @@ pub enum ProbeCommand {
     /// The document asked for `url`, a script, a style sheet or a preload
     /// that its HTML did not name: the probe reports the page busy until
     /// [`ImportEnded`](Self::ImportEnded), and then until the code has run.
-    /// `called` says that the browser reported a call to `import()`, which
-    /// Firefox cannot tell. Replies null.
+    /// `called` says that it is a call to `import()`, as far as the browser
+    /// can tell. Replies null.
     #[serde(rename = "import.started")]
     ImportStarted { url: String, called: bool },
     /// The request that [`ImportStarted`](Self::ImportStarted) named is

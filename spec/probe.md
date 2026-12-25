@@ -82,8 +82,9 @@ globalThis.__spulProbe = {
 - `import.started` tells a document that the browser reported a request of
   its own for `url`, code that it asked for after its HTML: a script, a
   style sheet or a preload. `called` says that the browser reported a call to
-  `import()`. Chrome does; Firefox cannot tell one from what a module needs,
-  so there it is always false. The probe reports the page busy with
+  `import()`. Chrome does. Firefox cannot tell one from what a module needs,
+  so there it is true only for the first module asked for since the page was
+  last idle. The probe reports the page busy with
   `import GET <url>` before it replies. The daemon takes no `idle` for the
   page's last word while one is unanswered.
 - `import.ended` tells it that this request is over. `loaded` says that it
@@ -155,10 +156,11 @@ Then the code has to run:
 - For a call to `import()`, the probe imports the same URL again, which
   resolves or rejects once the module has run, as the page's module map
   answers it. It does so only once every such request has ended and only if
-  none failed. After a failure the browser would ask the server again, and
+  none failed, and never for a URL that a script or link element has had, or
+  that an import map would change. After a failure the browser would ask the server again, and
   could run code that the page never ran. So nothing is asked for or run
   that the page did not ask for or run itself.
-- For everything else, which is all of it in Firefox, and after a failure,
+- For everything else, such as imports that overlap in Firefox, and after a failure,
   the probe gives the page two more real frames.
 
 Code that is there and awaits something that nothing pending will bring, such
