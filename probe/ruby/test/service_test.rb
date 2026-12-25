@@ -328,7 +328,7 @@ class ServiceTest < Minitest::Test
       require "concurrent"
       # As if from the gem's own file.
       turns = Queue.new
-      eval("Concurrent::TimerTask.new(execution_interval: 0.01) { turns << 1 }", binding, "/gems/solid_queue-1.0.0/lib/x.rb").execute
+      eval("Concurrent::TimerTask.new(execution_interval: 0.01) { turns << 1 }.execute", binding, "/gems/solid_queue-1.0.0/lib/x.rb")
       3.times { turns.pop }
       SpulProbe.declare("turned").call
       puts Concurrent::ScheduledTask.execute(0.01) { 5 }.value
