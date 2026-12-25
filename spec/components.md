@@ -56,8 +56,11 @@ Few components of a real app work with nothing around them. `wrapper` is a
 module whose default export is what the app would give them: for React, Vue
 and Svelte a component that renders what it is given (its `children`, its
 default slot) inside the providers, router or theme it needs; for Angular an
-`ApplicationConfig`, whose providers the component is started with. A project
-that needs more writes a harness of its own.
+`ApplicationConfig`, whose providers the component is started with. For Vue
+it may be a plugin instead, which the harness gives to `app.use`: an object
+with an `install(app)` function that is not itself a component (it has no
+`setup`, `render` or `template`). That is how an app installs its stores and
+its router. A project that needs more writes a harness of its own.
 
 Any other framework, or none, has a harness module, written once per
 project, that says how to mount one of its components:
@@ -79,8 +82,9 @@ What compiles it is the project's own bundler, so a component is built as
 the app builds it:
 
 - `vite`: the project's own Vite, with its configuration, plugins and
-  aliases, in production mode as `vite build` runs it (in development mode
-  under `spul watch`). Only what makes the page its entry is Spul's.
+  aliases, in production mode as `vite build` runs it, under `spul watch`
+  too: a component is never tested in one mode and passed in another. Only
+  what makes the page its entry is Spul's.
 - `angular`: the Angular CLI's own application builder, with the project's
   build options in `angular.json`.
 - `esbuild`: the repository's esbuild. TypeScript is compiled as the
