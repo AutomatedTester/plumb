@@ -1129,6 +1129,11 @@ mod tests {
                 .map(|targets| self.run_tests(targets))
                 .collect()
         }
+        fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(format!("check {}", targets.join(",")));
+            Ok(Vec::new())
+        }
         fn check(&self) -> ToolResult<Vec<RunItem>> {
             self.calls.lock().unwrap().push("check".into());
             if self.broken_check {
@@ -1259,12 +1264,12 @@ mod tests {
         let r = driver.test(&all()).unwrap();
         assert_eq!(outcomes(&r), outcomes(&alone));
         let calls = repo.fake.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls.len(), 3, "{calls:?}");
         let order = |c: &str| ["lib", "app", "tool"].map(|t| c.find(&format!("fake:{t}")));
         let [lib, app, tool] = order(&calls[0]);
         assert!(calls[0].starts_with("test together "), "{calls:?}");
         assert!(lib < app && tool.is_some(), "{calls:?}");
-        assert_eq!(calls[1], "check");
+        assert_eq!(calls[2], "check");
     }
 
     #[test]
@@ -1360,7 +1365,7 @@ mod tests {
         d.test(&affected()).unwrap();
         repo.fake.calls();
         let r = d.test(&all()).unwrap();
-        assert_eq!(repo.fake.calls().len(), 3 + 1);
+        assert_eq!(repo.fake.calls().len(), 3 + 2);
         assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Pass));
     }
 
@@ -1376,17 +1381,19 @@ mod tests {
     }
 
     #[test]
-    fn affected_or_filtered_tests_leave_the_checks_out() {
+    fn affected_tests_run_no_checks_and_filtered_ones_only_their_targets() {
         let repo = Repo::new();
         let d = repo.driver();
         d.test(&affected()).unwrap();
+        let calls = repo.fake.calls();
+        assert!(calls.iter().all(|c| c.starts_with("test ")), "{calls:?}");
         d.test(&TestRunParams {
             selection: Selection::All,
             filter: Some("lib".into()),
             max_bytes: None,
         })
         .unwrap();
-        assert!(!repo.fake.calls().contains(&"check".to_string()));
+        assert_eq!(repo.fake.calls(), ["test fake:lib", "check fake:lib"]);
     }
 
     #[test]
@@ -1413,7 +1420,7 @@ mod tests {
                 max_bytes: None,
             })
             .unwrap();
-        assert_eq!(repo.fake.calls(), ["test fake:app"]);
+        assert_eq!(repo.fake.calls(), ["test fake:app", "check fake:app"]);
         assert_eq!(
             outcomes(&r),
             [
@@ -1437,9 +1444,17 @@ mod tests {
 
     #[test]
     fn a_filter_can_name_several_targets_and_leave_some_out() {
-        assert_eq!(filtered("app,tool"), ["test fake:app", "test fake:tool"]);
-        assert_eq!(filtered("app, tool"), ["test fake:app", "test fake:tool"]);
-        assert_eq!(filtered("fake:,!lib"), ["test fake:app", "test fake:tool"]);
+        for filter in ["app,tool", "app, tool", "fake:,!lib"] {
+            assert_eq!(
+                filtered(filter),
+                [
+                    "test fake:app",
+                    "test fake:tool",
+                    "check fake:app,fake:tool"
+                ],
+                "{filter}"
+            );
+        }
     }
 
     /// Nothing tested is not a pass: the name may be misspelt.
@@ -1447,7 +1462,7 @@ mod tests {
     fn a_filter_that_keeps_nothing_is_a_tool_error() {
         let repo = Repo::new();
         let d = repo.driver();
-        for filter in ["ghost", "!app,app"] {
+        for filter in ["ghost", "!app,app", "!fake:"] {
             let filter = Some(filter.to_string());
             let test = d.test(&TestRunParams {
                 selection: Selection::Affected,
@@ -1495,8 +1510,8 @@ mod tests {
     fn a_filter_that_only_leaves_out_keeps_the_checks() {
         assert_eq!(
             filtered("!lib,!tool"),
-            ["test fake:app", "check"],
-            "everything but those two"
+            ["test fake:app", "check fake:app", "check"],
+            "the checks of what it keeps, and those of no one target"
         );
         assert_eq!(filtered("!lib,!tool,!check:"), ["test fake:app"]);
     }
@@ -1581,7 +1596,7 @@ mod tests {
         let r = d.ci().unwrap();
         let calls = repo.fake.calls();
         assert_eq!(calls[0], "build fake:lib,fake:app,fake:tool");
-        assert_eq!(calls.len(), 1 + 3 + 1, "{calls:?}");
+        assert_eq!(calls.len(), 1 + 3 + 2, "{calls:?}");
         assert_eq!(r.outcome, Outcome::Pass);
         assert_eq!(r.items.len(), 3 + 6 + 1);
     }

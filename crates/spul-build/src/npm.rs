@@ -1318,7 +1318,10 @@ mod tests {
             r#"{"name":"@x/b","scripts":{"typecheck":"node -e \"console.log('src/b.ts(1,7): error TS2322: no'); process.exit(2)\""}}"#,
         );
         write(r, "packages/c/package.json", r#"{"name":"@x/c"}"#);
-        let items = Npm::new(r).check().unwrap();
+        let both = ["npm:@x/a".to_string(), "npm:@x/b".to_string()];
+        let one = Npm::new(r).check_targets(&both[..1]).unwrap();
+        assert_eq!(one.len(), 1, "only the packages asked for: {one:?}");
+        let items = Npm::new(r).check_targets(&both).unwrap();
         let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
         assert_eq!(
             got,

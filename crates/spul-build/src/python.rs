@@ -1222,7 +1222,9 @@ mod tests {
         write(t.path(), "a/.venv/broken.py", "def (\n");
         write(t.path(), "b/pyproject.toml", "[project]\nname = \"b\"\n");
         write(t.path(), "b/pkg/bad.py", "def f(:\n    pass\n");
-        let items = Python::new(t.path()).check().unwrap();
+        let items = Python::new(t.path())
+            .check_targets(&["py:a".into(), "py:b".into()])
+            .unwrap();
         let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
         assert_eq!(
             got,
@@ -1280,7 +1282,9 @@ mod tests {
         write(t.path(), "ok.py", "x = 1\n");
         write(t.path(), "env/pyvenv.cfg", "");
         write(t.path(), "env/lib/broken.py", "def (\n");
-        let items = Python::new(t.path()).check().unwrap();
+        let items = Python::new(t.path())
+            .check_targets(&["py:a".into()])
+            .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].outcome, ItemOutcome::Pass, "{items:?}");
     }
