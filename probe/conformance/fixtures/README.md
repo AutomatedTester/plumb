@@ -15,8 +15,9 @@ same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
 | `/later?ms=N` | 200 `later N`, after a timer of `N` ms on the runtime's clock |
 | `/now` | JSON `{"now": <the runtime's wall clock in ms>, "monotonic": <its monotonic clock in ms>}` |
 | `/random` | JSON `{"random": <the runtime's random float>}` |
-| `/call?url=U` | 200 with the body of `GET U`, made with the runtime's usual HTTP client (`fetch` in Node.js, `urllib.request` in Python, `ClientSession` on aiohttp); `via=http` uses the lower-level one (`http.get`, `http.client`) |
+| `/call?url=U` | 200 with the body of `GET U`, made with the runtime's usual HTTP client (`fetch` in Node.js, `urllib.request` in Python, `ClientSession` on aiohttp); `via=http` uses the lower-level one (`http.get`, `http.client`), and `via=own` that one with an agent of its own that trusts only the certificate in the file `OTHER_CA` |
 | `POST /call` | the same, with `U` as the request's body, read in full before the call |
+| `/connect?host=H&port=N` | 200 `connected` once a TCP connection to `H` at `N` is made, or 502 with the error |
 | `/declare?id=X` | declares work `X` through the probe's API, 200 |
 | `/end?id=X` | ends the work declared as `X`, 200 |
 | `/job?id=X&ms=N` | queues job `X` of kind `send-receipt` on queue `jobs` through the probe's API, answers 202 `queued`, then after a timer of `N` ms runs it; with `fail=1` the job fails with `boom` |
@@ -26,6 +27,11 @@ same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
 The `http.server` fixture has no Postgres driver (it uses the standard
 library only), so it does not answer `/query` or `/sleep` and the suite skips the
 query checks for it.
+
+`outside/` has the certificates of the stand-in for Spul's proxy: `ca.pem`,
+what it signed for `api.mail.test`, with its key, and one that signed
+nothing. They are for these tests alone. `node/clients.mjs` is another service,
+which asks other machines through the clients that Node.js libraries bring.
 
 A fixture uses the probe's API only where the probe is loaded, and runs
 unchanged without it.

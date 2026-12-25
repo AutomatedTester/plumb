@@ -69,6 +69,12 @@ impl Running {
         self.process.exited()
     }
 
+    /// If it has exited, that it did so, quoting what is known of its output.
+    pub fn how_exited(&mut self) -> Option<ToolError> {
+        let status = self.exited()?;
+        Some(failed(&self.process, &format!("exited ({status})")))
+    }
+
     /// If it has exited, that it did so (`when`), quoting its output.
     pub async fn why_exited(&mut self, when: &str) -> Option<ToolError> {
         self.process.why_exited(when).await
@@ -219,11 +225,13 @@ pub fn is_withheld(name: &str) -> bool {
     name == "PORT"
         || name == "DATABASE_URL"
         || name.starts_with("SPUL_")
+        // It would send past Spul's proxy what the others do not name.
+        || name.eq_ignore_ascii_case("ALL_PROXY")
         || otlp::OVERRIDES.contains(&name)
 }
 
 /// Starts `planned` with `vars` added to Spul's own environment, less
-/// `PORT`, `DATABASE_URL`, every `SPUL_` variable Spul itself has and
+/// `PORT`, `DATABASE_URL`, `ALL_PROXY`, every `SPUL_` variable Spul itself has and
 /// those that would keep its spans from Spul ([`otlp::OVERRIDES`]), and
 /// waits up to `limit` for it to be ready. A port already taken, a service
 /// that exits first or one not ready in time (which is stopped) is a tool
@@ -310,6 +318,15 @@ impl Process {
             let name = name.to_string_lossy();
             if is_withheld(&name) {
                 command.env_remove(name.as_ref());
+            }
+        }
+        // So that tools do not ask for news of themselves in a test.
+        for (name, value) in [
+            ("npm_config_update_notifier", "false"),
+            ("NO_UPDATE_NOTIFIER", "1"),
+        ] {
+            if std::env::var_os(name).is_none() {
+                command.env(name, value);
             }
         }
         command.envs(vars);
