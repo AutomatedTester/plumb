@@ -66,6 +66,7 @@ globalThis.__spulProbe = {
   | `clock.advance` | `ProbeClockState`: `{ now_ms, fired, pending, next_due_ms }` |
   | `clock.now` | `ProbeClockState` |
   | `navigation.ended` | `null` |
+  | `import.started` | `null` |
 
   `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
   `Node`'s `bounds`. `register` declares app work: periodic work is never
@@ -76,6 +77,12 @@ globalThis.__spulProbe = {
 
 - `navigation.ended` tells the top-level document that its navigation to
   `url` is over and brought no new page (see "Leaving the page").
+
+- `import.started` tells a document that the browser reported a request of
+  its own for a script that `import()` may have asked for. The probe reports
+  the page busy with `import GET <url>` before it replies, until the module
+  has run or failed. The daemon takes no `idle` for the page's last word
+  while one is unanswered.
 
 - A missing hook, a missing handler, a thrown error or a rejected promise
   is a tool error, never a pass or a fail.
@@ -132,7 +139,12 @@ not taken for settled while the code that draws it is on its way. A script
 element shows both ends in the page. An `import()` is syntax that a page
 cannot watch, so its start is the request, which the world sees; its end is
 when importing the same URL again resolves or rejects, since the page's
-module map answers that once the module has run.
+module map answers that once the module has run. The daemon says that it
+started with `import.started`. The probe never imports what the page only
+asked to have at hand: for a URL that a `modulepreload` or `preload` link
+names, the end is that link's `load` or `error`, because importing it could
+run code the page never runs. It sends nothing for code it follows already,
+such as a script element's.
 
 An answer can wait for the clock to move (a delay in the world, a service's
 own timer), and settling does not wait for that answer. So neither

@@ -201,7 +201,8 @@ export type ProbeCommand =
   | { type: "clock.advance"; to_ms: number }
   | { type: "clock.now" }
   /** The navigation to url ended and brought no new page: stop waiting for one. */
-  | { type: "navigation.ended"; url: string };
+  | { type: "navigation.ended"; url: string }
+  | { type: "import.started"; url: string };
 
 /** The reply to a snapshot command. */
 export interface ProbeSnapshot {
@@ -235,6 +236,7 @@ export interface ProbeReplies {
   register: null;
   mark: null;
   "navigation.ended": null;
+  "import.started": null;
   "clock.advance": ProbeClockState;
   "clock.now": ProbeClockState;
 }

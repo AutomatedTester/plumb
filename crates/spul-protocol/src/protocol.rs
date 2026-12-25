@@ -614,8 +614,8 @@ pub const BUSY_HYDRATION: &str = "hydration";
 
 /// From the daemon to the in-page probe. The reply is a [`ProbeSnapshot`]
 /// for `snapshot`, a [`ProbeHitTest`] for `hitTest`, a [`ProbeClockState`]
-/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`
-/// and `navigation.ended`.
+/// for `clock.advance` and `clock.now`, and `null` for `register`, `mark`,
+/// `navigation.ended` and `import.started`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum ProbeCommand {
@@ -642,6 +642,11 @@ pub enum ProbeCommand {
     /// waiting for one. Replies null.
     #[serde(rename = "navigation.ended")]
     NavigationEnded { url: String },
+    /// The browser asked for `url`, a script that the page may have asked
+    /// for with `import()`: the probe reports the page busy until the module
+    /// has run or failed. Replies null.
+    #[serde(rename = "import.started")]
+    ImportStarted { url: String },
 }
 
 /// The probe's reply to [`ProbeCommand::Snapshot`].
