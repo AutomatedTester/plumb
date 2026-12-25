@@ -240,6 +240,7 @@ fn a_manifest_that_is_not_as_it_should_be_spoils_only_its_own_package() {
         driver(t.path(), managers.path())
             .build(&BuildRunParams {
                 targets: Some(vec!["npm:wrong".into()]),
+                filter: None,
                 max_bytes: None,
             })
             .unwrap()
@@ -442,6 +443,7 @@ fn a_package_manager_that_is_not_installed_is_a_tool_error_that_says_so() {
     let report = driver(t.path(), none.path())
         .build(&BuildRunParams {
             targets: None,
+            filter: None,
             max_bytes: None,
         })
         .unwrap();
@@ -486,6 +488,7 @@ fn what_spul_keeps_in_the_package_at_the_root_is_not_its_output() {
     let build = || {
         let params = BuildRunParams {
             targets: None,
+            filter: None,
             max_bytes: None,
         };
         let mut report = driver(t.path(), managers.path()).build(&params).unwrap();
@@ -521,6 +524,7 @@ fn a_package_with_another_inside_it_runs_its_own_script_alone() {
     ]);
     let params = BuildRunParams {
         targets: Some(vec!["npm:shop".into(), "npm:bare".into()]),
+        filter: None,
         max_bytes: None,
     };
     let driver = Driver::new(t.path()).with_adapter(Npm::new(t.path()));
