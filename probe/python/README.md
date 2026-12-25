@@ -104,11 +104,14 @@ Procrastinate asks the database which jobs are due, and a database keeps real
 time. Under the virtual clock each of the worker's connections therefore asks
 with a temporary copy of Procrastinate's function that reads the probe's
 clock, so a job tried again in ten minutes runs once the clock has moved ten
-minutes. That needs `PsycopgConnector`; with another connector the database's
-clock decides, which is reported as `escaped`. The worker's own queries, and
+minutes. That needs `PsycopgConnector` and a role that may make temporary
+functions; otherwise the database's clock decides, which is reported as
+`escaped`, as is a Procrastinate before 3.2. The worker's own queries, and
 its look for new jobs every few seconds, are neither work nor recorded. A job
 deferred in a savepoint that is rolled back, in a transaction that commits,
-is recorded as queued though it never runs.
+is recorded as queued though it never runs. A worker that runs without the
+probe hands the trace to the job as one more argument, `spul_traceparent`,
+which it does not know: give the probe to both sides.
 
 Not yet: other ASGI and WSGI servers (hypercorn, daphne, uWSGI), asyncpg's
 `executemany`, cursors and `copy_*`, psycopg's server-side cursors,

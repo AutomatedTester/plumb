@@ -45,6 +45,11 @@ _real_module = types.ModuleType("time", _time.__doc__)
 _real_module.__dict__.update(vars(_time))
 _real_time = _time.time
 _real_monotonic = _time.monotonic
+
+#: What ``time.monotonic`` says when the clock starts. No machine has been up
+#: for no time at all, and libraries take 0 for long ago: psycopg's pool does
+#: not keep a connection made at 0.
+UPTIME_S = 1000
 _real_call_at = asyncio.base_events.BaseEventLoop.call_at
 
 #: Libraries whose own timers (keep-alive, timeouts) the service does not
@@ -88,7 +93,7 @@ def _runtime_call_at(loop, when, callback, *args, context=None):
 
 class _Timer(asyncio.TimerHandle):
     """An asyncio timer on the virtual clock. ``_when`` is in loop time
-    (seconds since the clock started); ``due`` in ``Date.now`` milliseconds."""
+    (``time.monotonic``'s); ``due`` in ``Date.now`` milliseconds."""
 
     def __init__(self, clock, due, seq, when, callback, args, loop, context, internal=False):
         super().__init__(when, callback, args, loop, context)
@@ -124,7 +129,8 @@ class VirtualClock:
         self.seed = seed
         #: For ``uuid.uuid4``, apart from the ``random`` module's own stream.
         self.random = _random.Random(seed)
-        #: Called once ``clock.advance`` has moved the clock.
+        #: Called once ``clock.advance`` has moved the clock, before the
+        #: daemon hears what is left to do.
         self.moved = []
         #: For the timers of ``SERVERS``.
         self.real_timers = _RealTimers()
@@ -145,8 +151,9 @@ class VirtualClock:
         return self._released_at is not None
 
     def monotonic(self):
-        """Seconds since the clock started: ``time.monotonic`` and the loop's."""
-        return (self.now - self.start) / 1000.0
+        """``time.monotonic`` and the loop's: ``UPTIME_S`` when the clock
+        starts."""
+        return (self.now - self.start) / 1000.0 + UPTIME_S
 
     def _busy(self):
         busy = getattr(self._hooks, "busy", None)
@@ -208,7 +215,7 @@ class VirtualClock:
         if self.released:
             return _runtime_call_at(loop, when, callback, *args, context=context)
         with self._lock:
-            due = self.start + when * 1000.0
+            due = self.start + (when - UPTIME_S) * 1000.0
             timer = _Timer(self, due, next(self._seq), when, callback, args, loop, context, internal)
             now = due <= self._now
             if not now:
@@ -298,9 +305,9 @@ class VirtualClock:
             with self._lock:
                 for timer in waiting:
                     heapq.heappush(self._library, (timer.due, timer.seq, timer))
-        self._hooks.changed()
         for moved in list(self.moved):
             moved()
+        self._hooks.changed()
         return self.state(fired)
 
     def _run_on_loop(self, timer):
@@ -538,7 +545,7 @@ def install(clock, escaped):
     _time.time = lambda: clock.now / 1000.0
     _time.time_ns = lambda: int(round(clock.now * 1_000_000))
     _time.monotonic = clock.monotonic
-    _time.monotonic_ns = lambda: int(round((clock.now - clock.start) * 1_000_000))
+    _time.monotonic_ns = lambda: int(round((clock.now - clock.start) * 1_000_000)) + UPTIME_S * 1_000_000_000
     _time.perf_counter = clock.monotonic
     _time.perf_counter_ns = _time.monotonic_ns
 

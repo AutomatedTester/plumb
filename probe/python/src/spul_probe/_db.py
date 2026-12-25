@@ -181,7 +181,7 @@ def instrument_asyncpg(probe):
 
 def instrument_psycopg(probe):
     """Instruments psycopg (version 3) once it is imported."""
-    after_import("psycopg._connection_base", _instrument_psycopg_connection)
+    after_import("psycopg.connection", _instrument_psycopg_connection)
     after_import("psycopg.cursor", lambda module: _instrument_psycopg_cursors(probe, module))
     after_import("psycopg.cursor_async", lambda module: _instrument_psycopg_many_async(probe, module.AsyncCursor))
     # What its pools check a connection with.
@@ -246,6 +246,9 @@ def once_committed(report, connection=None, django=None):
             report()
     elif getattr(connection, "pgconn", None) is None or _is_idle(connection):
         report()
+    elif getattr(connection, "_pipeline", None) is not None:
+        # Its commit is answered some time later, with other statements.
+        report()
     else:
         connection.__dict__.setdefault("_spul_committed", []).append(report)
 
@@ -261,27 +264,54 @@ def _instrument_psycopg_connection(module):
     # Commits and rolls back, for sync and async connections alike.
     @functools.wraps(exec_command)
     def _exec_command(self, *args, **kwargs):
-        result = yield from exec_command(self, *args, **kwargs)
-        if "_spul_committed" in self.__dict__ and _is_idle(self):
-            reports = self.__dict__.pop("_spul_committed")
-            # What failed is rolled back when it is told to commit.
-            if (getattr(result, "command_status", None) or b"").startswith(b"COMMIT"):
-                for report in reports:
-                    report()
-        return result
+        result = None
+        try:
+            result = yield from exec_command(self, *args, **kwargs)
+            return result
+        finally:
+            _ended(self, result)
 
     BaseConnection._exec_command = _exec_command
+
+
+def _ended(connection, result):
+    """What was waiting for ``connection`` to commit is reported if
+    ``result``, of the statement it just ran, says that it has, and dropped if
+    the transaction ended in any other way."""
+    if "_spul_committed" not in connection.__dict__:
+        return
+    # What failed is rolled back when it is told to commit.
+    status = getattr(result, "command_status", None) or b""
+    # A transaction prepared for a two-phase commit has yet to end.
+    if status.startswith(b"PREPARE TRANSACTION"):
+        return
+    if not (status.startswith((b"COMMIT", b"BEGIN")) or _is_idle(connection)):
+        return
+    reports = connection.__dict__.pop("_spul_committed")
+    if status.startswith(b"COMMIT"):
+        for report in reports:
+            report()
 
 
 def _instrument_psycopg_cursors(probe, module):
     BaseCursor = module.BaseCursor
     Cursor = module.Cursor
-    execute_gen = BaseCursor._execute_gen
+    execute_gen_ = BaseCursor._execute_gen
     executemany = Cursor.executemany
+
+    def execute_gen(self, *args, **kwargs):
+        done = False
+        try:
+            result = yield from execute_gen_(self, *args, **kwargs)
+            done = True
+            return result
+        finally:
+            # The application may commit with a statement of its own.
+            _ended(self._conn, getattr(self, "pgresult", None) if done else None)
 
     # Runs a query for sync and async cursors alike: each step of it waits
     # for the server.
-    @functools.wraps(execute_gen)
+    @functools.wraps(execute_gen_)
     def _execute_gen(self, query, params=None, **kwargs):
         if _unseen(self):
             return (yield from execute_gen(self, query, params, **kwargs))
