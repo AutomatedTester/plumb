@@ -86,11 +86,11 @@ class ServiceTest < Minitest::Test
   end
 
   def test_the_time_is_exact
-    script = "loop { sleep 0.001; n = Time.now.nsec; puts(n) if n % 1_000_000 != 0; puts('end') if n == 200_000_000 }"
+    script = "200.times { sleep 0.001; n = Time.now.nsec; puts(n) if n % 1_000_000 != 0 }; puts Time.now.nsec; $stdin.read"
     FakeDaemon.run(script) do |daemon, peer|
       peer.wait_until_due(1)
       peer.advance(200)
-      assert_equal "end", daemon.line
+      assert_equal "200000000", daemon.line
     end
   end
 
