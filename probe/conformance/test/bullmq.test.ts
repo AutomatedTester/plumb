@@ -61,12 +61,13 @@ async function shop(t: TestContext, file = "web.mjs"): Promise<{ web: Part; work
       assert.deepEqual(conn.invalid, [], "every message matches the schema");
       assert.deepEqual(service.output.filter((line) => /Spul service probe|Error\b/.test(line)), [], "nothing went wrong unseen");
     });
+    let asked = 0;
     const post = async (route: string, body: object = {}) => {
-      const from = conn.messages.length;
+      const nth = asked++;
       const answer = await service.send("POST", route, { traceparent: TRACEPARENT }, JSON.stringify(body));
       // The answer can get here before what the probe said until then.
       const answered = (m: Message) => m.type === "record" && (m as RecordMessage).body.phase === "answered";
-      await conn.waitFor(answered, `the answer to ${route}`, from);
+      await conn.waitFor((m) => answered(m) && conn.messages.filter(answered).indexOf(m) === nth, `the answer to ${route}`);
       return JSON.parse(answer.body);
     };
     return { conn, post, join };
