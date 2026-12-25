@@ -8,7 +8,6 @@
 //! *files* count as part of the package, since `.env.local` changes a build,
 //! but for those known to be written.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::files;
@@ -56,12 +55,38 @@ pub(crate) fn is_cache(dir: &Path, path: &Path) -> bool {
 }
 
 /// What is written in one package.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Written {
-    /// Directories by name, anywhere in the package.
-    names: BTreeSet<String>,
-    /// Directories by path.
-    paths: BTreeSet<PathBuf>,
+    dir: PathBuf,
+    /// What each line says. Of those that fit a path, the last decides.
+    rules: Vec<Rule>,
+}
+
+/// One line of a `.gitignore`.
+#[derive(Debug)]
+struct Rule {
+    what: What,
+    /// All that is in it, but not itself: `/build/*`, which lets a later
+    /// line take back some of it.
+    inside: bool,
+    /// Taken back, by a `!`.
+    keep: bool,
+}
+
+#[derive(Debug)]
+enum What {
+    /// Anywhere.
+    Named(String),
+    At(PathBuf),
+}
+
+impl What {
+    fn is(&self, path: &Path) -> bool {
+        match self {
+            What::Named(name) => path.file_name().is_some_and(|n| n == name.as_str()),
+            What::At(at) => path == at,
+        }
+    }
 }
 
 impl Written {
@@ -69,10 +94,12 @@ impl Written {
     pub(crate) fn of(root: &Path, dir: &Path) -> Written {
         let (root, dir) = (normalize(root), normalize(dir));
         let known = files::SKIP_DIRS.iter().chain(DIRS);
-        let mut written = Written {
-            names: BTreeSet::new(),
-            paths: known.map(|d| dir.join(d)).collect(),
-        };
+        let known = known.filter(|d| **d != "node_modules").map(|d| Rule {
+            what: What::At(dir.join(d)),
+            inside: false,
+            keep: false,
+        });
+        let mut rules: Vec<Rule> = known.collect();
         // The outermost first, as a nearer one can take back what it says.
         let above: Vec<&Path> = dir
             .ancestors()
@@ -80,58 +107,76 @@ impl Written {
             .collect();
         for at in above.into_iter().rev() {
             let text = std::fs::read_to_string(at.join(".gitignore")).unwrap_or_default();
-            text.lines().for_each(|line| written.ignore(at, line));
+            rules.extend(text.lines().filter_map(|line| Rule::read(at, line)));
         }
-        // Packages in it count, by their installer's record of them.
-        written.names.remove("node_modules");
-        written.paths.remove(&dir.join("node_modules"));
-        written
+        Written { dir, rules }
     }
 
-    /// Reads one line of the `.gitignore` in `at`: a name or a path, but not
-    /// a pattern.
-    fn ignore(&mut self, at: &Path, line: &str) {
+    /// Whether what is at `path` is written, going by its own name.
+    fn is(&self, path: &Path, is_dir: bool) -> bool {
+        let fits = |rule: &&Rule| {
+            if rule.inside {
+                return path.parent().is_some_and(|parent| rule.what.is(parent));
+            }
+            // An ignored file counts as part of the package.
+            (is_dir || rule.keep) && rule.what.is(path)
+        };
+        let last = self.rules.iter().rev().find(fits);
+        last.is_some_and(|rule| !rule.keep)
+    }
+
+    /// Whether `path`, in a directory that is not written, is.
+    pub(crate) fn skips(&self, path: &Path, is_dir: bool) -> bool {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let by_tools = FILES.contains(&name.as_ref()) || name.ends_with(".tsbuildinfo");
+        (!is_dir && by_tools) || self.is(&normalize(path), is_dir)
+    }
+
+    /// Whether `path` is in a directory of the package that is written, or
+    /// is one.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        let path = normalize(path);
+        let mut within = path.ancestors().take_while(|p| *p != self.dir);
+        path.starts_with(&self.dir)
+            && path != self.dir
+            && (within.any(|p| self.is(p, true)) || self.is(&path.join("*"), true))
+    }
+}
+
+impl Rule {
+    /// The rule on one line of the `.gitignore` in `at`: a name or a path,
+    /// but not a pattern.
+    fn read(at: &Path, line: &str) -> Option<Rule> {
         let line = line.trim();
         let (keep, line) = match line.strip_prefix('!') {
             Some(line) => (true, line),
             None => (false, line),
         };
-        let name = line.strip_suffix("/*").unwrap_or(line);
-        let name = name.trim_end_matches('/');
-        if name.is_empty() || name.starts_with('#') || name.contains(['*', '?', '[', '\\']) {
-            return;
+        // `**/build` is `build`, and `build/**` is `build/*`.
+        let (anywhere, line) = match line.strip_prefix("**/") {
+            Some(line) => (true, line),
+            None => (false, line),
+        };
+        let all = ["/**", "/*"].iter().find_map(|end| line.strip_suffix(end));
+        let name = all.unwrap_or(line).trim_end_matches('/');
+        let pattern = name.contains(['*', '?', '[', '\\']);
+        // Packages in `node_modules` count, by their installer's record.
+        if name.is_empty() || name.starts_with('#') || pattern || name.ends_with("node_modules") {
+            return None;
         }
-        if name.contains('/') {
-            let path = normalize(&at.join(name.trim_start_matches('/')));
-            if keep {
-                self.paths.remove(&path);
-            } else {
-                self.paths.insert(path);
-            }
-        } else if keep {
-            self.names.remove(name);
+        let what = if anywhere && !name.contains('/') {
+            What::Named(name.to_string())
+        } else if anywhere {
+            return None;
+        } else if name.contains('/') || all.is_some() {
+            What::At(normalize(&at.join(name.trim_start_matches('/'))))
         } else {
-            self.names.insert(name.to_string());
-        }
-    }
-
-    /// Whether `path`, a directory, is written.
-    pub(crate) fn is_dir(&self, path: &Path) -> bool {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.names.contains(name.as_ref()) || self.paths.contains(&normalize(path))
-    }
-
-    /// Whether `path`, a file, is written, going by its name alone.
-    pub(crate) fn is_file(path: &Path) -> bool {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        FILES.contains(&name.as_ref()) || name.ends_with(".tsbuildinfo")
-    }
-
-    /// Whether `path`, in the package at `dir`, is in a directory that is
-    /// written, or is one.
-    pub(crate) fn holds(&self, dir: &Path, path: &Path) -> bool {
-        let dir = normalize(dir);
-        let within = path.ancestors().take_while(|p| *p != dir);
-        path.starts_with(&dir) && within.into_iter().any(|p| self.is_dir(p))
+            What::Named(name.to_string())
+        };
+        Some(Rule {
+            what,
+            inside: all.is_some(),
+            keep,
+        })
     }
 }

@@ -48,6 +48,7 @@ impl Aliases {
         if specifier.starts_with(['.', '/']) || specifier.contains(':') {
             return Vec::new();
         }
+        let specifier = crate::npm::bare(specifier);
         let names = self.of(dir);
         let mut found: Vec<(usize, PathBuf)> = Vec::new();
         for (pattern, targets) in &names.patterns {
