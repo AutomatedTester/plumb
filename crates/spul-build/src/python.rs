@@ -150,7 +150,7 @@ impl BuildAdapter for Python {
                     inputs: inputs(&p.dir, &p.nested)?,
                     deps: deps.into_iter().collect(),
                     stamps: vec![if p.locked_by_uv() {
-                        self.uv_version(p)?
+                        self.uv_version(p)
                     } else {
                         version.clone()
                     }],
@@ -492,19 +492,23 @@ impl Python {
 
     /// The version of the interpreter uv runs the project with, such as
     /// `python 3.13.1`: the environment's, or the one it would make it with.
-    fn uv_version(&self, p: &Project) -> ToolResult<String> {
+    /// Without uv, building or testing the project says so, and nothing else
+    /// has to.
+    fn uv_version(&self, p: &Project) -> String {
         let mut cmd = self.uv(p);
         cmd.args(["python", "find", "--show-version"]);
         if self.chosen {
             cmd.arg(&self.python);
         }
-        let out = self.run_uv(p, &mut cmd)?;
+        let Ok(out) = self.run_uv(p, &mut cmd) else {
+            return "no uv".to_string();
+        };
         // None may be installed yet that fits: uv downloads one to build.
         let version = String::from_utf8_lossy(&out.stdout);
-        Ok(match out.status.success() {
+        match out.status.success() {
             true => format!("python {}", version.trim()),
             false => "python uv installs".to_string(),
-        })
+        }
     }
 
     fn uv(&self, p: &Project) -> Command {
@@ -1524,16 +1528,25 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_project_without_uv_is_a_tool_error_that_says_what_to_install() {
+    fn without_uv_only_a_locked_project_is_a_tool_error_that_says_what_to_install() {
         let t = tempfile::tempdir().unwrap();
-        write(t.path(), "pyproject.toml", LOCKED);
-        write(t.path(), "uv.lock", "");
+        write(t.path(), "shop/pyproject.toml", LOCKED);
+        write(t.path(), "shop/uv.lock", "");
+        write(
+            t.path(),
+            "lib/pyproject.toml",
+            "[project]\nname = \"lib\"\nversion = \"1\"\n",
+        );
         let mut py = Python::new(t.path());
         py.uv = t.path().join("no-uv").into();
-        for e in [
-            py.targets().unwrap_err(),
-            py.build(&["py:app".into()]).unwrap_err(),
-        ] {
+        // The rest of the repository is there to build and test.
+        let targets = py.targets().unwrap();
+        let app = targets.iter().find(|t| t.id == "py:app").unwrap();
+        assert_eq!(app.stamps, ["no uv"]);
+        let built = py.build(&["py:lib".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::Pass);
+        let app = ["py:app".to_string()];
+        for e in [py.build(&app).unwrap_err(), py.test(&app).unwrap_err()] {
             let e = e.to_string();
             assert!(e.contains("no-uv") && e.contains("uv.lock"), "{e}");
         }
