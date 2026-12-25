@@ -47,7 +47,7 @@ jobs:
       - name: The Node.js probe with Redis and BullMQ
         if: ${{ !cancelled() }}
         run: |
-          (cd probe/conformance && for i in 1 2 3; do node --test --test-timeout=300000 --test-force-exit --test-reporter=tap test/service.test.ts test/redis.test.ts test/bullmq.test.ts >> ../../out/probe-redis.log 2>&1 || true; done; tasklist | grep -c node.exe)
+          (cd probe/conformance && for i in 1 2 3 4 5 6; do node --test --test-timeout=300000 --test-force-exit --test-reporter=tap test/service.test.ts test/redis.test.ts test/bullmq.test.ts >> ../../out/probe-redis.log 2>&1 || true; done; tasklist | grep -c node.exe || true)
           grep -aE "^ *not ok|error:|^# (pass|fail|skipped)" -A3 out/probe-redis.log | cut -c1-900 | head -120
       - uses: actions/upload-artifact@v4
         if: always()
