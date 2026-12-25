@@ -1,0 +1,38 @@
+# A trial, not for merging: workers, queued jobs and the database's clock on Windows.
+name: Windows trial of services
+on:
+  push:
+    branches: [claude/project-thread-szlayo-windows-trial]
+permissions:
+  contents: read
+concurrency:
+  group: windows-szlayo-trial
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  services:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: windows-services-trial }
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci --ignore-scripts && npm run build -w probe/node
+      - name: Rust tests of services and slices
+        run: |
+          export SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN"
+          "$PGBIN/postgres" --version
+          cargo nextest run --no-fail-fast -p spul-service < /dev/null > rust.log 2>&1; a=$?
+          timeout 600 cargo nextest run --no-fail-fast -p spul-engine --test slices < /dev/null >> rust.log 2>&1; b=$?
+          grep -aE "FAIL|panicked|Summary|^error" rust.log || true
+          test $a = 0 -a $b = 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: log, path: rust.log }
