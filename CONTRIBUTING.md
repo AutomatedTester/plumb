@@ -62,13 +62,15 @@ packages its workspaces list (`workspaces` in `package.json`, or `packages`
 in `pnpm-workspace.yaml`); the root of a workspace is one of them only when
 it lists `.`. Its scripts run with the package manager that `packageManager`
 names, or else the one whose lockfile it has: `build`, then `test` (or
-`test:unit`), and `typecheck` (or `type-check` or `check-types`). Two packages
-of one name are an error.
+`test:unit`), and `typecheck` (or `type-check` or `check-types`). Projects
+below the root that share a name with another are called by their place too, as
+`npm:app@examples/one`.
 `node:test`, Vitest, Jest and Angular's `ng test` report each test by name,
 Vitest and Jest as `<package>::<file> > <suite> > <test>`: Spul has them write
 a report beside what they print, whatever the script calls them through, with
-nothing to set up. A script that says itself where to write one (`--outputFile`)
-passes or fails as a whole, as any other test script does.
+nothing to set up. Where that would take the place of a reporter with options of
+its own, or of a report the project writes, the package passes or fails as a
+whole, as with any other test script.
 
 A package's hash covers its files, less what tools write there: the
 directories frameworks are known for (`dist`, `.next`, `.nuxt`, `.output`,
