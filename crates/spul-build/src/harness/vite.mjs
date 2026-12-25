@@ -96,7 +96,7 @@ const page = {
     base = config.base;
   },
   writeBundle({ format }, bundle) {
-    if (format === "es") chunk = Object.values(bundle).find((o) => o.type === "chunk" && o.isEntry);
+    if (format === "es") chunk = Object.values(bundle).find((o) => o.facadeModuleId === `\0${ENTRY}`);
   },
   resolveId(id, importer) {
     if (id === ENTRY) return `\0${ENTRY}`;

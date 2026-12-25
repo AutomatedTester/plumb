@@ -55,6 +55,8 @@ const BUILTIN: &[&str] = &[
     "crypto",
     "fs",
     "fs/promises",
+    "http",
+    "https",
     "module",
     "os",
     "path",
@@ -112,6 +114,8 @@ fn declared(dir: &Path) -> BTreeSet<String> {
 #[derive(Debug, Default)]
 pub(crate) struct Reads {
     pub files: BTreeSet<PathBuf>,
+    /// Those whose own imports are in here as well.
+    followed: BTreeSet<PathBuf>,
     /// The packages its code imports by name.
     pub packages: BTreeSet<String>,
 }
@@ -193,7 +197,7 @@ pub(crate) fn reads(
     for (file, text) in texts(&settings.files) {
         whole |= MAKES_CODE.iter().any(|sign| text.contains(sign));
         project.place(&file, &text);
-        reads.files.extend(project.elsewhere(&file, &text)?);
+        entries.extend(project.elsewhere(&file, &text)?);
         // Styles that it adds to each stylesheet.
         let text = text.replace("\\\"", "\"");
         for used in style_uses(&text) {
@@ -209,6 +213,7 @@ pub(crate) fn reads(
     let env = project
         .roots
         .iter()
+        .chain(&project.envs)
         .flat_map(|dir| ENVIRONMENT.iter().map(move |e| dir.join(e)));
     reads.files.extend(env.filter(|file| file.is_file()));
 
@@ -222,7 +227,9 @@ pub(crate) fn reads(
     // It looks through all the code for the names of its classes.
     whole |= reads.packages.contains("tailwindcss");
     if whole {
-        reads.files.extend(files::walk_code(package)?);
+        for file in files::walk_code(package)? {
+            project.follow(file, &mut reads);
+        }
     }
     let mut todo: Vec<_> = reads
         .packages
@@ -235,7 +242,9 @@ pub(crate) fn reads(
             continue;
         };
         if seen.insert(dir.clone()) {
-            reads.files.extend(files::walk_code(&dir)?);
+            for file in files::walk_code(&dir)? {
+                project.follow(file, &mut reads);
+            }
             todo.extend(declared(&dir).into_iter().map(|name| (dir.clone(), name)));
         }
     }
@@ -284,6 +293,8 @@ struct Project<'a> {
     roots: Vec<PathBuf>,
     /// The directories served as they are.
     publics: Vec<PathBuf>,
+    /// Where else it reads the environment from.
+    envs: Vec<PathBuf>,
     aliases: Vec<Alias>,
 }
 
@@ -312,55 +323,72 @@ impl Project<'_> {
             package,
             roots: vec![package.to_path_buf()],
             publics: vec![package.join("public")],
+            envs: Vec::new(),
             aliases,
         }
     }
 
-    /// Notes the `root` and `publicDir` that a configuration gives.
+    /// Notes the `root`, `publicDir` and `envDir` that a configuration gives,
+    /// in place or as a constant of that name.
     fn place(&mut self, file: &Path, text: &str) {
-        let dir = file.parent().unwrap_or(self.root);
-        for (setting, public) in [("root", false), ("publicDir", true)] {
+        let dir = file.parent().unwrap_or(self.root).to_path_buf();
+        // The others start at the root.
+        for setting in ["root", "publicDir", "envDir"] {
             for (at, _) in text.match_indices(setting) {
-                let named =
-                    text[..at].ends_with(|c: char| c.is_alphanumeric() || "_$.".contains(c));
-                let value = text[at + setting.len()..].trim_start().strip_prefix(':');
-                let value = value.and_then(|v| v.lines().next()).filter(|_| !named);
-                let Some(path) = value.and_then(|v| paths_in(v).into_iter().next()) else {
+                let part = |c: char| c.is_alphanumeric() || "_$.".contains(c);
+                let value = text[at + setting.len()..].trim_start();
+                let value = value
+                    .strip_prefix([':', '='])
+                    .and_then(|v| v.lines().next());
+                let Some(value) = value.filter(|_| !text[..at].ends_with(part)) else {
                     continue;
                 };
-                let from: Vec<_> = if public {
-                    self.roots.clone()
-                } else {
-                    vec![dir.to_path_buf()]
-                };
-                for base in from.iter().chain([&dir.to_path_buf()]) {
-                    let found = normalize(&base.join(&path));
-                    if !found.starts_with(self.root) || !found.is_dir() {
-                        continue;
+                for path in paths_in(value).into_iter().take(1) {
+                    let mut from = vec![dir.clone()];
+                    if setting != "root" {
+                        from.extend(self.roots.clone());
                     }
-                    if public {
-                        self.publics.push(found);
-                    } else {
-                        self.publics.push(found.join("public"));
-                        self.roots.push(found);
+                    let found = from.iter().map(|base| normalize(&base.join(&path)));
+                    let found = found.filter(|f| f.starts_with(self.root) && f.is_dir());
+                    for found in found.collect::<Vec<_>>() {
+                        match setting {
+                            "root" => {
+                                self.publics.push(found.join("public"));
+                                self.roots.push(found);
+                            }
+                            "publicDir" => self.publics.push(found),
+                            _ => self.envs.push(found),
+                        }
                     }
                 }
             }
         }
     }
 
-    /// The code in the directories outside the package that a configuration
-    /// names, for an alias say.
+    /// The files that a configuration names, and the code in the directories
+    /// outside the package that it does, for an alias say. A path in it can
+    /// start at its own directory or, by way of a constant, at one above.
     fn elsewhere(&self, file: &Path, text: &str) -> ToolResult<Vec<PathBuf>> {
         let dir = file.parent().unwrap_or(self.root);
+        let above = || dir.ancestors().take_while(|dir| dir.starts_with(self.root));
+        let mut dirs = BTreeSet::new();
         let mut found = Vec::new();
         for path in text.lines().flat_map(paths_in) {
-            let named = normalize(&dir.join(path));
-            let apart = !named.starts_with(self.package) && !self.package.starts_with(&named);
-            let installed = named.iter().any(|part| part == "node_modules");
-            if apart && !installed && named.starts_with(self.root) && named.is_dir() {
-                found.extend(files::walk_code(&named)?);
+            for base in above() {
+                let named = normalize(&base.join(&path));
+                if !named.starts_with(self.root) || named.iter().any(|p| p == "node_modules") {
+                    continue;
+                }
+                let apart = !named.starts_with(self.package) && !self.package.starts_with(&named);
+                if apart && named.is_dir() {
+                    dirs.insert(named);
+                } else if named.is_file() {
+                    found.push(named);
+                }
             }
+        }
+        for dir in dirs {
+            found.extend(files::walk_code(&dir)?);
         }
         Ok(found)
     }
@@ -372,9 +400,10 @@ impl Project<'_> {
         let mut todo = vec![file];
         while let Some(file) = todo.pop() {
             let file = normalize(&file);
-            if !file.starts_with(self.root) || !reads.files.insert(file.clone()) {
+            if !file.starts_with(self.root) || !reads.followed.insert(file.clone()) {
                 continue;
             }
+            reads.files.insert(file.clone());
             let extension = file.extension().and_then(|e| e.to_str()).unwrap_or("");
             let component = COMPONENTS.contains(&extension);
             let code = component || SOURCE_EXTENSIONS.contains(&extension);
@@ -385,9 +414,15 @@ impl Project<'_> {
             let text = std::fs::read_to_string(&file).unwrap_or_default();
             let mut named = Vec::new();
             if code {
-                named.extend(imports(&text).iter().map(|s| self.find(&file, s, false)));
+                // A component's styles are in here as well.
+                let script = text.replace("@import", "@");
+                named.extend(imports(&script).iter().map(|s| self.find(&file, s, false)));
                 // Which files these are is worked out as they are built.
-                unknown |= text.contains("import.meta.glob") || text.contains("import(`");
+                unknown |= text.contains("import.meta.glob") || names_by_value(&text);
+                // `new URL("mug.png", import.meta.url)` is beside the file.
+                let urls = calls(&text, "new URL(").filter_map(|rest| quoted(rest));
+                let urls = urls.map(|(url, _)| self.find(&file, &format!("./{url}"), false));
+                named.extend(urls.filter(|found| matches!(found, Named::Files(_))));
             }
             if style {
                 let (imported, shown): (Vec<_>, Vec<_>) = css_references(&text)
@@ -594,7 +629,7 @@ fn resolve(path: &Path, style: bool) -> Option<PathBuf> {
 }
 
 /// What the rules of a stylesheet name that plain CSS has not: `@use` and the
-/// like, and Less's `@import (reference) "x"`.
+/// like, Less's `@import (reference) "x"`, and Sass's lists, quoted or not.
 fn style_uses(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for rule in [
@@ -605,21 +640,70 @@ fn style_uses(text: &str) -> Vec<String> {
         "@plugin",
         "@import",
     ] {
-        for (at, _) in text.match_indices(rule) {
-            let mut rest = text[at + rule.len()..].trim_start();
+        for rest in calls(text, rule) {
+            let mut rest = rest.trim_start();
             if let Some(options) = rest.strip_prefix('(') {
                 rest = options.split_once(')').map_or("", |(_, r)| r.trim_start());
             }
-            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
-            let named = quote.and_then(|q| rest[1..].split(q).next());
-            out.extend(named.map(str::to_owned));
+            if rule == "@import" && !rest.starts_with(['"', '\'', 'u']) {
+                let line = rest.lines().next().unwrap_or("");
+                let names = line.trim_end_matches([';', '}']).split(',').map(str::trim);
+                out.extend(names.filter(|n| is_bare_path(n)).map(str::to_owned));
+                continue;
+            }
+            while let Some((named, after)) = quoted(rest) {
+                out.push(named.to_owned());
+                rest = after
+                    .trim_start()
+                    .strip_prefix(',')
+                    .unwrap_or("")
+                    .trim_start();
+            }
         }
     }
     out
 }
 
+fn is_bare_path(name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || "/-_.".contains(c);
+    !name.is_empty() && name.chars().all(part)
+}
+
+/// What follows each `start` in the text.
+fn calls<'a>(text: &'a str, start: &'a str) -> impl Iterator<Item = &'a str> {
+    text.match_indices(start)
+        .map(|(at, _)| &text[at + start.len()..])
+}
+
+/// The text between the quotes that `text` starts with, and what follows.
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    text[1..].split_once(quote)
+}
+
+/// Whether the code has an `import()` or a `new URL()` of its own files that
+/// it puts together as it runs, or as it is built.
+fn names_by_value(text: &str) -> bool {
+    let whole = |rest: &str| {
+        let mut rest = rest.trim_start();
+        while let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, r)| r.trim_start());
+        }
+        quoted(rest).is_some_and(|(_, after)| after.trim_start().starts_with([',', ')']))
+    };
+    let own = |rest: &&str| {
+        let near: String = rest.chars().take(200).collect();
+        near.split(';')
+            .next()
+            .is_some_and(|call| call.contains("import.meta.url"))
+    };
+    calls(text, "import(").any(|rest| !whole(rest))
+        || calls(text, "new URL(").filter(own).any(|rest| !whole(rest))
+}
+
 /// The paths that a line of a configuration names: what is between quotes,
 /// joined where only a comma is between two, as `path.resolve` takes them.
+/// One that goes on from a value starts after it.
 fn paths_in(line: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut joins = false;
@@ -637,16 +721,28 @@ fn paths_in(line: &str) -> Vec<String> {
         joins = true;
         rest = after;
     }
-    found
+    let after_value = |path: String| {
+        let path = path
+            .strip_prefix("${")
+            .and_then(|p| p.split_once('}'))
+            .map_or(&*path, |(_, r)| r);
+        path.trim_start_matches('/').to_owned()
+    };
+    let found = found.into_iter().map(after_value);
+    found.filter(|path| !path.is_empty()).collect()
 }
 
 /// What is between quotes, or between the brackets of a `url()`, on one line
-/// and with a `/` in it.
+/// and with a `/` in it. One with a space has to look like a path.
 fn literals(text: &str) -> impl Iterator<Item = &str> {
     let parts = text
         .lines()
         .flat_map(|line| line.split(['"', '\'', '`', '(', ')']));
-    parts.filter(|part| part.contains('/') && !part.contains(char::is_whitespace))
+    let is_path = |part: &&str| {
+        let known = part.starts_with(['.', '/', '@', '~']) && !part.ends_with(char::is_whitespace);
+        part.contains('/') && (known || !part.contains(char::is_whitespace))
+    };
+    parts.filter(is_path)
 }
 
 /// What to build a page from.
