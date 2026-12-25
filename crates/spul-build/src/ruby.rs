@@ -494,6 +494,12 @@ impl Ruby {
         if out.status.success() {
             return Ok(None);
         }
+        if no_bundler(&out) {
+            return Err(internal(format!(
+                "{} has no Bundler, which installs a project's gems: `gem install bundler` adds it",
+                self.ruby.to_string_lossy()
+            )));
+        }
         let out = self.run(self.bundle(p).args(["install", "--quiet"]), None)?;
         Ok((!out.status.success()).then(|| format!("bundle install failed: {}", failure(&out))))
     }
@@ -708,6 +714,11 @@ fn first_on(name: &str, dir: &Path) -> OsString {
     let dirs = std::iter::once(dir.to_path_buf())
         .chain(std::env::split_paths(&rest).filter(|d| !d.as_os_str().is_empty()));
     std::env::join_paths(dirs).unwrap_or_else(|_| dir.into())
+}
+
+/// Whether Ruby found no `bundle` to run.
+fn no_bundler(out: &Output) -> bool {
+    String::from_utf8_lossy(&out.stderr).contains("-- bundle (LoadError)")
 }
 
 /// Whether a Rails application stopped because its database is not made.
