@@ -106,6 +106,14 @@ selects a field's text with Command+A on a Mac.
 `.github/workflows/windows.yml` runs `spul ci` on Windows too, split in much
 the same way, in Chrome for every pull request and in Firefox each night. The
 plays with a step cut out run only on Linux.
+`.github/workflows/shops.yml` gives each `examples/shop-<stack>` jobs of its
+own, on Linux in both browsers and on Windows in Chrome, with Windows in
+Firefox each night. It finds the shops by their directories, and keeps to the
+targets with `shop-<stack>` in their names, which every package of a shop needs.
+What a shop needs from the machine, such as Ruby or pnpm, it reads from the
+shop's files (`.github/actions/setup-shop`). A Postgres is running for the
+shop's own tests, with `PGHOST`, `PGUSER` and `PGPASSWORD` saying how to reach
+it.
 
 ### Speed budgets
 
@@ -293,6 +301,8 @@ The WebdriverIO check also needs `npm ci --prefix crates/spul-browser/tests/wdio
 | `crates/spul-diverge` | First divergence |
 | `crates/spul-world` | World control: the gated network and tapes (`gate`, `glob`, `host`, `tape`, `network`, `drift`, and `services` between services), and browser state and device (`context`, `device`, `snapshot`) |
 | `examples/checkout` | Reference app: a cart service in Node.js, a pricing service in Python, Postgres, a job queue and a web client |
+| `examples/shop` | The end-to-end suite of a small shop that is written in every web framework Spul supports, and what each one has to do |
+| `examples/shop-<stack>`, `examples/shop/stacks/<stack>` | That shop in one framework, and what runs the suite on it |
 | `probe/node`, `probe/python`, `probe/conformance` | Service probes for Node.js and Python, and their shared conformance suite |
 | `crates/spul-service` | Services: starting them, warm reset, slices and template database clones |
 | `crates/spul-gaps` | Changed code no test checks: corrupting functions in a copy of the repository |
