@@ -172,11 +172,51 @@ which `env` cannot set (the schema rejects them there):
 | `SPUL_SERVICE_<NAME>_URL` | For each other service, the URL that reaches it through the world. `<NAME>` is the service's name upper-cased, with `-` read as `_`. |
 | `SPUL_PROBE_URL`, `SPUL_PROBE_TOKEN`, `SPUL_SERVICE` | For a service with a probe: where its probe connects, the token that admits it, and the service's name (`ServiceProbeEnv`, [`probe.md`](probe.md)). |
 | `NODE_OPTIONS`, `PYTHONPATH`, `RUBYOPT` and `RUBYLIB` | For a service with a probe: the existing value with the probe added, so it loads before the application. |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and `NODE_USE_ENV_PROXY` | Where its requests to other hosts go (see "Requests to the outside"). The first three in lower case too, which some libraries read. |
+| `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` | A file with the certificates the machine trusts and the one Spul made for this. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_` variables below | The run's OTLP receiver and the settings that keep spans flowing to it (see "Spans from OpenTelemetry"). |
 
 A service reaches another through `SPUL_SERVICE_<NAME>_URL` and nothing
 else, so every call between services passes through the world, whatever
 language either is written in.
+
+### Requests to the outside
+
+An app also calls hosts that are nobody's service here: a mail provider, a
+payment provider. Its libraries know their addresses, and it needs no setting
+to be tested: a request to any other host passes through the world as every
+request does ([`world.md`](world.md), "Services in the world"). A fixture or
+the test's tape answers it by its own URL, such as
+`https://api.postmarkapp.com/email`, a `pass_through` host reaches the real
+network, and any other is refused, which fails the test and names it. A test
+run never sends a customer an email.
+
+- Spul runs an HTTP proxy for each session and tells the service of it
+  through the variables above, which the HTTP libraries of most languages
+  read. Requests to the machine itself, such as those to
+  `SPUL_SERVICE_<NAME>_URL`, do not go through it.
+- For `https`, the proxy answers in the host's name with a certificate signed
+  by one that Spul makes afresh each time it starts, keeps in memory and
+  never adds to what the machine trusts: only what Spul starts is told of it.
+  The certificates are valid at any time a virtual clock can show. The
+  request that the world then sends on, to a `pass_through` host or as a tape
+  is recorded, checks the real host's certificate as usual.
+- A library may ask for a tunnel for plain `http` too. The proxy tells which
+  it carries by its first bytes.
+- A probe sets the proxy itself where its language's own library does not
+  read the variables, as Node.js before 22.21 does not.
+- A request's `origin` is the service, and it joins the trace it was made in,
+  by the headers it carries, or else by the probe's record of it.
+- The workers, and the commands that build the databases, have the same
+  variables. While a database is built there is no test, so every request to
+  the outside is refused and the build fails with the request's name.
+
+What does not speak HTTP, such as SMTP, does not pass, nor does a library
+that ignores the variables or trusts only certificates of its own. A probe
+sees a connection its process opens to another machine by any other way than
+the proxy, refuses it unless `pass_through` names the host, and reports it as
+`escaped` with the host and port. In a service with no probe such a
+connection is made.
 
 ## One causal timeline
 
