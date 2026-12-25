@@ -133,6 +133,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path in ("/up", "/count", "/recount"):
             return self.answer(200, {})
+        if self.path == "/databases":
+            named = {k: v.rsplit("/", 1)[1] for k, v in os.environ.items() if k.endswith("DATABASE_URL")}
+            return self.answer(200, named)
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
             return self.answer(200, {})
@@ -209,6 +212,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {"stock": 1})
         if self.path == "/restock":
             return self.answer(200, self.pricing("/stock"))
+        if self.path == "/mail":
+            # By its own name, as a library for it does.
+            mail = urllib.request.Request("https://api.mail.test/email", b"{}")
+            try:
+                with urllib.request.urlopen(mail) as answer:
+                    return self.answer(200, json.loads(answer.read()))
+            except Exception as e:
+                return self.answer(502, {"error": type(e).__name__})
         if self.path == "/ask/quick":
             return self.answer(200, self.pricing("/quick"))
         if self.path == "/ask":
@@ -576,6 +587,119 @@ async fn a_service_outside_the_slice_is_answered_by_the_world_or_fails_the_test(
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
 }
 
+const MAIL: &str = "slice = \"both\"\n[world.fixtures.mail]\n\
+                    match = { method = \"POST\", url = \"https://api.mail.test/email\" }\n\
+                    response = { json = { id = 7 } }";
+
+#[tokio::test]
+async fn another_host_is_answered_by_the_world_with_no_word_of_it_in_the_app() {
+    // With a probe and without.
+    let dir = repo(MAIL, "probe = false");
+    let api = start(dir.path()).await.unwrap();
+    for service in ["shop", "pricing"] {
+        let reply = api.send(service, "GET", "/mail").await;
+        assert_eq!(reply["body"], json!({"id": 7}), "{service}");
+    }
+    let run = api.end().await;
+    assert_eq!(run.outcome, RunOutcome::Pass);
+    let calls = api.events(Stream::Network).into_iter();
+    let calls = calls.filter(|e| e.body["url"] == "https://api.mail.test/email");
+    let calls: Vec<_> = calls
+        .map(|e| {
+            let origin = e.origin.unwrap();
+            let traced = origin.trace_id.is_some();
+            (origin.process, e.body["phase"].clone(), traced)
+        })
+        .collect();
+    let call =
+        |service: &str, phase: &str, traced| (format!("service:{service}"), json!(phase), traced);
+    assert_eq!(
+        calls,
+        [
+            call("shop", "request", true),
+            call("shop", "response", true),
+            call("pricing", "request", false),
+            call("pricing", "response", false)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_request_to_another_host_that_nothing_answers_fails_the_test() {
+    let dir = repo(BOTH, "");
+    let api = start(dir.path()).await.unwrap();
+    let reply = api.send("shop", "GET", "/mail").await;
+    assert_eq!(reply["status"], 502);
+    let received = json!({"stream": "service", "process": "service:shop", "phase": "received",
+                          "path": "/mail"});
+    let checked = api.once(received).await;
+    assert_eq!(checked["outcome"], "fail");
+    let detail = checked["detail"].as_str().unwrap();
+    let named = "POST https://api.mail.test/email";
+    assert!(detail.contains(named), "{detail}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+/// A shop in Node.js that sends its mail as a library with its own agent
+/// does, and falls back to SMTP where it is told to.
+const NODE_SHOP: &str = r#"
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+
+const agent = new https.Agent({ keepAlive: true });
+const mail = (done) =>
+  https
+    .request("https://api.mail.test/email", { method: "POST", agent }, (up) => {
+      up.resume();
+      done(up.statusCode);
+    })
+    .on("error", () => done(502))
+    .end("{}");
+const smtp = (done) =>
+  net
+    .connect(587, "smtp.mail.test")
+    .on("connect", () => done(200))
+    .on("error", () => done(502));
+
+http
+  .createServer((req, res) => {
+    if (req.url === "/healthz") return res.end();
+    (req.url === "/smtp" ? smtp : mail)((status) => res.writeHead(status).end());
+  })
+  .listen(Number(process.env.PORT), "127.0.0.1");
+"#;
+
+#[tokio::test]
+async fn a_connection_past_the_proxy_is_refused_and_fails_the_test() {
+    let dir = repo(MAIL, "");
+    std::fs::write(dir.path().join("shop.mjs"), NODE_SHOP).unwrap();
+    let python = "start = [\"python3\", \"app.py\"]\nruntime = \"python\"";
+    let config = dir.path().join("spul.toml");
+    let whole = std::fs::read_to_string(&config).unwrap();
+    let node = "start = [\"node\", \"shop.mjs\"]\nruntime = \"node\"";
+    std::fs::write(&config, whole.replacen(python, node, 1)).unwrap();
+    let api = start(dir.path()).await.unwrap();
+    assert_eq!(api.send("shop", "GET", "/mail").await["status"], 200);
+    let received = |path: &str| {
+        json!({"stream": "service", "process": "service:shop", "phase": "received",
+               "path": path})
+    };
+    assert_eq!(api.once(received("/mail")).await["outcome"], "pass");
+    assert_eq!(api.send("shop", "GET", "/smtp").await["status"], 502);
+    let checked = api.once(received("/smtp")).await;
+    assert_eq!(checked["outcome"], "fail");
+    let detail = checked["detail"].as_str().unwrap();
+    let named = "CONNECT tcp://smtp.mail.test:587";
+    assert!(detail.contains(named), "{detail}");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+    let refused = api.events(Stream::Network).into_iter();
+    let refused: Vec<_> = refused.filter(|e| e.body["phase"] == "refused").collect();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body["url"], "tcp://smtp.mail.test:587");
+    assert_eq!(refused[0].origin.as_ref().unwrap().process, "service:shop");
+}
+
 #[tokio::test]
 async fn a_service_without_a_probe_runs_and_is_declared() {
     let dir = repo(BOTH, "probe = false");
@@ -858,6 +982,72 @@ async fn a_job_whose_worker_has_gone_is_not_waited_for() {
     }
     assert!(asked.elapsed() < Duration::from_secs(20), "waited in vain");
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
+#[tokio::test]
+async fn a_service_runs_on_the_databases_its_projects_command_built() {
+    let dir = repo(
+        BOTH,
+        "database = \"prices\"\n\n[databases.prices]\nengine = \"postgres\"\n\
+         also = { QUEUE_DATABASE_URL = \"queue\" }\n\
+         migrate = { command = [\"python3\", \"migrate.py\"], inputs = [\"migrate.py\"] }",
+    );
+    let tool = "import os\nassert os.environ['QUEUE_DATABASE_URL']\n\
+                open('ran', 'a').write(os.environ['DATABASE_URL'][:8])\n";
+    std::fs::write(dir.path().join("migrate.py"), tool).unwrap();
+    let daemon = daemon(dir.path());
+    let test = json!({"client": "none", "test": "@acme/shop::orders"});
+    for _ in 0..2 {
+        let new = match call(&daemon, Method::SessionNew, test.clone()).await {
+            Ok(new) => new,
+            Err(e) => {
+                let cannot = ["no Postgres found", "run as root"];
+                let cannot = cannot.iter().any(|why| e.message.contains(why));
+                let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
+                assert!(cannot && !required, "{}", e.message);
+                return eprintln!("skipped: {}", e.message);
+            }
+        };
+        let session = json!({"session": new["session"]});
+        let mut ask = json!({"service": "pricing", "method": "GET", "path": "/databases"});
+        ask["session"] = new["session"].clone();
+        let reply = call(&daemon, Method::HttpSend, ask).await.unwrap();
+        let wanted = json!({"DATABASE_URL": "prices", "QUEUE_DATABASE_URL": "prices_queue"});
+        assert_eq!(reply["body"], wanted);
+        call(&daemon, Method::SessionEnd, session).await.unwrap();
+    }
+    // Built once for both.
+    let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+    assert_eq!(ran, "postgres");
+}
+
+#[tokio::test]
+async fn a_command_that_builds_databases_reaches_no_other_host() {
+    let dir = repo(
+        BOTH,
+        "database = \"prices\"\n\n[databases.prices]\nengine = \"postgres\"\n\
+         migrate = { command = [\"python3\", \"migrate.py\"], inputs = [\"migrate.py\"] }",
+    );
+    // One that asks for news of itself does its work all the same.
+    let ask = "import urllib.request\n\
+               try: urllib.request.urlopen('https://news.test/latest')\n\
+               except OSError: pass\n";
+    let tool = dir.path().join("migrate.py");
+    std::fs::write(&tool, ask).unwrap();
+    match start(dir.path()).await {
+        Ok(api) => assert_eq!(api.end().await.outcome, RunOutcome::Pass),
+        Err(e) => {
+            let cannot = ["no Postgres found", "run as root"];
+            let cannot = cannot.iter().any(|why| e.message.contains(why));
+            let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
+            assert!(cannot && !required, "{}", e.message);
+            return eprintln!("skipped: {}", e.message);
+        }
+    }
+    std::fs::write(&tool, format!("{ask}raise SystemExit('no news')\n")).unwrap();
+    let failed = start(dir.path()).await.err().unwrap().message;
+    assert!(failed.contains("no news"), "{failed}");
+    assert!(failed.contains("GET https://news.test/latest"), "{failed}");
 }
 
 /// What pricing's worker does: tells the shop that it is up, then asks it

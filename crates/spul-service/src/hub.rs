@@ -97,6 +97,13 @@ pub enum HubEvent {
         api: String,
         detail: Option<String>,
     },
+    /// A connection to another machine that the probe refused.
+    Blocked {
+        session: String,
+        service: String,
+        host: String,
+        port: u16,
+    },
     Log {
         session: String,
         service: String,
@@ -763,6 +770,12 @@ impl Hub {
                 service: service.into(),
                 api,
                 detail,
+            }),
+            ServiceProbeMessage::Blocked { host, port } => event(HubEvent::Blocked {
+                session: session.into(),
+                service: service.into(),
+                host,
+                port,
             }),
             ServiceProbeMessage::Log { level, text } => event(HubEvent::Log {
                 session: session.into(),

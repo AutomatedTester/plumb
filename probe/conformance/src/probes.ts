@@ -16,6 +16,8 @@ export interface ProbeUnderTest {
   start: string[];
   /** Whether the fixture answers `/query`, with a Postgres driver the probe records. */
   queries: boolean;
+  /** Whether its clients all go through Spul's proxy, and it refuses other connections to other machines. */
+  outside: boolean;
   /** The variables that load the probe, given the service's own. */
   load(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 }
@@ -27,6 +29,7 @@ export const node: ProbeUnderTest = {
   name: "node",
   runtime: "node",
   queries: true,
+  outside: true,
   start: [process.execPath, fileURLToPath(new URL("node/app.mjs", fixtures))],
   load(env) {
     const probe = import.meta.resolve("@spul/probe-node/probe");
@@ -47,6 +50,7 @@ export const python: ProbeUnderTest = {
   name: "python",
   runtime: "python",
   queries: false,
+  outside: false,
   start: [process.env.SPUL_PYTHON ?? "python3", fileURLToPath(new URL("python/app.py", fixtures))],
   load: loadPython,
 };
@@ -65,6 +69,7 @@ export const pythonAiohttp: ProbeUnderTest = {
   name: "python (aiohttp)",
   runtime: "python",
   queries: true,
+  outside: false,
   start: [venvPython, fileURLToPath(new URL("python-aiohttp/app.py", fixtures))],
   load: loadPython,
 };
