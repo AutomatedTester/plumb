@@ -440,17 +440,22 @@ function boundsOf(r: DOMRect): Bounds {
 
 /**
  * What the page says after one text, up to the end of a later one beside it,
- * or nothing when an element comes between. Comments do not count: a server
- * writes them between the values of a sentence, so that a framework can find
- * each again.
+ * or nothing when an element, another slot or a line the page keeps comes
+ * between. Comments do not count: a server writes them between the values of
+ * a sentence, so that a framework can find each again.
  */
 function textAfter(from: Text, to: Text): string | undefined {
   let said = "";
   for (let n = from.nextSibling; n; n = n.nextSibling) {
-    if (isText(n)) said += n.data;
-    else if (n.nodeType !== 8) return;
-    if (n === to) return said;
+    if (isText(n)) {
+      if (n.assignedSlot !== from.assignedSlot) return;
+      said += n.data;
+    } else if (n.nodeType !== 8) return;
+    if (n === to) break;
   }
+  const newline = /\n\s*$/.test(from.data) || /^\s*\n/.test(said);
+  const keepsLines = newline && /^(pre|break)/.test(getComputedStyle(flatParent(from) as Element).whiteSpace);
+  return keepsLines ? undefined : said;
 }
 
 /** The deepest element at a point, looking into open shadow roots. */

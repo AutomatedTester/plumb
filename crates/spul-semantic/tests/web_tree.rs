@@ -120,6 +120,15 @@ text "Shipped today"
 "##,
     },
     Fixture {
+        name: "a sentence straight under a shadow root is one text",
+        html: r##"<div id="host"></div><script>
+          host.attachShadow({ mode: "open" }).append("Paid\n", "today");
+        </script>"##,
+        tree: r##"
+text "Paid today"
+"##,
+    },
+    Fixture {
         name: "texts shown in different slots stay apart",
         html: r##"<div id="host">One<!-- -->Two<!-- -->Three</div><script>
           const root = host.attachShadow({ mode: "open", slotAssignment: "manual" });

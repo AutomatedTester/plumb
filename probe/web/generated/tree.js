@@ -1829,10 +1829,15 @@ var __spulTree = (() => {
   function textAfter(from, to) {
     let said = "";
     for (let n = from.nextSibling; n; n = n.nextSibling) {
-      if (isText(n)) said += n.data;
-      else if (n.nodeType !== 8) return;
-      if (n === to) return said;
+      if (isText(n)) {
+        if (n.assignedSlot !== from.assignedSlot) return;
+        said += n.data;
+      } else if (n.nodeType !== 8) return;
+      if (n === to) break;
     }
+    const newline = /\n\s*$/.test(from.data) || /^\s*\n/.test(said);
+    const keepsLines = newline && /^(pre|break)/.test(getComputedStyle(flatParent(from)).whiteSpace);
+    return keepsLines ? void 0 : said;
   }
   function deepElementFromPoint(doc, x, y) {
     let e = doc.elementFromPoint(x, y);
