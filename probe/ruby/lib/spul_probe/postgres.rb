@@ -40,15 +40,12 @@ module SpulProbe
       trace = Trace.current
       database = connection.db
       began = probe.now
-      finish = probe.work.add("message", "query #{database}: #{text}", trace_id: trace&.trace_id)
-      begin
+      probe.work.during("message", "query #{database}: #{text}", trace_id: trace&.trace_id) do
         # What it calls in turn is the same query.
         result = quietly { yield }
         probe.record({ kind: "query", database:, statement: text, rows: result.cmd_tuples,
                        duration_ms: [probe.now - began, 0].max }, trace)
         result
-      ensure
-        finish.call
       end
     end
 
