@@ -489,6 +489,17 @@
           "additionalProperties": false
         },
         {
+          "description": "The probe refused a connection to another machine that did not go through Spul's proxy. The daemon records it as a refused request, which fails the test. See Requests to the outside in spec/services.md.",
+          "type": "object",
+          "required": ["type", "host", "port"],
+          "properties": {
+            "type": { "const": "blocked" },
+            "host": { "type": "string", "minLength": 1 },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "additionalProperties": false
+        },
+        {
           "type": "object",
           "required": ["type", "level", "text"],
           "properties": {
@@ -536,6 +547,7 @@
         "id": { "type": "string", "minLength": 1 },
         "detail": { "type": "string" },
         "periodic": { "description": "True for declared periodic work, which settling never waits for.", "type": "boolean" },
+        "queued": { "description": "True for a job that waits to run, here or in another process of the service. The daemon stops counting it once the service's processes have recorded it started as often as queued.", "type": "boolean" },
         "trace_id": { "$ref": "timeline.schema.json#/$defs/TraceId" }
       },
       "additionalProperties": false
@@ -857,7 +869,7 @@
         "url": { "type": "string" },
         "process": { "$ref": "timeline.schema.json#/$defs/Process" },
         "kind": { "enum": ["request", "query", "job"] },
-        "phase": { "enum": ["received", "answered", "queued", "started", "finished", "failed"] },
+        "phase": { "enum": ["received", "answered", "queued", "started", "finished", "failed", "cancelled"] },
         "path": { "type": "string", "pattern": "^/" },
         "job": { "type": "string", "minLength": 1 },
         "database": { "type": "string", "minLength": 1 }
