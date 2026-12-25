@@ -955,7 +955,8 @@ impl NodeResult {
 
 /// The targets in the order their adapters are to build them: each adapter's
 /// all at once, in the adapters' order, but for those that need what an
-/// adapter after it builds, which wait for its next turn. Keyed by the round
+/// adapter after it builds, which wait for its next turn. What a target needs
+/// comes before it within a turn too. Keyed by the round
 /// and the adapter whose turn it is.
 fn in_turns(
     graph: &Graph,
@@ -964,7 +965,7 @@ fn in_turns(
 ) -> BTreeMap<(usize, usize), Vec<String>> {
     // The first turn at which all a node needs is built.
     let mut ready: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    let mut turns: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut turns: BTreeMap<(usize, usize), Vec<String>> = BTreeMap::new();
     for node in graph.nodes() {
         let needs = node.deps.iter().filter_map(|d| ready.get(d.as_str()));
         let after = needs.max().copied().unwrap_or_default();
@@ -972,16 +973,13 @@ fn in_turns(
         for member in node.members.iter().filter(|m| targets.contains(m)) {
             let adapter = owner[member];
             let round = after.0 + usize::from(adapter < after.1);
-            turns.insert(member.clone(), (round, adapter));
+            let turn = turns.entry((round, adapter)).or_default();
+            turn.push(member.clone());
             built = built.max((round, adapter));
         }
         ready.insert(&node.id, built);
     }
-    let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
-    for target in targets {
-        out.entry(turns[target]).or_default().push(target.clone());
-    }
-    out
+    turns
 }
 
 fn tool_error(name: &str, e: &ToolError) -> RunItem {
@@ -1534,10 +1532,11 @@ mod tests {
                 "build fake:app"
             ]
         );
-        // Those not asked for are not waited for.
+        // Nothing that was not asked for is built or waited for, and what a
+        // target needs still comes first.
         assert_eq!(
             build(Some(&["fake:app", "fake:lib"])),
-            ["build fake:app,fake:lib"]
+            ["build fake:lib,fake:app"]
         );
     }
 
