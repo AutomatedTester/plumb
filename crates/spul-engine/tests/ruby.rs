@@ -97,3 +97,74 @@ clock = {{ start = "2020-01-01T00:00:00Z" }}
     assert_eq!(run.outcome, RunOutcome::Pass);
     assert_eq!(run.nondeterminism, Vec::<String>::new());
 }
+
+const MAILER: &str = r#"
+require "socket"
+require "net/http"
+server = TCPServer.new("127.0.0.1", Integer(ENV.fetch("PORT")))
+loop do
+  client = server.accept
+  path = client.gets.split[1]
+  client.gets("\r\n\r\n")
+  body =
+    begin
+      case path
+      when "/mail"
+        store = OpenSSL::X509::Store.new
+        Net::HTTP.start("api.mail.test", 443, nil, use_ssl: true, cert_store: store) { |http| http.post("/email", "{}").body }
+      when "/smtp" then TCPSocket.new("smtp.mail.test", 587).close
+      end
+    rescue => e
+      e.class.name.dump
+    end || "null"
+  client.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.size}\r\nConnection: close\r\n\r\n#{body}")
+  client.close
+end
+"#;
+
+#[tokio::test]
+async fn a_ruby_service_asks_other_machines_through_the_world() {
+    let Some(ruby) = ruby() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.rb"), MAILER).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let config = format!(
+        r#"
+[services.shop]
+start = ['{ruby}', "app.rb"]
+runtime = "ruby"
+port = {port}
+ready = "/up"
+
+[slices.shop]
+services = ["shop"]
+
+[world]
+slice = "shop"
+
+[world.fixtures.mail]
+match = {{ method = "POST", url = "https://api.mail.test/email" }}
+response = {{ json = {{ id = 7 }} }}
+"#
+    );
+    std::fs::write(dir.path().join("spul.toml"), config).unwrap();
+    let timelines = dir.path().join(".spul/timelines");
+    let daemon = Daemon::new(Wired::new(Driver::new(dir.path()), timelines.clone()).unwrap());
+    let mut outcomes = vec![];
+    for path in ["/mail", "/smtp"] {
+        let new = json!({"client": "none", "test": "@acme/shop::mails"});
+        let new = call(&daemon, Method::SessionNew, new).await;
+        let session = &new["session"];
+        let send = json!({"session": session, "service": "shop", "method": "GET", "path": path});
+        let sent = call(&daemon, Method::HttpSend, send).await;
+        call(&daemon, Method::SessionEnd, json!({"session": session})).await;
+        let run = new["run"].as_str().unwrap();
+        let run = Store::open(timelines.clone()).unwrap().run_info(run).unwrap();
+        outcomes.push((sent["body"].clone(), run.outcome));
+    }
+    assert_eq!(outcomes[0], (json!({"id": 7}), RunOutcome::Pass));
+    assert_eq!(outcomes[1], (json!("Errno::ECONNREFUSED"), RunOutcome::Fail));
+}
