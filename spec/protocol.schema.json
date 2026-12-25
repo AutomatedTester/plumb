@@ -456,6 +456,17 @@
           "additionalProperties": false
         },
         {
+          "description": "The probe refused a connection to another machine that did not go through Spul's proxy. The daemon records it as a refused request, which fails the test. See Requests to the outside in spec/services.md.",
+          "type": "object",
+          "required": ["type", "host", "port"],
+          "properties": {
+            "type": { "const": "blocked" },
+            "host": { "type": "string", "minLength": 1 },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          },
+          "additionalProperties": false
+        },
+        {
           "type": "object",
           "required": ["type", "level", "text"],
           "properties": {
