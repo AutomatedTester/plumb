@@ -23,8 +23,8 @@ test("a project is a repository of its own, holding what an adopter's would", (t
   assert.match(project.read("spul.toml"), /\[services\.cart\]/);
 });
 
-test("a project has the checkout's services and databases, and no others", () => {
-  const shop = `[services.shop]\ndir = "examples/shop"\n\n[services.shop.env]\nA = "1"\n\n[slices.shop]\nservices = ["shop"]\n
+test("a project has the checkout's targets, services and databases, and no others", () => {
+  const shop = `[build.targets."py:shop"]\nenv = ["A"]\n\n[services.shop]\ndir = "examples/shop"\n\n[services.shop.env]\nA = "1"\n\n[slices.shop]\nservices = ["shop"]\n
 [databases.shop]\nengine = "postgres"\n\n[databases.shop.migrate]\ninputs = ["examples/shop/migrations"]\n\n`;
   const own = readFileSync(join(repo, "spul.toml"), "utf8");
   const kept = config(shop + own);
