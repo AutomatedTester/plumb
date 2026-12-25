@@ -29,7 +29,8 @@ jobs:
       - name: Under load
         run: |
           if [ ${{ matrix.work }} = child ]; then export CHILD=1; fi
-          exe=$(cargo test -p spul-engine --test slices --no-run 2>&1 | grep -oE "target.debug.deps.slices-[0-9a-f]+\.exe")
-          exe="$(pwd -W)/$(echo "$exe" | tr '\\' /)"
+          cargo test -p spul-engine --test slices --no-run --message-format json > build.json
+          exe=$(python -c "import json; print([m['executable'] for m in map(json.loads, open('build.json')) if m.get('executable') and m['target']['name'] == 'slices'][0])")
+          echo "$exe"
           cd crates/spul-engine
           python ../../loop.py "$exe" 720 ${{ matrix.hogs }}
