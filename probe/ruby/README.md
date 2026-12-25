@@ -7,7 +7,7 @@ so `bundle exec` and binstubs load it too. It needs Ruby 3.3 or later and no
 change to the application. What it does is fixed by `spec/probe.md`, "Service
 probes".
 
-It uses core Ruby and the socket extension only, and none of the libraries
+It uses core Ruby and its socket library only, and none of the libraries
 Ruby ships as default gems (`json`, `date`, `uri`, `timeout`, `securerandom`).
 Requiring one activates the version Ruby came with, and Bundler then refuses
 a `Gemfile.lock` that names another.
