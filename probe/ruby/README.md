@@ -78,7 +78,22 @@ SpulProbe.job("mail", "send-receipt", order.id).queued # once it is queued
 SpulProbe.job("mail", "send-receipt", id).run { deliver(id) }
 ```
 
-Not yet: Active Job, pg's `send_query`, `copy_data` and pipelines, servers other than Puma, and clients that do
+Active Job's jobs need none of this. Each is recorded, whichever queue it is
+on, once the queue has it (after the transaction it waits for, if it does),
+and when it starts and ends. It carries its trace along with its arguments, so
+it runs in that trace in another process too. A job queued for later is work
+once the clock gets to its time. One that `retry_on` or `discard_on` handled
+is recorded as failed, with its error. What Solid Queue and other queues
+look up for themselves, over and over on real time, is not recorded.
+
+Three things to know with Solid Queue: after a jump of the clock, its
+dispatcher finds a job that is due at its next look (every second unless
+configured otherwise). Its recurring tasks run on real time. And a worker
+says it is alive once a real minute, so for up to a minute after a jump of
+more than five minutes its supervisor could take it for dead, if the
+supervisor happens to check (every five real minutes) just then.
+
+Not yet: jobs that Sidekiq and other queues run without Active Job, pg's `send_query`, `copy_data` and pipelines, servers other than Puma, and clients that do
 not use `Net::HTTP` (`http`, HTTPX, Excon, Typhoeus).
 
 Its tests need the gems in the `Gemfile`; the probe itself needs none:

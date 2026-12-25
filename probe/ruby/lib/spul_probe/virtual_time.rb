@@ -135,7 +135,7 @@ module SpulProbe
       # Reports a timer of concurrent-ruby's that the application, or a
       # library that acts for it, has set.
       def scheduled(timer)
-        setter = caller_locations(2).find { |frame| !frame.path&.include?("/concurrent-ruby-") }
+        setter = caller_locations(2).find { |frame| !frame.path&.match?(%r{\A<internal:|/concurrent-ruby-}) }
         # None when a TimerTask sets its own next turn, long after it was made.
         return if setter.nil? || Callers.real_time?(setter.path)
 
