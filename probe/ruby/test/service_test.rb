@@ -85,6 +85,15 @@ class ServiceTest < Minitest::Test
     )
   end
 
+  def test_the_time_is_exact
+    script = "loop { sleep 0.001; n = Time.now.nsec; puts(n) if n % 1_000_000 != 0; puts('end') if n == 200_000_000 }"
+    FakeDaemon.run(script) do |daemon, peer|
+      peer.wait_until_due(1)
+      peer.advance(200)
+      assert_equal "end", daemon.line
+    end
+  end
+
   def test_what_replaces_the_time_later_still_can
     # As ActiveSupport's travel_to and Timecop do.
     assert_equal [2010, 2000], eval_with_probe(<<~RUBY)
