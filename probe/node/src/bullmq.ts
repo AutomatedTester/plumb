@@ -59,7 +59,8 @@ interface Job {
 
 interface Client {
   eval(script: string, keys: number, ...args: string[]): Promise<unknown>;
-  hsetnx(key: string, field: string, value: string): Promise<number>;
+  set(key: string, value: string, ...options: Array<string | number>): Promise<string | null>;
+  del(key: string): Promise<number>;
   get(key: string): Promise<string | null>;
   zscore(key: string, member: string): Promise<string | null>;
 }
@@ -129,8 +130,32 @@ type Below = [key: string, name: string];
 
 /** Whether a job waits for the last of its children to be done, which queues it: "1", or "0" once that was reported. */
 const WAITS_KEY = "spul-waits";
-/** Marks a job that has been reported queued, where that could be done twice. */
+/** Marks the id of a job that has been reported queued, where two could do so, for as long as they may. */
 const QUEUED_KEY = "spul-queued";
+const QUEUED_FOR = 3_600_000;
+/** The last of a queue's events so far. */
+const LAST_EVENT = `
+local last = redis.call("XREVRANGE", KEYS[1], "+", "-", "COUNT", 1)[1]
+return last and last[1] or "0-0"`;
+/**
+ * What adding some jobs did, by the events since: for each of their ids, how
+ * often one was added, and the ids of those it took the place of.
+ */
+const SINCE = `
+local added, replaced, places, removed = {}, {}, {}, {}
+for i = 2, #ARGV do added[i - 1] = 0; replaced[i - 1] = {}; places[ARGV[i]] = i - 1 end
+for _, entry in ipairs(redis.call("XRANGE", KEYS[1], "(" .. ARGV[1], "+")) do
+  local fields = {}
+  for i = 1, #entry[2], 2 do fields[entry[2][i]] = entry[2][i + 1] end
+  local place = places[fields.jobId]
+  if place and fields.event == "added" then added[place] = added[place] + 1 end
+  if fields.event == "removed" then removed[fields.jobId] = true end
+  -- One that was itself left out is named the other way round, and never was a job.
+  if place and fields.event == "deduplicated" and removed[fields.deduplicatedJobId] then
+    table.insert(replaced[place], fields.deduplicatedJobId)
+  end
+end
+return { added, replaced }`;
 /** Gives a job that no longer waits for its children, to the first that asks. ARGV[2] is "1" to say that it did wait. */
 const RELEASED = `
 if redis.call("EXISTS", KEYS[1]) == 0 then return false end
@@ -138,8 +163,10 @@ if ARGV[2] == "1" then redis.call("HSET", KEYS[1], "${WAITS_KEY}", 1) end
 if redis.call("ZSCORE", KEYS[2], ARGV[1]) then return false end
 local waits, opts = unpack(redis.call("HMGET", KEYS[1], "${WAITS_KEY}", "opts"))
 if not waits and opts then
-  -- One of a flow's, as it was added. OpenTelemetry's context leaves no place for the marks.
-  if string.find(opts, "${CHILDREN_KEY}", 1, true) or not string.find(opts, "${ADDED_KEY}", 1, true) then waits = "1" end
+  -- One of a flow's, as it was added. OpenTelemetry's context leaves no place
+  -- for the marks, and a schedule's jobs have none.
+  local marked = string.find(opts, "${ADDED_KEY}", 1, true) or string.sub(ARGV[1], 1, 7) == "repeat:"
+  if not marked or string.find(opts, "${CHILDREN_KEY}", 1, true) then waits = "1" end
 end
 if waits ~= "1" then return false end
 redis.call("HSET", KEYS[1], "${WAITS_KEY}", 0)
@@ -255,47 +282,73 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
   const newCall = () => `${process.pid}-${++calls}`;
 
   const due = (delay: unknown) => (Number(delay) > 0 ? probe.date() + Number(delay) : undefined);
-  /** Says that a job is queued, unless it is another that was there before, or was never added. */
-  const added = async (queue: QueueLike, job: Job, replaced = false) => {
-    if (job.id === undefined) return;
-    const { jobId, deduplication, debounce } = job.opts;
-    // BullMQ gives a job it could not add the error's number.
-    const failed = /^-\d+$/.test(String(job.id));
-    if (jobId !== undefined || deduplication || debounce || failed) {
-      const there = await look(() => modules.Job.fromId(queue, String(job.id)));
-      if (there ? callOf(there) !== callOf(job) : failed || replaced) return;
-      if (there && deduplication?.keepLastIfActive && !(await first(queue, job))) return;
-    }
-    steps(job).queued(due(job.delay));
+  // Calls about one job, or one group of which a single job is kept, take turns:
+  // what each did can then be told from what is there before and after.
+  const turns = new Map<string, Promise<unknown>>();
+  const inTurn = async <T>(keys: string[], fn: () => Promise<T>): Promise<T> => {
+    if (!keys.length) return fn();
+    const before = keys.map((key) => turns.get(key));
+    const run = Promise.all(before).then(fn);
+    const done = run.catch(() => {});
+    for (const key of keys) turns.set(key, done);
+    void done.then(() => {
+      for (const key of keys) if (turns.get(key) === done) turns.delete(key);
+    });
+    return run;
   };
-  /** Whether this is the first to say that a job is queued. */
-  const first = async (queue: QueueLike, job: Job) =>
-    (await look(async () => (await clientOf(queue)).hsetnx(queue.toKey(String(job.id)), QUEUED_KEY, "1"))) !== 0;
   const groupOf = (options: Options | undefined) => options?.deduplication?.id ?? options?.debounce?.id;
-  /** The jobs that these may take the place of. */
-  const inTheWay = async (queue: Queue, all: Array<Options | undefined>): Promise<Job[]> => {
-    const groups = new Set(all.map(groupOf).filter((it) => it !== undefined));
-    const found = [];
-    for (const group of groups) {
-      const id = await look(async () => queue.getDeduplicationJobId?.(group));
-      const job = id ? await look(() => modules.Job.fromId(queue, id)) : undefined;
-      if (job) found.push(job);
-    }
-    return found;
+  const keysOf = (queue: QueueLike, all: Array<Options | undefined>) => [
+    ...new Set(
+      all.flatMap((it) => {
+        const group = groupOf(it);
+        return [...(it?.jobId === undefined ? [] : [`${queue.name}\0job\0${it.jobId}`]), ...(group === undefined ? [] : [`${queue.name}\0group\0${group}`])];
+      }),
+    ),
+  ];
+  /** Whether this is the first to say that a job is queued. */
+  const first = async (queue: QueueLike, id: string) =>
+    (await look(async () => (await clientOf(queue)).set(queue.toKey(`${QUEUED_KEY}:${id}`), "1", "PX", QUEUED_FOR, "NX"))) !== null;
+  const forget = (queue: QueueLike, id: string) => look(async () => (await clientOf(queue)).del(queue.toKey(`${QUEUED_KEY}:${id}`)));
+  /**
+   * Adds jobs, and says which are queued: not one that was there before, nor
+   * one that was never added. Those they took the place of are cancelled.
+   */
+  const adding = (queue: Queue, given: Array<Options | undefined>, run: () => Promise<Job[]>) => {
+    const keys = keysOf(queue, given);
+    return inTurn(keys, async () => {
+      const last = keys.length ? await look(async () => (await clientOf(queue)).eval(LAST_EVENT, 1, queue.toKey("events")) as Promise<string>) : undefined;
+      const jobs = await run();
+      const ids = [...new Set(jobs.map((it) => String(it.id)))];
+      const since =
+        last === undefined
+          ? undefined
+          : await look(async () => (await clientOf(queue)).eval(SINCE, 1, queue.toKey("events"), last, ...ids) as Promise<[number[], string[][]]>);
+      for (const job of jobs) {
+        if (job.id === undefined) continue;
+        const at = ids.indexOf(String(job.id));
+        for (const id of since?.[1][at]?.splice(0) ?? []) probe.steps(queue.name, job.name, id).cancelled();
+        const { jobId, deduplication } = job.opts;
+        // BullMQ gives a job it could not add the error's number.
+        if (/^-\d+$/.test(String(job.id))) continue;
+        if (jobId !== undefined || groupOf(job.opts) !== undefined) {
+          const there = await look(() => modules.Job.fromId(queue, String(job.id)));
+          // One that ran and was removed by now has left its events.
+          if (there ? callOf(there) !== callOf(job) : since && since[0][at]!-- <= 0) continue;
+          if (deduplication?.keepLastIfActive && !(await first(queue, String(job.id)))) continue;
+        }
+        steps(job).queued(due(job.delay));
+      }
+      return jobs;
+    });
   };
 
   // Queuing.
 
-  patch(modules.Job, "create", (create) => (self, queue: Queue, name: string, data: unknown, options?: Options) => {
+  patch(modules.Job, "create", (create) => async (self, queue: Queue, name: string, data: unknown, options?: Options) => {
     const call = newCall();
-    return changing(`a BullMQ job for ${queue.name}`, (job) => callOf(job) === call, async () => {
-      const before = await inTheWay(queue, [options]);
-      const job = (await create(self, queue, name, data, carrying(options, call))) as Job;
-      // One that waited may have made way for this.
-      for (const old of before) if (old.id !== job.id && !(await look(() => modules.Job.fromId(queue, String(old.id))))) steps(old).cancelled();
-      await added(queue, job);
-      return job;
-    });
+    const run = async () => [(await create(self, queue, name, data, carrying(options, call))) as Job];
+    const [job] = await changing(`a BullMQ job for ${queue.name}`, (job) => callOf(job) === call, () => adding(queue, [options], run));
+    return job;
   });
   patch(modules.Job, "createBulk", (create) => (self, queue: Queue, jobs: Array<{ opts?: Options }>, ...rest: unknown[]) => {
     const calls = new Set<unknown>();
@@ -304,17 +357,9 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
       calls.add(call);
       return { ...it, opts: carrying(it.opts, call) };
     });
-    return changing(`BullMQ jobs for ${queue.name}`, (job) => calls.has(callOf(job)), async () => {
-      const before = await inTheWay(queue, jobs.map((it) => it.opts));
-      const all = (await create(self, queue, each, ...rest)) as Job[];
-      const ids = new Set(all.map((it) => it.id));
-      for (const old of before) if (!ids.has(old.id) && !(await look(() => modules.Job.fromId(queue, String(old.id))))) steps(old).cancelled();
-      for (const [i, job] of all.entries()) {
-        const group = groupOf(job.opts);
-        await added(queue, job, group !== undefined && all.slice(i + 1).some((it) => groupOf(it.opts) === group));
-      }
-      return all;
-    });
+    const run = async () => (await create(self, queue, each, ...rest)) as Job[];
+    const given = jobs.map((it) => it.opts);
+    return changing(`BullMQ jobs for ${queue.name}`, (job) => calls.has(callOf(job)), () => adding(queue, given, run));
   });
 
   // A flow's jobs run once those below them have: only the lowest are queued.
@@ -337,7 +382,10 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
     const queues = new Set(nodes.map((it) => it.queueName));
     return changing(`a BullMQ flow for ${flows[0]?.queueName}`, (job) => calls.has(callOf(job)) && queues.has(job.queueName), async () => {
       const trees = await run(traced);
-      for (const job of trees.flatMap(lowest)) await added(queueBehind(job), job);
+      for (const job of trees.flatMap(lowest)) {
+        const there = job.opts.jobId === undefined ? undefined : await look(() => modules.Job.fromId(queueBehind(job), String(job.id)));
+        if (!there || callOf(there) === callOf(job)) steps(job).queued(due(job.delay));
+      }
       return trees;
     });
   };
@@ -358,6 +406,7 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
   // Changing.
 
   const attempts = new WeakMap<object, Attempt>();
+  const isScheduled = (job: Job) => String(job.id).startsWith("repeat:");
   const isWaiting = async (job: Job) => WAITING.includes((await look(() => job.getState())) ?? "");
   /**
    * Runs what may take jobs off the queue, and says which it took. `list`
@@ -375,13 +424,14 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
       for (const job of waiting) {
         if ((await look(() => job.getState())) !== "unknown") continue;
         steps(job).cancelled();
+        if (isScheduled(job)) await forget(queueBehind(job), String(job.id));
         await parentOf(queueBehind(job), job);
       }
       for (const { job, found } of below) {
         const gone = await look(async () => (await clientOf(queueBehind(job))).eval(GONE, found.length, ...found.map(([key]) => key)) as Promise<number[]>);
         for (const [i, [key, name]] of found.entries()) if (gone?.[i]) probe.steps(named(key)[0], name, named(key)[1]).cancelled();
         // With nothing left below it, it is queued itself, unless it is gone too.
-        await release(queueBehind(job), queueBehind(job).toKey(String(job.id)));
+        await release(queueBehind(job), ownKey(job));
       }
       return result;
     });
@@ -395,20 +445,24 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
       const job = next === null ? undefined : await modules.Job.fromId(queue, `repeat:${id}:${Number(next)}`);
       return job && (await isWaiting(job)) ? job : undefined;
     });
-  const ofSchedules = (name: string) => (job: Job) => job.queueName === name && String(job.id).startsWith("repeat:");
+  const ofSchedules = (name: string) => (job: Job) => job.queueName === name && isScheduled(job);
   if (has(scheduler, "upsertJobScheduler")) {
     patch(scheduler!, "upsertJobScheduler", (upsert) => (queue: QueueLike, id: string, ...args: unknown[]) =>
-      changing(`a BullMQ schedule for ${queue.name}`, ofSchedules(queue.name), async () => {
+      changing(`a BullMQ schedule for ${queue.name}`, ofSchedules(queue.name), () => inTurn([`${queue.name}\0schedule\0${id}`], async () => {
         const before = await nextOf(queue, id);
         const job = (await upsert(queue, id, ...args)) as Job | undefined;
         // An application sets its schedules each time it starts: the next job may be the one that was there.
         if (before && before.id === job?.id) return job;
-        if (before && !(await look(() => modules.Job.fromId(queue, String(before.id))))) steps(before).cancelled();
+        if (before && !(await look(() => modules.Job.fromId(queue, String(before.id))))) {
+          steps(before).cancelled();
+          await forget(queue, String(before.id));
+        }
         // Redis works out when the next is due.
         const next = job?.id === undefined ? undefined : await look(() => modules.Job.fromId(queue, String(job.id)));
-        if (next) probe.trace.run(undefined, () => steps(next).queued(due(next.delay)));
+        // Another process may have set it at the same time.
+        if (next && (await first(queue, String(next.id)))) probe.trace.run(undefined, () => steps(next).queued(due(next.delay)));
         return job;
-      }),
+      })),
     );
   }
   if (has(scheduler, "removeJobScheduler")) {
@@ -507,15 +561,16 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
   const start = (job: Job) => {
     const attempt: Attempt = { run: steps(job).started(traceOf(job)), over: false, handled: false };
     attempts.set(job, attempt);
+    // Set again later, the schedule can give another job the same id.
+    if (isScheduled(job)) void forget(queueBehind(job), String(job.id));
     return attempt;
   };
   const attemptOf = (job: Job) => attempts.get(job) ?? taken.get(nameOf(job)) ?? start(job);
   /** Says that a job is queued, if it waited for its children and Redis has queued it since. */
-  const release = async (queue: QueueLike, key: string, waits = false) => {
+  const release = async (queue: QueueLike, { id, queueKey }: NonNullable<Job["parent"]>, waits = false) => {
     await look(async () => {
-      const [name, id] = named(key);
-      const above = key.slice(0, key.lastIndexOf(":"));
-      const found = (await (await clientOf(queue)).eval(RELEASED, 2, key, `${above}:waiting-children`, id, waits ? "1" : "0")) as string[] | null;
+      const name = queueKey.slice(queueKey.lastIndexOf(":") + 1);
+      const found = (await (await clientOf(queue)).eval(RELEASED, 2, `${queueKey}:${id}`, `${queueKey}:waiting-children`, id, waits ? "1" : "0")) as string[] | null;
       if (!found) return;
       const [job, options, delay] = found as [string, string, string];
       const its = { telemetry: { metadata: (JSON.parse(options) as { tm?: string }).tm ?? "{}" } };
@@ -523,15 +578,16 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
     });
   };
   const parentOf = async (queue: QueueLike, { parent }: Job) => {
-    if (parent) await release(queue, `${parent.queueKey}:${parent.id}`);
+    if (parent) await release(queue, parent);
   };
+  const ownKey = (job: Job) => ({ id: String(job.id), queueKey: queueBehind(job).toKey("").slice(0, -1) });
   /** The last of the jobs that were not added while this one ran is queued as it ends. */
   const lastOf = async (queue: QueueLike, { id, opts: { deduplication } }: Job) => {
     if (!deduplication?.keepLastIfActive) return;
     await look(async () => {
       const last = await (await clientOf(queue)).get(queue.toKey(`de:${deduplication.id}`));
       const job = last && last !== id ? await modules.Job.fromId(queue, last) : undefined;
-      if (job && (await first(queue, job))) probe.trace.run(traceOf(job), () => steps(job).queued(due(job.delay)));
+      if (job && (await first(queue, String(last)))) probe.trace.run(traceOf(job), () => steps(job).queued(due(job.delay)));
     });
   };
 
@@ -676,8 +732,7 @@ export function instrumentBullmq(modules: BullModules, probe: BullProbe): void {
       }
       // The last of them may be done by now, and has left it to this to say so.
       if (waits) {
-        const key = queueBehind(job).toKey(String(job.id));
-        const there = await again(job, () => release(queueBehind(job), key, true).finally(said));
+        const there = await again(job, () => release(queueBehind(job), ownKey(job), true).finally(said));
         if (!there) said();
       }
       return waits;
