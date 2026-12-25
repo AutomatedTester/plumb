@@ -623,7 +623,6 @@ impl Interceptor {
             bodies: JoinSet::new(),
             seen: HashMap::new(),
             sizes: HashMap::new(),
-            told_bodies: HashMap::new(),
             done: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
@@ -1389,11 +1388,19 @@ fn told_body(request: &Value) -> Option<Bytes> {
         // A form with no fields. One with a file looks the same, but for its
         // encoding: no other can hold a file.
         None if size == 0 && request["goog:resourceType"] == "Document" => {
-            let kind = header(&request["headers"], "content-type")?;
-            (!kind.starts_with("multipart/")).then(Bytes::new)
+            (!posts_file(request)).then(Bytes::new)
         }
         _ => None,
     }
+}
+
+/// Whether a page posts a form with a file in it, as far as Chrome tells.
+/// Chrome gives such a body without the file, and does not say so.
+fn posts_file(request: &Value) -> bool {
+    request["goog:resourceType"] == "Document"
+        && request["bodySize"] == 0
+        && header(&request["headers"], "content-type")
+            .is_some_and(|kind| kind.starts_with("multipart/"))
 }
 
 /// What tells the browser a service's answer: the command and its
@@ -1471,9 +1478,6 @@ struct Task {
     /// What each request's body weighs, by its id: Chrome says so only as the
     /// request is sent.
     sizes: HashMap<String, usize>,
-    /// While recording, the request bodies Chrome told of, by request and
-    /// redirect count, until each is taped.
-    told_bodies: HashMap<(String, u64), Bytes>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
 }
@@ -1617,12 +1621,6 @@ impl Task {
         if size > 0 {
             self.sizes.insert(hop.0.clone(), size);
         }
-        if self.recording && has_request_body(params["request"]["method"].as_str().unwrap_or("")) {
-            // Told here only: not with the response of a redirect.
-            if let Some(body) = told_body(&params["request"]) {
-                self.told_bodies.insert(hop.clone(), body);
-            }
-        }
         self.seen.insert(
             hop,
             (
@@ -1743,6 +1741,16 @@ impl Task {
                 state.slots.push(None);
                 state.places.extend(place);
                 let headers = recorded_request_headers(&request["headers"]);
+                if posts_file(request) {
+                    state.tool_errors.push(format!(
+                        "{method} {url}: its request body could not be taped, as the \
+                         browser leaves out the file in it"
+                    ));
+                }
+                // Taken now: the response to a redirect does not tell it.
+                let body =
+                    told_body(request).filter(|b| has_request_body(&method) && !b.is_empty());
+                let (body, encoding) = body.map_or((None, None), |b| services::tape_body(&b));
                 state.waiting.insert(
                     (id.clone(), redirect_count),
                     (
@@ -1751,8 +1759,8 @@ impl Task {
                             method: method.clone(),
                             url: tape::to_taped(&url, app.as_deref()),
                             headers,
-                            body: None,
-                            encoding: None,
+                            body,
+                            encoding,
                         },
                     ),
                 );
@@ -2226,17 +2234,10 @@ impl Task {
         let body_size = self.sizes.get(id).copied().unwrap_or(0);
         let kind = header(&params["request"]["headers"], "content-type");
         let kind = kind.unwrap_or_default().to_owned();
-        let mut request_data = (self.request_bodies && has_request_body(&entry.request.method))
-            .then(|| data("request", false));
-        if let Some(body) = request_data
-            .as_ref()
-            .and_then(|_| self.told_bodies.remove(&(id.to_owned(), redirect_count)))
-        {
-            if !body.is_empty() {
-                (entry.request.body, entry.request.encoding) = services::tape_body(&body);
-            }
-            request_data = None;
-        }
+        let ask = self.request_bodies
+            && entry.request.body.is_none()
+            && has_request_body(&entry.request.method);
+        let request_data = ask.then(|| data("request", false));
         let response_data = (!redirect).then(|| data("response", true));
         let what = format!("{} {}", entry.request.method, entry.request.url);
         let owner = self.owner.clone();
