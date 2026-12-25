@@ -426,6 +426,43 @@ button "Tiny" [hidden focusable] {press}
 "##,
     },
     Fixture {
+        name: "text under a link stretched over its card is seen",
+        html: r##"<style>
+          article { position: relative; width: 200px }
+          a::after { content: ""; position: absolute; inset: 0 }
+        </style>
+        <article><h2><a href="/tee">Tee</a></h2><p>12.50</p></article>"##,
+        tree: r##"
+article ""
+  heading "Tee"
+    link "Tee" [focusable] {press}
+  paragraph ""
+    text "12.50"
+"##,
+    },
+    Fixture {
+        name: "only what paints something hides what it covers",
+        html: r##"<style>
+          div { position: relative; width: 200px; height: 20px }
+          div > i { position: absolute; inset: 0 }
+          .badge::before { content: ""; position: absolute; inset: 0; background: gold }
+        </style>
+        <div><b>clear</b><i></i></div>
+        <div><b>faded</b><i style="background: red; opacity: 0"></i></div>
+        <div><b>dimmed</b><i style="background: rgb(0 0 0 / 50%)"></i></div>
+        <div><b>badged</b><i class="badge"></i></div>
+        <div><b>pictured</b><i style="background-image: linear-gradient(red, blue)"></i></div>
+        <div><b>both</b><i style="background: red"></i><i></i></div>"##,
+        tree: r##"
+text "clear"
+text "faded"
+text "dimmed" [hidden]
+text "badged" [hidden]
+text "pictured" [hidden]
+text "both" [hidden]
+"##,
+    },
+    Fixture {
         name: "an element covered by another is hidden",
         html: r##"<button>Under</button><div style="position:fixed;inset:0;background:white"></div>"##,
         tree: r##"
