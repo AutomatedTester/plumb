@@ -1193,6 +1193,114 @@ mod tests {
         );
     }
 
+    /// uv: the one on `PATH`, or else one installed for these tests.
+    fn uv() -> &'static OsString {
+        static UV: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+        UV.get_or_init(|| {
+            if Command::new("uv").arg("--version").output().is_ok() {
+                return "uv".into();
+            }
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/uv-for-tests");
+            let bin = dir.join(if cfg!(windows) { "Scripts" } else { "bin" });
+            let python = std::env::var_os("SPUL_PYTHON")
+                .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+            let made = Command::new(python).args(["-m", "venv"]).arg(&dir).status();
+            assert!(made.unwrap().success());
+            let install = ["-m", "pip", "install", "--quiet", "uv==0.11.32"];
+            let done = Command::new(bin.join("python")).args(install).status();
+            assert!(done.unwrap().success());
+            bin.join("uv").into()
+        })
+    }
+
+    /// A project uv locked, whose tests see which packages are installed.
+    fn locked(manifest: &str) -> (tempfile::TempDir, Python) {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "pyproject.toml", manifest);
+        write(
+            t.path(),
+            "test_app.py",
+            "from importlib.util import find_spec\n\n\
+             def test_locked():\n    import idna\n    assert idna.__version__ == '3.9'\n\n\
+             def test_groups():\n    assert find_spec('iniconfig') and find_spec('six')\n\n\
+             def test_others():\n    assert not find_spec('attr')\n",
+        );
+        let mut py = Python::new(t.path());
+        lock(t.path());
+        (t, py)
+    }
+
+    fn lock(dir: &Path) {
+        let mut cmd = Command::new(uv());
+        cmd.args(["lock", "--quiet"]).current_dir(dir);
+        assert!(cmd.status().unwrap().success());
+    }
+
+    const LOCKED: &str =
+        "[project]\nname = \"app\"\nversion = \"1\"\nrequires-python = \">=3.10\"\n\
+         dependencies = [\"idna<=3.9\"]\n\
+         [project.optional-dependencies]\ntest = [\"six\"]\nweb = [\"attrs\"]\n";
+
+    #[test]
+    fn a_locked_project_is_installed_with_uv_as_it_is_locked() {
+        let manifest = format!("{LOCKED}[dependency-groups]\ntests = [\"pytest\"]\n");
+        let (t, py) = locked(&manifest);
+        let before = py.targets().unwrap();
+        assert!(
+            before[0].stamps[0].starts_with("python 3."),
+            "{:?}",
+            before[0].stamps
+        );
+        let items = py.test(&["py:app".into()]).unwrap();
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(
+            items.iter().all(|i| i.outcome == ItemOutcome::Pass),
+            "{items:?}"
+        );
+        assert!(t.path().join("uv.lock").is_file());
+        let inputs = &before[0].inputs;
+        assert!(inputs.contains(&t.path().join("uv.lock")), "{inputs:?}");
+        assert_eq!(*inputs, py.targets().unwrap()[0].inputs);
+
+        // A requirement that is not in the lockfile yet.
+        let more = manifest.replace("idna<=3.9", "idna<=3.8");
+        write(t.path(), "pyproject.toml", &more);
+        let items = py.build(&["py:app".into()]).unwrap();
+        assert_eq!(items[0].outcome, ItemOutcome::Fail);
+        let why = items[0].reason.as_deref().unwrap();
+        assert!(why.contains("lockfile"), "{why}");
+    }
+
+    #[test]
+    fn a_locked_project_without_pytest_is_given_it_beside_what_is_locked() {
+        let (t, py) = locked(LOCKED);
+        for _ in 0..2 {
+            let items = py.test(&["py:app".into()]).unwrap();
+            assert_eq!(items.len(), 3, "{items:?}");
+            assert!(
+                items.iter().all(|i| i.outcome == ItemOutcome::Pass),
+                "{items:?}"
+            );
+        }
+        let lock = fs::read_to_string(t.path().join("uv.lock")).unwrap();
+        assert!(!lock.contains("pytest"));
+    }
+
+    #[test]
+    fn a_locked_project_without_uv_is_a_tool_error_that_says_what_to_install() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "pyproject.toml", LOCKED);
+        write(t.path(), "uv.lock", "");
+        let mut py = Python::new(t.path());
+        for e in [
+            py.targets().unwrap_err(),
+            py.build(&["py:app".into()]).unwrap_err(),
+        ] {
+            let e = e.to_string();
+            assert!(e.contains("no-uv") && e.contains("uv.lock"), "{e}");
+        }
+    }
+
     /// A Django project: settings, an app, and tests that end each way a
     /// test can.
     fn django() -> tempfile::TempDir {
