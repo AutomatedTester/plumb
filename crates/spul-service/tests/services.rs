@@ -414,7 +414,7 @@ fn env_cannot_set_what_spul_sets() {
     // What the schema refuses, for a table that was never checked by it.
     let schema: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/services.schema.json")).unwrap();
-    let names = &schema["$defs"]["Service"]["properties"]["env"]["propertyNames"];
+    let names = &schema["$defs"]["EnvName"];
     let names = names["not"]["anyOf"][0]["enum"].as_array().unwrap();
     let names = names.iter().map(|n| n.as_str().unwrap());
     for name in names.chain(["SPUL_PROBE_TOKEN"]) {
@@ -498,6 +498,7 @@ async fn spul_s_own_variables_do_not_reach_a_service() {
 }
 
 #[tokio::test]
+#[ignore]
 async fn measure_who_answers_after_a_stop() {
     let level: usize = std::env::var("AT_ONCE").unwrap().parse().unwrap();
     let hogs: usize = std::env::var("HOGS").unwrap().parse().unwrap();
