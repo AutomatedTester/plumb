@@ -546,12 +546,21 @@ def _instrument_tls(proxy):
     after_import("eventlet.green.ssl", lambda module: instrument_context(module.GreenSSLContext))
 
 
+def _set_no_proxy(env, names=()):
+    """Adds ``names`` to the hosts that are asked without a proxy. An address
+    in brackets, which is how some languages want it, loses them: httpx makes
+    no client at all when it meets one."""
+    for name in ("NO_PROXY", "no_proxy"):
+        if name not in env and not names:
+            continue  # An empty no_proxy would count, and not NO_PROXY.
+        given = [host.strip().strip("[]") for host in env.get(name, "").split(",")]
+        env[name] = ",".join(dict.fromkeys([*filter(None, given), *names]))
+
+
 def _instrument_bypass(env):
     """Clients that follow the variables ask this machine itself by all of
     its names, not only by those that the variables say."""
-    names = _names()
-    for name in ("NO_PROXY", "no_proxy"):
-        env[name] = ",".join([*filter(None, [env.get(name)]), *names])
+    _set_no_proxy(env, _names())
     proxy_bypass = urllib.request.proxy_bypass
 
     @functools.wraps(proxy_bypass)
@@ -572,6 +581,7 @@ def instrument(probe, env):
     ``probe.blocked(host, port)`` tells of."""
     proxy = proxy_of(env)
     if proxy is None:
+        _set_no_proxy(env)
         return
     _instrument_bypass(env)
     _instrument_sockets(probe)

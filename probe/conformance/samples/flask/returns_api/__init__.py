@@ -14,6 +14,7 @@ from .extensions import db, migrate
 
 def create_app(config: Mapping[str, Any] | None = None) -> Flask:
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 100 * 1024
     app.config.from_mapping(from_environment() if config is None else config)
 
     db.init_app(app)
