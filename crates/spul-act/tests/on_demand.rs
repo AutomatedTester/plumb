@@ -43,7 +43,8 @@ struct Site {
 
 impl Site {
     /// Serves these files, each `(path, body)`, after the delay a path's
-    /// query names (`/chunk.js?300`), and 404 for the rest. `headers` go
+    /// query names (`/chunk.js?300`), and 404 for the rest and for the first
+    /// request of a path that starts with `/flaky`. `headers` go
     /// with the page at `/`.
     async fn serve(headers: &'static str, files: &'static [(&'static str, &'static str)]) -> Site {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -59,10 +60,15 @@ impl Site {
                     let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                     let target = request.split(' ').nth(1).unwrap_or("/");
                     let (path, delay) = target.split_once('?').unwrap_or((target, "0"));
-                    log.lock().unwrap().push(path.to_owned());
+                    let first = {
+                        let mut log = log.lock().unwrap();
+                        log.push(path.to_owned());
+                        log.iter().filter(|p| *p == path).count() == 1
+                    };
                     let delay = delay.parse().unwrap_or(0);
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     let body = files.iter().find(|(at, _)| *at == path).map(|(_, b)| *b);
+                    let body = body.filter(|_| !(first && path.starts_with("/flaky")));
                     let body = body.or((path == "/log.js").then_some("window.log = [];"));
                     let status = if body.is_some() {
                         "200 OK"
@@ -196,14 +202,13 @@ async fn an_import_is_waited_for_with_all_it_needs() {
     let Some((browser, site, log)) = pressed(
         "",
         &[
+            ("/", page!("<script type=module src=/app.js></script>")),
             (
-                "/",
-                page!(
-                    "<script type=module>go.onclick = async () => {\
-                         const page = await import('/page.js?150');\
-                         log.push(page.title);\
-                       }</script>"
-                ),
+                "/app.js",
+                "go.onclick = async () => {\
+                   const page = await import('/page.js?150');\
+                   log.push(page.title);\
+                 };",
             ),
             (
                 "/page.js",
@@ -260,6 +265,221 @@ async fn imports_run_in_the_order_they_would_have() {
     };
     assert_eq!(log, "first second,slow,quick,page");
     assert_eq!(site.asked("/quick.js"), 1);
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn nothing_that_failed_is_asked_for_again() {
+    // Each would run if it were: the server has it the second time. One of
+    // the page's own load, and one that a slower import comes before.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>\
+                         import('/early.js').catch(() => log.push('failed'));\
+                         go.onclick = () => {\
+                           import('/slow.js?300').then(() => log.push('shown'));\
+                           import('/late.js').catch(() => log.push('failed'));\
+                         };\
+                       </script><img src='/none.png?400' alt=''>"
+                ),
+            ),
+            ("/early.js", "import '/flaky1.js'; log.push('early');"),
+            ("/late.js", "import '/flaky2.js'; log.push('late');"),
+            ("/slow.js", "log.push('slow');"),
+            ("/flaky1.js", "log.push('flaky');"),
+            ("/flaky2.js", "log.push('flaky');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "failed,failed,slow,shown");
+    assert_eq!((site.asked("/flaky1.js"), site.asked("/flaky2.js")), (1, 1));
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn one_failure_does_not_end_the_wait_for_the_rest() {
+    let Some((browser, _, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>go.onclick = () => {\
+                         import('/gone.js?50').catch(() => log.push('gone'));\
+                         import('/broken.js?50').catch(() => log.push('broken'));\
+                         import('/page.js?500').then(() => log.push('shown'));\
+                       }</script>"
+                ),
+            ),
+            ("/broken.js", "throw new Error('broken');"),
+            ("/page.js", "log.push('page');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let mut log: Vec<_> = log.split(',').collect();
+    log[..2].sort_unstable();
+    assert_eq!(log, ["broken", "gone", "page", "shown"]);
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn a_page_given_for_a_chunk_is_asked_for_once() {
+    // What a host that answers unknown addresses with the app does once a
+    // new version has replaced the chunk.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>\
+                         go.onclick = () => import('/old').catch(() => log.push('failed'));\
+                       </script>"
+                ),
+            ),
+            ("/old", "<!doctype html><title>App</title>"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "failed");
+    for _ in 0..5 {
+        let before = site.asked("/old");
+        press(&browser).await;
+        assert_eq!(site.asked("/old"), before + 1);
+    }
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn what_a_module_that_cannot_run_needs_does_not_run() {
+    let Some((browser, _, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>import '/fine.js'; import '/gone.js';</script>\
+                       <script>go.onclick = () => {\
+                         const s = document.createElement('script');\
+                         s.type = 'module';\
+                         s.textContent = \"import '/fine.js'; import '/gone.js?100'\";\
+                         document.head.append(s);\
+                       }</script>"
+                ),
+            ),
+            ("/fine.js", "log.push('ran');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "");
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn a_script_runs_once_however_it_was_added() {
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!("<div id=box><template shadowrootmode=open></template></div>\
+                       <script>go.onclick = () => {\
+                         const script = () => document.createElement('script');\
+                         const late = document.head.appendChild(script());\
+                         queueMicrotask(() => queueMicrotask(() => { late.src = '/one.js'; }));\
+                         const old = Object.assign(script(), {type: 'text/javascript1.5', src: '/two.js'});\
+                         document.head.append(old);\
+                         box.shadowRoot.append(Object.assign(script(), {src: '/three.js'}));\
+                         const ns = 'http://www.w3.org/2000/svg';\
+                         const svg = document.createElementNS(ns, 'script');\
+                         svg.setAttribute('href', '/four.js');\
+                         document.body.appendChild(document.createElementNS(ns, 'svg')).append(svg);\
+                       }</script>"),
+            ),
+            ("/one.js", "log.push('1');"),
+            ("/two.js", "log.push('2');"),
+            ("/three.js", "log.push('3');"),
+            ("/four.js", "log.push('4');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let mut log: Vec<_> = log.split(',').collect();
+    log.sort_unstable();
+    assert_eq!(log, ["1", "2", "3", "4"]);
+    for path in ["/one.js", "/two.js", "/three.js", "/four.js"] {
+        assert_eq!(site.asked(path), 1, "{path}");
+    }
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn links_that_load_nothing_hold_nothing_up() {
+    let Some((browser, _, log)) = pressed(
+        "content-security-policy: script-src 'self' 'unsafe-inline'\r\n",
+        &[
+            (
+                "/",
+                page!("<script>go.onclick = () => {\
+                         for (const link of [\
+                           {rel: 'preload', as: 'script', media: 'print', href: '/a.js'},\
+                           {rel: 'modulepreload', media: 'print', href: '/b.js'},\
+                           {rel: 'preload', as: 'script', type: 'text/x', href: '/c.js'},\
+                           {rel: 'preload', as: 'script', href: 'http://other.test/d.js'},\
+                           {rel: 'stylesheet', href: '/e.css?200'},\
+                         ]) document.head.append(Object.assign(document.createElement('link'), link));\
+                         document.head.lastChild.disabled = true;\
+                         log.push('added');\
+                       }</script>"),
+            ),
+            ("/e.css", ""),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "added");
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn what_a_preloaded_module_needs_is_waited_for() {
+    let Some((browser, _, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!("<link rel=modulepreload href=/page.js>\
+                       <script>go.onclick = () => import('/page.js').then(() => log.push('shown'));</script>"),
+            ),
+            ("/page.js", "import '/part.js?300'; log.push('page');"),
+            ("/part.js", "log.push('part');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "part,page,shown");
     close(browser).await;
 }
 
