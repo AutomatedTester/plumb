@@ -1848,6 +1848,17 @@ var __spulTree = (() => {
     }
     return e;
   }
+  var REPLACED = /* @__PURE__ */ new Set(["img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select"]);
+  function paints(el, faded) {
+    if (faded) return false;
+    if (REPLACED.has(tag(el)) || el instanceof el.ownerDocument.defaultView.SVGElement) return true;
+    return [void 0, "::before", "::after"].some((pseudo) => {
+      const st = getComputedStyle(el, pseudo);
+      if (pseudo && (st.content === "none" || st.content === "normal" || st.opacity === "0")) return false;
+      const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
+      return !clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none";
+    });
+  }
   var Builder = class {
     ids;
     next;
@@ -2054,7 +2065,7 @@ var __spulTree = (() => {
     /**
      * Rendered but not really visible: zero size, transparent, inert, placed
      * off the page, clipped away by an overflow container, or covered at every
-     * sample point. `boxes` are the element's client rects (several when
+     * sample point by something that paints. `boxes` are the element's client rects (several when
      * inline content wraps); `self` is what a hit-test must land in.
      */
     hiddenAt(el, boxes, self) {
@@ -2076,10 +2087,25 @@ var __spulTree = (() => {
           if (x < 0 || y < 0 || x >= width || y >= height) continue;
           inView = true;
           const hit = deepElementFromPoint(this.doc, x, y);
-          if (self.some((s) => contains(s, hit))) return false;
+          if (self.some((s) => contains(s, hit)) || this.showsThrough(this.doc, x, y, self)) return false;
         }
       }
       return inView;
+    }
+    /**
+     * Whether `self` can be seen at a point through what lies over it there,
+     * such as a link stretched over its card, or an empty layer that catches
+     * clicks. Undefined when `root` has nothing there that settles it.
+     */
+    showsThrough(root, x, y, self) {
+      for (const e of root.elementsFromPoint(x, y)) {
+        if (e.getRootNode() !== root) continue;
+        const inner = e.shadowRoot ? this.showsThrough(e.shadowRoot, x, y, self) : void 0;
+        if (inner !== void 0) return inner;
+        if (self.some((s) => contains(s, e))) return true;
+        if (paints(e, this.transparent(e))) return false;
+      }
+      return void 0;
     }
     /** Whether an overflow-clipping ancestor cuts the box away entirely. */
     clipped(el, r) {

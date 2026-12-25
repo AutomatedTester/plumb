@@ -469,6 +469,26 @@ function deepElementFromPoint(doc: Document, x: number, y: number): Element | nu
   return e;
 }
 
+const REPLACED = new Set(["img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select"]);
+
+/**
+ * Whether an element paints anything of its own over what is behind it:
+ * itself, or by a `::before` or `::after`, which hit-tests report as the
+ * element. Its text is not counted, as that leaves what is behind it
+ * readable.
+ */
+function paints(el: Element, faded: boolean): boolean {
+  if (faded) return false;
+  if (REPLACED.has(tag(el)) || el instanceof el.ownerDocument.defaultView!.SVGElement) return true;
+  return [undefined, "::before", "::after"].some((pseudo) => {
+    const st = getComputedStyle(el, pseudo);
+    if (pseudo && (st.content === "none" || st.content === "normal" || st.opacity === "0")) return false;
+    // Computed colours are rgb(r, g, b), rgba(r, g, b, a) or color(... / a).
+    const clear = /^rgba\(.*, 0\)$|\/ 0\)$/.test(st.backgroundColor);
+    return !clear || st.backgroundImage !== "none" || (st.backdropFilter ?? "none") !== "none";
+  });
+}
+
 class Builder {
   private ids: WeakMap<Node, string>;
   private next: { n: number };
@@ -708,7 +728,7 @@ class Builder {
   /**
    * Rendered but not really visible: zero size, transparent, inert, placed
    * off the page, clipped away by an overflow container, or covered at every
-   * sample point. `boxes` are the element's client rects (several when
+   * sample point by something that paints. `boxes` are the element's client rects (several when
    * inline content wraps); `self` is what a hit-test must land in.
    */
   private hiddenAt(el: Element, boxes: DOMRect[], self: Node[]): boolean {
@@ -732,11 +752,28 @@ class Builder {
         if (x < 0 || y < 0 || x >= width || y >= height) continue;
         inView = true;
         const hit = deepElementFromPoint(this.doc, x, y);
-        if (self.some((s) => contains(s, hit))) return false;
+        if (self.some((s) => contains(s, hit)) || this.showsThrough(this.doc, x, y, self)) return false;
       }
     }
     // Out of the viewport entirely: scrolling can bring it into view.
     return inView;
+  }
+
+  /**
+   * Whether `self` can be seen at a point through what lies over it there,
+   * such as a link stretched over its card, or an empty layer that catches
+   * clicks. Undefined when `root` has nothing there that settles it.
+   */
+  private showsThrough(root: Document | ShadowRoot, x: number, y: number, self: Node[]): boolean | undefined {
+    for (const e of root.elementsFromPoint(x, y)) {
+      // A shadow root's list goes on into the document around it.
+      if (e.getRootNode() !== root) continue;
+      const inner = e.shadowRoot ? this.showsThrough(e.shadowRoot, x, y, self) : undefined;
+      if (inner !== undefined) return inner;
+      if (self.some((s) => contains(s, e))) return true;
+      if (paints(e, this.transparent(e))) return false;
+    }
+    return undefined;
   }
 
   /** Whether an overflow-clipping ancestor cuts the box away entirely. */
