@@ -81,7 +81,8 @@ class ServiceTest < Minitest::Test
       { now: Time.now.to_r * 1000 == #{START}, new: Time.new.to_i, zone: Time.new(in: "+09:00").to_s, now_in: Time.now(in: "UTC").to_s,
         given: Time.new(2001, 2, 3, in: "UTC").to_s, today: Date.today.to_s, datetime: DateTime.now.new_offset(0).to_s,
         wall: Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond), mono: Process.clock_gettime(Process::CLOCK_MONOTONIC),
-        cpu: Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) > 0 }
+        # Windows has no such clock.
+        cpu: !defined?(Process::CLOCK_PROCESS_CPUTIME_ID) || Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) > 0 }
     RUBY
     assert_equal(
       { "now" => true, "new" => START / 1000, "zone" => "2000-01-01 09:00:00 +0900", "now_in" => "2000-01-01 00:00:00 UTC",
