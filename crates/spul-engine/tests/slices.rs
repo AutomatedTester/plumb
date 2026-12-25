@@ -133,6 +133,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path in ("/up", "/count", "/recount"):
             return self.answer(200, {})
+        if self.path == "/databases":
+            named = {k: v.rsplit("/", 1)[1] for k, v in os.environ.items() if k.endswith("DATABASE_URL")}
+            return self.answer(200, named)
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
             return self.answer(200, {})
@@ -717,6 +720,43 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
         let text = said.body["text"].as_str().unwrap();
         assert!(text.contains("exited") && text.contains('3'), "{text}");
     }
+}
+
+#[tokio::test]
+async fn a_service_runs_on_the_databases_its_projects_command_built() {
+    let dir = repo(
+        BOTH,
+        "database = \"prices\"\n\n[databases.prices]\nengine = \"postgres\"\n\
+         also = { QUEUE_DATABASE_URL = \"queue\" }\n\
+         migrate = { command = [\"python3\", \"migrate.py\"], inputs = [\"migrate.py\"] }",
+    );
+    let tool = "import os\nassert os.environ['QUEUE_DATABASE_URL']\n\
+                open('ran', 'a').write(os.environ['DATABASE_URL'][:8])\n";
+    std::fs::write(dir.path().join("migrate.py"), tool).unwrap();
+    let daemon = daemon(dir.path());
+    let test = json!({"client": "none", "test": "@acme/shop::orders"});
+    for _ in 0..2 {
+        let new = match call(&daemon, Method::SessionNew, test.clone()).await {
+            Ok(new) => new,
+            Err(e) => {
+                let cannot = ["no Postgres found", "run as root"];
+                let cannot = cannot.iter().any(|why| e.message.contains(why));
+                let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
+                assert!(cannot && !required, "{}", e.message);
+                return eprintln!("skipped: {}", e.message);
+            }
+        };
+        let session = json!({"session": new["session"]});
+        let mut ask = json!({"service": "pricing", "method": "GET", "path": "/databases"});
+        ask["session"] = new["session"].clone();
+        let reply = call(&daemon, Method::HttpSend, ask).await.unwrap();
+        let wanted = json!({"DATABASE_URL": "prices", "QUEUE_DATABASE_URL": "prices_queue"});
+        assert_eq!(reply["body"], wanted);
+        call(&daemon, Method::SessionEnd, session).await.unwrap();
+    }
+    // Built once for both.
+    let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+    assert_eq!(ran, "postgres");
 }
 
 /// What pricing's worker does: tells the shop that it is up, then asks it
