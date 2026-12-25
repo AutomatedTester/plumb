@@ -552,6 +552,71 @@ mod tests {
     }
 
     #[test]
+    fn a_fixture_directory_is_hashed_whole() {
+        let t = tempfile::tempdir().unwrap();
+        for file in [
+            "index.html",
+            "dist/a.js",
+            "node_modules/b.js",
+            ".well-known/c",
+        ] {
+            write(t.path(), &format!("site/{file}"), "x");
+        }
+        let w = world(
+            r#"[world.fixtures.site]
+               match = { url = "http://x/*" }
+               response = { dir = "site" }"#,
+        );
+        let found = targets(t.path(), &w, &known(&[])).unwrap();
+        assert_eq!(found[0].id, "world:fixture:site");
+        assert_eq!(
+            rel(t.path(), &found[0]),
+            [
+                "site/.well-known/c",
+                "site/dist/a.js",
+                "site/index.html",
+                "site/node_modules/b.js",
+            ]
+        );
+        assert_eq!(used_by(&w, "npm:x"), ["world:fixture:site", "world:table"]);
+    }
+
+    #[test]
+    fn a_fixture_directory_a_package_builds_depends_on_that_package() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "shop/package.json", r#"{"name":"@x/shop"}"#);
+        for dir in ["shop/dist", "shop/dist/", "./shop/dist/client"] {
+            let w = world(&format!(
+                r#"[world.fixtures.shop]
+                   match = {{ url = "http://x/*" }}
+                   response = {{ dir = "{dir}", fallback = "index.html" }}"#
+            ));
+            // Not built yet, and no error.
+            let found = targets(t.path(), &w, &known(&["npm:@x/shop"])).unwrap();
+            assert_eq!(found[0].deps, ["npm:@x/shop"], "{dir}");
+            assert!(found[0].inputs.is_empty(), "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_missing_fixture_directory_is_a_tool_error() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "site", "a file");
+        for dir in ["site", "gone"] {
+            let w = world(&format!(
+                r#"[world.fixtures.shop]
+                   match = {{ url = "http://x/*" }}
+                   response = {{ dir = "{dir}" }}"#
+            ));
+            let err = targets(t.path(), &w, &known(&[])).unwrap_err();
+            assert!(
+                matches!(&err, ToolError::Internal(m) if m.contains("shop") && m.contains(dir)),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_missing_source_file_in_a_package_is_still_a_tool_error() {
         let t = tempfile::tempdir().unwrap();
         fs::create_dir_all(t.path().join("view/src")).unwrap();
