@@ -64,6 +64,20 @@ class ConnectionTest < Minitest::Test
     end
   end
 
+  def test_reads_a_message_of_any_length
+    connected do |connection, peer|
+      [0, 1, 125, 126, 127, 128, 65_535, 65_536].each do |length|
+        head = if length < 126 then [0x81, length].pack("CC")
+               elsif length < 65_536 then [0x81, 126, length].pack("CCn")
+               else [0x81, 127, length].pack("CCQ>")
+               end
+        writing = Thread.new { peer.write(head, "x" * length) }
+        assert_equal length, connection.receive.length
+        writing.join
+      end
+    end
+  end
+
   def test_says_why_the_daemon_closed_it
     connected do |connection, peer|
       peer.write([0x88, 11, 4000].pack("CCn"), "bad token")
