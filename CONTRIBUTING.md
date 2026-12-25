@@ -100,8 +100,9 @@ parts. The plays of a skill with a step cut out have a job that runs for a
 pull request that touches the skills or their scenarios, and each night. A smaller
 macOS job runs `spul test --filter spul-act` in real Chrome, because typing
 selects a field's text with Command+A on a Mac.
-`.github/workflows/windows.yml` runs all the same parts on Windows, in Chrome
-for every pull request and in Firefox each night.
+`.github/workflows/windows.yml` runs `spul ci` on Windows too, split in much
+the same way, in Chrome for every pull request and in Firefox each night. The
+plays with a step cut out run only on Linux.
 
 ### Speed budgets
 
