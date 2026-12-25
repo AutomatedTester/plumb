@@ -776,15 +776,17 @@ class Builder {
     }
     // Out of the viewport entirely: scrolling can bring it into view.
     if (!inView) return false;
-    // Where an edge cuts the box, the points left in view can all miss it,
-    // such as beside the round corners of a button: look at the part that shows.
+    // Where an edge cuts the box, the points above can all be past it, or so
+    // close that the browser rounds them to past it: look at the part that
+    // shows. Less than a pixel, such as the next slide's where widths are
+    // fractions, is not seen.
     const seen = this.uncut(el, { left: 0, top: 0, right: width, bottom: height });
     for (const b of sized) {
       const left = Math.max(b.left, seen.left);
       const top = Math.max(b.top, seen.top);
       const w = Math.min(b.right, seen.right) - left;
       const h = Math.min(b.bottom, seen.bottom) - top;
-      if (w <= 0 || h <= 0 || (w === b.width && h === b.height)) continue;
+      if (w < 1 || h < 1 || (w === b.width && h === b.height)) continue;
       if (SAMPLES.some(([fx, fy]) => this.seenAt(left + w * fx, top + h * fy, self))) return false;
     }
     return true;

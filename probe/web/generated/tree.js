@@ -2117,7 +2117,7 @@ var __spulTree = (() => {
         const top = Math.max(b.top, seen.top);
         const w = Math.min(b.right, seen.right) - left;
         const h = Math.min(b.bottom, seen.bottom) - top;
-        if (w <= 0 || h <= 0 || w === b.width && h === b.height) continue;
+        if (w < 1 || h < 1 || w === b.width && h === b.height) continue;
         if (SAMPLES.some(([fx, fy]) => this.seenAt(left + w * fx, top + h * fy, self))) return false;
       }
       return true;
