@@ -291,13 +291,23 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
     }
     s.messages.push_back(ProbeMessage::Busy {
         reasons: vec![spul_protocol::protocol::BUSY_CLOCK.into()],
+        soon_due_ms: None,
     });
     if let Some(reasons) = after {
-        s.messages.push_back(ProbeMessage::Busy { reasons });
+        s.messages.push_back(ProbeMessage::Busy {
+            reasons,
+            soon_due_ms: None,
+        });
     }
     match stuck {
-        Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
-        None => s.messages.push_back(ProbeMessage::Idle { version }),
+        Some(reasons) => s.messages.push_back(ProbeMessage::Busy {
+            reasons,
+            soon_due_ms: None,
+        }),
+        None => s.messages.push_back(ProbeMessage::Idle {
+            version,
+            soon_due_ms: None,
+        }),
     }
     Some(Ok(reply))
 }
@@ -354,15 +364,25 @@ impl BrowserSession for FakePage {
         }
         s.messages.push_back(ProbeMessage::Busy {
             reasons: vec!["input".into()],
+            soon_due_ms: None,
         });
         if let Some(reasons) = s.after_mark.take() {
-            s.messages.push_back(ProbeMessage::Busy { reasons });
+            s.messages.push_back(ProbeMessage::Busy {
+                reasons,
+                soon_due_ms: None,
+            });
         }
         match s.stuck.clone() {
-            Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
+            Some(reasons) => s.messages.push_back(ProbeMessage::Busy {
+                reasons,
+                soon_due_ms: None,
+            }),
             None => {
                 let version = s.version;
-                s.messages.push_back(ProbeMessage::Idle { version });
+                s.messages.push_back(ProbeMessage::Idle {
+                    version,
+                    soon_due_ms: None,
+                });
             }
         }
         Ok(Value::Null)
@@ -404,24 +424,31 @@ impl BrowserSession for FakePage {
         for i in 0..marks {
             s.messages.push_back(ProbeMessage::Busy {
                 reasons: vec!["input".into()],
+                soon_due_ms: None,
             });
             if std::mem::take(&mut s.navigates) {
                 s.messages.extend([
                     ProbeMessage::Busy {
                         reasons: vec!["navigation".into()],
+                        soon_due_ms: None,
                     },
                     ProbeMessage::Busy {
                         reasons: vec!["load".into()],
+                        soon_due_ms: None,
                     },
                 ]);
             }
             match s.stuck.clone() {
-                Some(reasons) if i + 1 == marks => {
-                    s.messages.push_back(ProbeMessage::Busy { reasons })
-                }
+                Some(reasons) if i + 1 == marks => s.messages.push_back(ProbeMessage::Busy {
+                    reasons,
+                    soon_due_ms: None,
+                }),
                 _ => {
                     let version = s.version;
-                    s.messages.push_back(ProbeMessage::Idle { version });
+                    s.messages.push_back(ProbeMessage::Idle {
+                        version,
+                        soon_due_ms: None,
+                    });
                 }
             }
         }
