@@ -1711,8 +1711,8 @@ struct Task {
     sizes: HashMap<String, usize>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
-    /// What to report of each image that nothing held, unless its response
-    /// says that the page had it already.
+    /// The method and URL of each image that nothing held, by its request's
+    /// id: an escape, unless its response says that the page had it already.
     at_hand: HashMap<String, String>,
     told: Arc<Told>,
     /// The `network.beforeRequestSent` of each request the gate has yet to
