@@ -29,6 +29,9 @@
 </mat-toolbar>
 
 <main #main tabindex="-1">
+  @if (failed()) {
+    <app-problem canRetry (retry)="loadAgain()" />
+  }
   <router-outlet />
 </main>
 

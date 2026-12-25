@@ -1,7 +1,7 @@
 @if (isUnknown()) {
   <app-not-found />
 } @else if (product.error()) {
-  <app-problem canRetry (retry)="product.reload()" />
+  <app-problem canRetry [retrying]="product.isLoading()" (retry)="product.reload()" />
 } @else if (product.value(); as product) {
   <article>
     <app-product-art [sku]="product.sku" />
@@ -18,12 +18,20 @@
             <mat-error>{{ error.message }}</mat-error>
           }
         </mat-form-field>
-        <button matButton="filled" type="submit" [disabled]="order().submitting()">
+        <button
+          matButton="filled"
+          type="submit"
+          [disabled]="order().submitting()"
+          disabledInteractive
+        >
           Add to basket
         </button>
       </form>
 
       <p class="added" role="status">{{ added() }}</p>
+      @if (full()) {
+        <p class="full" role="alert">A basket holds at most {{ max }} of one product.</p>
+      }
       @if (failed()) {
         <app-problem />
       }

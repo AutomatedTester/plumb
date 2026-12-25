@@ -1,7 +1,7 @@
 @if (isUnknown()) {
   <app-not-found />
 } @else if (order.error()) {
-  <app-problem canRetry (retry)="order.reload()" />
+  <app-problem canRetry [retrying]="order.isLoading()" (retry)="order.reload()" />
 } @else if (order.value(); as order) {
   <h1>Order {{ order.number }}</h1>
   @if (isNew()) {

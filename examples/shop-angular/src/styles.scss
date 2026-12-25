@@ -28,6 +28,7 @@ body {
 }
 
 h1 {
+  outline: none;
   margin: 0 0 1.5rem;
   font: var(--mat-sys-display-small);
 }
@@ -50,6 +51,7 @@ a:not([mat-button], [mat-flat-button], [matButton]) {
 // What was bought beside what it comes to.
 .beside {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem;
   align-items: start;
 

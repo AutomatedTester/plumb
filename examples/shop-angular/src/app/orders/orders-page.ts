@@ -15,7 +15,7 @@ import { PlacedOrder } from './order';
     <h1>Orders</h1>
 
     @if (orders.error()) {
-      <app-problem canRetry (retry)="orders.reload()" />
+      <app-problem canRetry [retrying]="orders.isLoading()" (retry)="orders.reload()" />
     } @else if (orders.value(); as placed) {
       <ul role="list" aria-label="Your orders">
         @for (order of placed; track order.number) {
