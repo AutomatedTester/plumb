@@ -206,6 +206,8 @@ fn a_failed_install_fails_the_build_and_the_tests() {
     assert_eq!(built[0].outcome, ItemOutcome::Fail);
     let why = built[0].reason.as_deref().unwrap();
     assert!(why.contains("spul-no-such-gem-anywhere"), "{why}");
+    // Bundler's message to its end, though it is longer than a line.
+    assert!(why.ends_with("or installed locally."), "{why}");
     let tested = ruby.test(&["rb:cart".into()]).unwrap();
     assert_eq!(tested.len(), 1);
     assert_eq!(tested[0].name, "rb:cart");
