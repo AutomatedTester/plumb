@@ -19,9 +19,17 @@ moves only when the daemon sends ``clock.advance``. See spec/probe.md,
   ``next_due_ms`` only while a call the service made is out
   (``hooks.busy()``), when it may be the timeout that ends it; otherwise
   the service is not waiting on the library's keep-alive.
-- ``time.sleep`` and ``threading.Timer`` keep real time, and are reported
-  as escaped.
-- What a web server times for itself (``SERVERS``) keeps real time.
+- A thread that sleeps (``time.sleep``) or waits to run a
+  ``threading.Timer`` waits for ``clock.advance`` too, in due order with
+  the loops' timers. ``advance`` wakes it with the clock at its due time and
+  lets it go as far as it can before the next: until it sleeps again, ends,
+  or waits for something other than the clock (``BLOCKED_S``). A loop whose
+  thread sleeps runs its timers late, once the thread has woken.
+- What a web server times for itself (``SERVERS``) keeps real time, and so
+  do the sleeps of ``LIBRARIES`` and of the standard library
+  (``_REAL_SLEEPERS``).
+- Under gevent's or eventlet's monkeypatching a sleep and a
+  ``threading.Timer`` are theirs, and keep real time.
 """
 
 import asyncio
@@ -33,6 +41,7 @@ import sys
 import heapq
 import itertools
 import random as _random
+import _thread
 import threading
 import time as _time
 import types
@@ -45,6 +54,10 @@ _real_module = types.ModuleType("time", _time.__doc__)
 _real_module.__dict__.update(vars(_time))
 _real_time = _time.time
 _real_monotonic = _time.monotonic
+_real_sleep = _time.sleep
+_real_clock_gettime = getattr(_time, "clock_gettime", None)  # not on Windows
+_real_start_new_thread = _thread.start_new_thread
+_allocate_lock = _thread.allocate_lock
 
 #: What ``time.monotonic`` says when the clock starts. No machine has been up
 #: for no time at all, and libraries take 0 for long ago: psycopg's pool does
@@ -71,7 +84,13 @@ SERVERS = (
     "uvicorn.server",
     "waitress.channel",
     "waitress.server",
+    "waitress.wasyncore",
+    "werkzeug._reloader",
 )
+
+#: Standard library modules that sleep between looks at another process or
+#: thread, which moves in real time.
+_REAL_SLEEPERS = ("multiprocessing.pool", "multiprocessing.resource_tracker", "subprocess")
 
 #: Whether a library runs something of its own that keeps real time, such as
 #: a worker that looks for jobs: every timer set in it then does.
@@ -83,6 +102,26 @@ _BETWEEN = ("asyncio", "anyio", "contextlib", "spul_probe")
 
 #: How long ``clock.advance`` waits for a loop to run one of its timers.
 RUN_TIMEOUT_S = 10.0
+
+#: How long a thread that ``clock.advance`` woke has to stay at one place,
+#: using less processor time than ``_IDLE_CPU_S``, before it counts as waiting
+#: for something other than the clock (a lock, an answer), and in how many
+#: looks at it at the least.
+BLOCKED_S = 0.01
+_BLOCKED_LOOKS = 5
+_IDLE_CPU_S = 0.0002
+
+#: How long ``clock.advance`` waits for the thread of a ``threading.Timer``
+#: to begin its wait.
+_BEGIN_S = 1.0
+
+#: The shortest sleep: about what the system's takes. A shorter one could be
+#: too small to move the clock at all.
+_SHORTEST_MS = 0.05
+
+#: Whether a wait for a lock ends when a signal arrives. On Windows it does
+#: not, so a sleep there looks up now and then.
+_LOOK_UP_S = 0.1 if sys.platform == "win32" else -1
 
 
 def _runtime_call_at(loop, when, callback, *args, context=None):
@@ -112,6 +151,85 @@ class _Timer(asyncio.TimerHandle):
             self.clock._cancelled(self)
 
 
+def _processor_time():
+    """A function that says how much processor time the calling thread has
+    used, in seconds, for another thread to call; it raises ``OSError`` once
+    the thread has ended. Where the system does not say (macOS), it is always 0, and
+    only where the thread is in its code tells whether it runs."""
+    if hasattr(_time, "pthread_getcpuclockid"):
+        try:
+            clock_id = _time.pthread_getcpuclockid(_thread.get_ident())
+        except OSError:
+            return lambda: 0.0
+        return lambda: _real_clock_gettime(clock_id)
+    if sys.platform == "win32":
+        return _WindowsThread(_thread.get_native_id()).seconds
+    return lambda: 0.0
+
+
+class _WindowsThread:
+    """Reads a thread's cycles, which Windows counts exactly: the times it
+    keeps are 16 ms apart."""
+
+    _QUERY = 0x0800  # THREAD_QUERY_LIMITED_INFORMATION
+    _HZ = 2.5e9  # about: it only has to tell running from waiting
+
+    def __init__(self, native_id):
+        import ctypes
+
+        self._ctypes = ctypes
+        self._kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._kernel.OpenThread.restype = ctypes.c_void_p
+        self._kernel.QueryThreadCycleTime.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self._kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        self._id = native_id
+
+    def seconds(self):
+        handle = self._kernel.OpenThread(self._QUERY, False, self._id)
+        if not handle:
+            raise OSError("the thread has ended")
+        try:
+            cycles = self._ctypes.c_ulonglong()
+            if not self._kernel.QueryThreadCycleTime(handle, self._ctypes.byref(cycles)):
+                raise OSError("the thread's cycles cannot be read")
+            return cycles.value / self._HZ
+        finally:
+            self._kernel.CloseHandle(handle)
+
+
+class _Sleeper:
+    """A thread's wait on the virtual clock, among the clock's timers."""
+
+    internal = False
+
+    def __init__(self, due, seq):
+        self.due = due
+        self.seq = seq
+        #: The thread that waits, and the event loop it runs, once it does.
+        self.ident = None
+        self.loop = None
+        self.processor_time = None
+        #: Woken: the clock got there, it was roused, or the clock was released.
+        self.woken = False
+        #: Back from its wait, or never to begin one.
+        self.over = False
+        self._wake = _allocate_lock()
+        self._wake.acquire()
+
+    def cancelled(self):
+        return self.woken
+
+    def wake(self):
+        """With the clock's lock."""
+        if not self.woken:
+            self.woken = True
+            self._wake.release()
+
+    def wait(self):
+        while not self._wake.acquire(timeout=_LOOK_UP_S):
+            pass
+
+
 class VirtualClock:
     def __init__(self, now_ms, seed, hooks):
         """``hooks`` has ``due(id) -> end``, ``changed()`` and ``escaped(api,
@@ -121,6 +239,9 @@ class VirtualClock:
         self._released_at = None
         self._hooks = hooks
         self._lock = threading.RLock()
+        #: Notified when a thread sleeps, wakes, or a loop has run a timer.
+        self._turned = threading.Condition(self._lock)
+        self._sleeping = {}  # by thread: the _Sleeper it waits in
         self._pending = []  # heap of (due, seq, timer)
         self._library = []  # the same, for libraries' own timers
         self._cancels = 0  # timers cancelled since the heaps were compacted
@@ -207,6 +328,114 @@ class VirtualClock:
             return None
         return heapq.heappop(min(heaps, key=lambda heap: heap[0][:2]))[2]
 
+    # -- threads -------------------------------------------------------------
+
+    def sleep(self, seconds):
+        """``time.sleep`` on the virtual clock, for a positive number."""
+        sleeper = self.set_sleeper(seconds)
+        left = seconds if sleeper is None else self.wait(sleeper)
+        if left > 0:
+            _real_sleep(left)
+
+    def set_sleeper(self, seconds):
+        """A wait that ends ``seconds`` from now, pending from now on; ``None``
+        once the clock is released."""
+        with self._lock:
+            if self.released:
+                return None
+            sleeper = _Sleeper(self._now + max(seconds * 1000.0, _SHORTEST_MS), next(self._seq))
+            heapq.heappush(self._pending, (sleeper.due, sleeper.seq, sleeper))
+        self._hooks.changed()
+        return sleeper
+
+    def wait(self, sleeper):
+        """Waits, on the calling thread, until the clock gets to ``sleeper``
+        or it is roused. Returns the seconds left when the clock was released
+        meanwhile, else 0."""
+        ident = _thread.get_ident()
+        with self._lock:
+            # A signal's handler can sleep while the thread it interrupts does.
+            outer = self._sleeping.get(ident)
+            sleeper.ident = ident
+            sleeper.processor_time = _processor_time()
+            sleeper.loop = asyncio._get_running_loop()
+            self._sleeping[ident] = sleeper
+            self._turned.notify_all()
+        try:
+            sleeper.wait()
+        finally:
+            with self._lock:
+                stopped = not sleeper.woken  # by an exception
+                sleeper.wake()
+                sleeper.over = True
+                if outer is None:
+                    self._sleeping.pop(ident, None)
+                else:
+                    self._sleeping[ident] = outer
+                self._turned.notify_all()
+            if stopped:
+                self._hooks.changed()
+        return max(0.0, (sleeper.due - self.now) / 1000.0) if self.released else 0.0
+
+    def rouse(self, sleeper):
+        """Ends a wait early."""
+        with self._lock:
+            if sleeper.woken:
+                return
+            sleeper.wake()
+            self._compact()
+        self._hooks.changed()
+
+    def begin_due(self, id):
+        """Counts a thread's timer that is due now as work, until the function
+        it returns is called."""
+        end = self._hooks.due(id)
+        with self._lock:
+            self._queued += 1
+
+        def ended():
+            with self._lock:
+                self._queued = max(0, self._queued - 1)
+            end()
+
+        return ended
+
+    def _asleep(self, loop):
+        """What the thread of ``loop`` sleeps in, if it does. With the lock."""
+        return next((s for s in self._sleeping.values() if s.loop is loop and not s.woken), None)
+
+    def _let_run(self, sleeper):
+        """Waits until the thread just woken sleeps again, ends, or does
+        nothing for ``BLOCKED_S``."""
+        began = since = _real_monotonic()
+        place, used, looks = None, 0.0, 0
+        with self._lock:
+            while not self.released:
+                now = _real_monotonic()
+                if sleeper.ident is None:
+                    if now - began > _BEGIN_S:
+                        return  # A Timer of the application's that did not wait.
+                elif sleeper.over:
+                    if sleeper.ident in self._sleeping:
+                        return
+                    frame = sys._current_frames().get(sleeper.ident)
+                    try:
+                        cpu = sleeper.processor_time()
+                    except OSError:
+                        frame = None
+                    if frame is None:
+                        return
+                    at = (id(frame), frame.f_lasti)
+                    del frame
+                    if at != place or cpu - used > _IDLE_CPU_S:
+                        place, used, looks, since = at, cpu, 0, now
+                    looks += 1
+                    if looks > _BLOCKED_LOOKS and now - since >= BLOCKED_S:
+                        return
+                if now - began > RUN_TIMEOUT_S:
+                    raise RuntimeError("a thread that slept until %r was still running after %ss" % (sleeper.due, RUN_TIMEOUT_S))
+                self._turned.wait(0.001)
+
     # -- asyncio -------------------------------------------------------------
 
     def call_at(self, loop, when, callback, args, context, internal=False):
@@ -290,6 +519,16 @@ class VirtualClock:
                     if timer is None:
                         break
                     self._now = max(self._now, timer.due)
+                    if isinstance(timer, _Sleeper):
+                        timer.wake()
+                    else:
+                        asleep = self._asleep(timer._loop)
+                        if asleep is not None:
+                            # Its loop's thread sleeps: it runs once that wakes.
+                            timer.due, timer.seq = asleep.due, next(self._seq)
+                            heap = self._library if timer.internal else self._pending
+                            heapq.heappush(heap, (timer.due, timer.seq, timer))
+                            continue
                 if timer.internal:
                     # Not the service's: it runs if its loop can, and never
                     # holds the clock up.
@@ -297,7 +536,11 @@ class VirtualClock:
                         waiting.append(timer)
                     continue
                 fired += 1
-                self._run_on_loop(timer)
+                if isinstance(timer, _Sleeper):
+                    self._hooks.changed()
+                    self._let_run(timer)
+                else:
+                    self._run_on_loop(timer)
                 self._hooks.changed()
             with self._lock:
                 self._now = to
@@ -312,7 +555,9 @@ class VirtualClock:
 
     def _run_on_loop(self, timer):
         """Runs a timer on its loop's thread, then lets that loop turn once,
-        so what the callback woke (tasks, futures) runs at this time too."""
+        so what the callback woke (tasks, futures) runs at this time too. A
+        loop whose thread sleeps on the clock meanwhile has gone as far as it
+        can."""
         loop = timer._loop
         if loop.is_closed():
             return  # Its timers will never run.
@@ -320,20 +565,27 @@ class VirtualClock:
             with self._lock:
                 heapq.heappush(self._pending, (timer.due, timer.seq, timer))
             raise RuntimeError("the event loop of a timer due at %r is not running" % timer.due)
-        done = threading.Event()
+        done = []
+
+        def turned():
+            with self._lock:
+                done.append(True)
+                self._turned.notify_all()
 
         def run():
             try:
                 if not timer.cancelled():
                     timer._run()
             finally:
-                loop.call_soon(done.set)
+                loop.call_soon(turned)
 
         try:
             loop.call_soon_threadsafe(run)
         except RuntimeError:
             return  # The loop has closed: its timers will never run.
-        if not done.wait(RUN_TIMEOUT_S):
+        with self._lock:
+            ran = self._turned.wait_for(lambda: done or self._asleep(loop), RUN_TIMEOUT_S)
+        if not ran:
             raise RuntimeError("the event loop did not run a timer due at %r within %ss" % (timer.due, RUN_TIMEOUT_S))
 
     def _run_internal(self, timer):
@@ -352,12 +604,17 @@ class VirtualClock:
 
     def release(self):
         """Hands the clock to real time, for when the daemon has gone: it runs
-        on from its position, and each waiting timer goes back to its loop."""
+        on from its position, each waiting timer goes back to its loop, and
+        each sleep goes on for what is left of it."""
         with self._lock:
             if self.released:
                 return
             self._released_at = _real_monotonic()
             waiting, self._pending, self._library = self._pending + self._library, [], []
+            for _, _, timer in waiting:
+                if isinstance(timer, _Sleeper):
+                    timer.wake()
+            self._turned.notify_all()
         for _, _, timer in waiting:
             if timer.cancelled():
                 continue
@@ -376,9 +633,11 @@ class VirtualClock:
 
     def after_fork(self):
         """In a forked child: fresh locks (another thread may have held them
-        at the fork), and no waiting timers, whose loops' threads stayed in
-        the parent."""
+        at the fork), and no waiting timers, whose threads stayed in the
+        parent."""
         self._lock = threading.RLock()
+        self._turned = threading.Condition(self._lock)
+        self._sleeping = {}
         self._pending = []
         self._library = []
         self._queued = 0
@@ -490,6 +749,128 @@ class _RealTimers:
             timer._run()
 
 
+def _green():
+    """Whether gevent or eventlet has put its own threads in place of the
+    runtime's: a wait on a lock of the runtime's would stop them all."""
+    return _thread.start_new_thread is not _real_start_new_thread
+
+
+def _sleeps_for_real(module):
+    """Whether what ``module`` waits for moves in real time."""
+    return own_time.get() or module in SERVERS or module in _REAL_SLEEPERS or module.split(".", 1)[0] in LIBRARIES
+
+
+def _caller():
+    """The module that called the function that asks."""
+    return sys._getframe(2).f_globals.get("__name__") or ""
+
+
+class _Finished(threading.Event):
+    """What a ``threading.Timer`` waits for: its interval passes on the
+    virtual clock, also in a subclass whose ``run`` waits for it over and
+    over."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self._clock = clock
+        self._real = False
+        self._first = None  # the wait begun when the timer was started
+        self._waits = set()
+
+    def start(self, interval):
+        """The timer starts: its first wait is from now, not from when its
+        thread first runs."""
+        self._first = self._begin(interval)
+
+    def _begin(self, seconds):
+        sleeper = self._clock.set_sleeper(seconds)
+        if sleeper is not None:
+            self._waits.add(sleeper)
+            if self.is_set():
+                self._clock.rouse(sleeper)
+        return sleeper
+
+    def wait(self, timeout=None):
+        first, self._first = self._first, None
+        if first is None:
+            if timeout is None or timeout <= 0 or self._real or self.is_set() or _green():
+                return super().wait(timeout)
+            first = self._begin(timeout)
+            if first is None:
+                return super().wait(timeout)
+        try:
+            left = self._clock.wait(first)
+        finally:
+            self._waits.discard(first)
+        return super().wait(left)
+
+    def set(self):
+        super().set()
+        for sleeper in list(self._waits):
+            self._clock.rouse(sleeper)
+
+
+def _install_threads(clock, escaped):
+    """Puts ``time.sleep`` and ``threading.Timer`` on the clock."""
+
+    def sleep(seconds):
+        if _green():
+            escaped("time.sleep", "sleeps in real time under gevent or eventlet")
+        # The runtime's own turns down what is no time to sleep.
+        elif 0 < seconds <= threading.TIMEOUT_MAX and not _sleeps_for_real(_caller()):
+            return clock.sleep(seconds)
+        return _real_sleep(seconds)
+
+    _time.sleep = sleep
+
+    Timer = threading.Timer
+    real_init, real_start, real_run = Timer.__init__, Timer.start, Timer.run
+
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        if not _green():
+            self.finished = _Finished(clock)
+
+    def start(self):
+        finished = self.finished
+        if not isinstance(finished, _Finished):
+            escaped("threading.Timer", "runs on real time under gevent or eventlet")
+            return real_start(self)
+        if self.ident is not None or clock.released:
+            return real_start(self)  # An error, if it was started before.
+        if _sleeps_for_real(_caller()):
+            finished._real = True
+            return real_start(self)
+        if self.interval > 0:
+            finished.start(self.interval)
+        elif type(self).run is run:
+            self._spul_end = clock.begin_due("threading.Timer#%d" % next(clock._seq))
+        try:
+            return real_start(self)
+        except BaseException:
+            finished.set()
+            self.__dict__.pop("_spul_end", lambda: None)()
+            raise
+
+    def run(self):
+        """The runtime's, with its function the service's work while it runs."""
+        finished = self.finished
+        if not isinstance(finished, _Finished) or finished._real:
+            return real_run(self)
+        end = self.__dict__.pop("_spul_end", None)
+        try:
+            finished.wait(self.interval)
+            if not finished.is_set():
+                end = end or clock.begin_due("threading.Timer#%d" % next(clock._seq))
+                self.function(*self.args, **self.kwargs)
+            finished.set()
+        finally:
+            if end:
+                end()
+
+    Timer.__init__, Timer.start, Timer.run = init, start, run
+
+
 def _install_loop(clock, Loop):
     """Puts an event loop's class on the clock."""
 
@@ -549,13 +930,7 @@ def install(clock, escaped):
     _time.perf_counter = clock.monotonic
     _time.perf_counter_ns = _time.monotonic_ns
 
-    real_sleep = _time.sleep
-
-    def sleep(seconds):
-        escaped("time.sleep", "sleeps in real time")
-        return real_sleep(seconds)
-
-    _time.sleep = sleep
+    _install_threads(clock, escaped)
 
     # Called with no time, these read the clock.
     def on_clock(real):
@@ -574,14 +949,6 @@ def install(clock, escaped):
     _install_loop(clock, asyncio.base_events.BaseEventLoop)
     after_import("uvloop", lambda uvloop: _install_uvloop(clock, uvloop.Loop))
     after_import("zuvloop", lambda zuvloop: escaped("zuvloop", "its event loop keeps its own, real, clock"))
-
-    real_timer_start = threading.Timer.start
-
-    def timer_start(self):
-        escaped("threading.Timer", "runs on real time")
-        return real_timer_start(self)
-
-    threading.Timer.start = timer_start
 
     for name in SERVERS:
         after_import(name, _keep_real_time)
