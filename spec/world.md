@@ -49,7 +49,8 @@ order:
    regard to case. `url` is a glob over the whole URL, where `*` matches any
    run of characters (including `/` and `?`) and nothing else is special.
    When several fixtures fit, the one whose glob has the most characters
-   that are not `*` wins; a tie is a tool error.
+   that are not `*` wins; a tie is a tool error. A fixture that serves a
+   directory fits only what it can answer (see "Serving a built app").
 2. A `pass_through` host: the request goes to the real network, and the run
    declares it as nondeterminism. Pass-through requests are never written
    to a tape nor answered from one. In a session without the
@@ -65,6 +66,43 @@ order:
    for it is not recorded as a second, `error`, step), and the test fails
    with that name. A refused request is the app's failure, never a hang and
    never a tool error.
+
+#### Serving a built app
+
+A bundler writes an app as a directory of files whose names carry a hash of
+what is in them, so they cannot be listed one by one. A fixture whose
+response has `dir` serves the whole directory, as a static host does:
+
+```toml
+[world.fixtures.shop]
+match = { url = "http://shop.test/*" }
+response = { dir = "examples/shop-react/dist", fallback = "index.html", except = ["/api/*"] }
+```
+
+It fits a request only when it can answer it, so the app's own calls to an
+API on the same origin go on to the next fixture that fits, a service in the
+slice or the tape:
+
+- Only `GET` and `HEAD` fit.
+- The URL's path, without its query and with escapes decoded, less `base`
+  (`/` unless given), names a file in `dir`. A path that names a directory
+  answers with the `index.html` in it. A path outside `base`, or one that
+  leads out of `dir`, names nothing.
+- When it names nothing and the request loads a page (a navigation, of the
+  tab or of a frame), `fallback` answers, with status 200. That is how a
+  deep link into a single-page app opens. A path that `except` matches (a
+  list, where `*` matches any run of characters) never gets it, for pages the
+  server gives on the same origin, such as a download or a sign-in. A script, a picture or a `fetch`
+  never gets the fallback, so a missing chunk is refused by name and does
+  not come back as a page of HTML.
+
+The content type comes from the file's extension, as a static host gives it;
+`headers` adds to the answer and replaces what it names. `status` cannot be
+given. The build graph hashes every file in the directory. When the
+directory is where a package's build writes (its `dist`, or the directory its
+framework's own build uses), the test depends on the package's build instead,
+as with `file`, and the directory need not be there before it. A `dir` that is not there is a tool error
+that says so.
 
 One request is the browser's, not the app's: a browser's own request for
 `/favicon.ico`, which no element, script or navigation asked for (Firefox
@@ -240,6 +278,12 @@ a service in the slice answers it; any other is answered by a fixture or
 the test's tape, or refused. A call a service makes to the outside world
 is gated the same way, whatever other machine it names
 ([`services.md`](services.md), "Requests to the outside").
+
+One fixture comes before a service in the slice: a directory (`dir`), for
+the browser's requests that it can answer. An app opened at `http://cart/`
+gets its page, its scripts and its deep links from the directory, and its
+calls to `/api`, listed in `except`, reach the running service. Calls from
+one service to another never go to a directory.
 
 A test that replays what services answered runs without them, so its `slice`
 does not say where its tape came from. `tapes.slice` does. The *recording
@@ -423,6 +467,9 @@ inputs=<the snapshot's inputs, as above>
 <name>=<that database's inputs>               (one line per database, by name)
 ```
 
+A Redis database is built from nothing: its inputs are the hash of
+`spul.database-inputs.v1` and `engine=redis`, joined by `\n`:
+`sha256:76425d09b2fce9a97e08c994d36b3b15c6d20db73a6476ebec80d20992683956`.
 Names are distinct. So with migrations `sha256:abab…ab` and seed
 `sha256:cdcd…cd`, a database's inputs are
 `sha256:18d25bd7bf4b74c8bd703eb0f286c6269d7e58992e3c0472dd3181e9d6496713`
@@ -432,9 +479,9 @@ example above gives
 `sha256:6f65b9e6f6ca65eda2e9df0a9189fd4c272db5989e598c9905e3560fac46e56e`;
 adding a seedless `audit` database as well gives
 `sha256:7d9a682a6741073744dff7381a1e82ac249d5513ae456686dd29870c08d92ecb`.
-`world::database_inputs` and `world::fold_databases` in Rust, and
-`databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
-snapshot with no `databases` is not folded.
+`world::database_inputs`, `world::redis_inputs` and `world::fold_databases`
+in Rust, and `databaseInputs`, `redisInputs` and `foldDatabases` in
+`client/ts`, compute them. A snapshot with no `databases` is not folded.
 
 `snapshot.save` with `databases` (`DatabaseKey`) checks that `inputs` is
 the folded hash (`invalid_params` otherwise), then copies each database
@@ -447,8 +494,10 @@ each database with a clone of its template under its own name
 services reconnect, and the restored record lists the templates. Cloning
 needs no open connection to the template, and stays inside the reset
 budget of under a second on Postgres 15 and later with
-`STRATEGY FILE_COPY` for small databases. A snapshot without `databases`
-holds browser state only, and server state comes from tapes.
+`STRATEGY FILE_COPY` for small databases. For a Redis
+database the template is a file with each key, its value and the time it had
+left, which a restore puts into the emptied database. A snapshot without
+`databases` holds browser state only, and server state comes from tapes.
 
 The `[world]` table's `snapshot`, after the test's overrides, names the
 snapshot a session's test starts from. `session.new` computes its key from
