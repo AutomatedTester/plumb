@@ -434,7 +434,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(with(""), 50);
+        assert_eq!(with(""), 300);
         assert_eq!(with("soon_ms = 0"), 0);
         assert_eq!(with("soon_ms = 1000"), 1000);
     }

@@ -49,14 +49,14 @@ export interface TapesDecl {
 }
 
 /** The default of ClockDecl.soon_ms. */
-export const SOON_MS = 50;
+export const SOON_MS = 300;
 
 export interface ClockDecl {
   /** "virtual" by default. */
   mode?: "virtual" | "real";
   /** RFC 3339; defaults to 2000-01-01T00:00:00Z. */
   start?: string;
-  /** How soon a timer the page sets must fall due for an action to run it before it settles; 50 by default. */
+  /** How soon a timer the page sets must fall due for an action to run it before it settles; 300 by default. */
   soon_ms?: number;
 }
 

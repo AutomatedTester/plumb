@@ -27,7 +27,7 @@ field has a default that controls its part of the world:
 | `pass_through` | none | Hosts that reach the real network. |
 | `polls` | none | Requests that are periodic work. |
 | `clock.mode` | `virtual` | Time moves only on `clock.advance`, and a little as an action settles. |
-| `clock.soon_ms` | `50` | How soon a timer the page sets must fall due for an action to run it before it settles ([`probe.md`](probe.md), "Due soon"). `0` turns it off; at most `1000`. |
+| `clock.soon_ms` | `300` | How soon a timer the page sets must fall due for an action to run it before it settles ([`probe.md`](probe.md), "Due soon"). `0` turns it off; at most `1000`. |
 | `clock.start` | `2000-01-01T00:00:00Z` | The virtual clock's first wall time. |
 | `seed` | `0` | The seed for `Math.random` and `crypto.getRandomValues`. |
 | `device` | the browser's | Locale, time zone and viewport. |
@@ -399,16 +399,16 @@ locale=<device.locale, or empty>
 timezone=<device.timezone, or empty>
 viewport=<width>x<height>@<device_pixel_ratio>   (no @ part without a ratio; empty without a viewport)
 clock=<clock.mode>@<clock.start>+<clock.soon_ms>
-                                                (defaults applied: virtual@2000-01-01T00:00:00Z+50)
+                                                (defaults applied: virtual@2000-01-01T00:00:00Z+300)
 seed=<seed>                                     (0 by default)
 ```
 
 Numbers are written in their shortest form (`2`, `1.5`). With setup hash
 `sha256:abab…ab` (`ab` 32 times) and nothing else declared, `inputs` is
-`sha256:cf82e03c759225da76a25849dbbf42afa93b4e2cac194cacfdee50f233011577`;
+`sha256:24001651b8ec4f10c819a99a2b48932c0e6c89ade65b2341287845bb57db7115`;
 with locale `en-GB`, time zone `Europe/London`, viewport 1280 by 720 at
 ratio 1.5, clock `virtual` from `2026-01-01T09:00:00Z` and seed 1234 it is
-`sha256:764c6fb0946a73cb87167a5b9f59aa9881cfbd8f74df251511fe101b03f46d47`, and
+`sha256:707ce5bedc6907ccf5bcbf2e33050c5205547b6e5a50716107111ef5c98038a2`, and
 with `clock.soon_ms` 0 besides,
 `sha256:a62e133b3164162923a61aaa0d1004eed17ef20c343ed397d7f0274533614e30`.
 `world::snapshot_inputs` in Rust and `snapshotInputs` in `client/ts`
@@ -471,9 +471,9 @@ Names are distinct. So with migrations `sha256:abab…ab` and seed
 (`sha256:8ed8a1c34f4fa10522370a6e99a8b114ae888c34c6da5b7105e32f18cc227f0b`
 with no seed). Folding that database as `checkout` into the first inputs
 example above gives
-`sha256:b0ad9d4142eb956c28ab7b5fb9edf36eabc6fd2f7b5143aecdf7f4a35ecc9a42`;
+`sha256:0dcfde8d1b25ce45fda31855d775c5cd61554e414a8c6ffa712e4d01366682ba`;
 adding a seedless `audit` database as well gives
-`sha256:bdf575adaed26cabaead9aed400230c6964195f3744ee16537bf00a8d9155d35`.
+`sha256:24e8a63e3a3e004b943893868ff08c7833068aafc8f666dc75cf2b8ce18281c2`.
 `world::database_inputs` and `world::fold_databases` in Rust, and
 `databaseInputs` and `foldDatabases` in `client/ts`, compute them. A
 snapshot with no `databases` is not folded.

@@ -23,6 +23,7 @@ var __spulIdle = (() => {
   var idle_exports = {};
   __export(idle_exports, {
     AWAIT_FRAMES: () => AWAIT_FRAMES,
+    FRAME_LOAD_MS: () => FRAME_LOAD_MS,
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
@@ -105,6 +106,7 @@ var __spulIdle = (() => {
     #scheduled = false;
     /** Where the page has set off for, and what ends each wait. */
     #leaving = /* @__PURE__ */ new Set();
+    #stayed = [];
     /** What was last reported: "idle", the busy reasons, or nothing yet. */
     #last = "idle";
     /**
@@ -170,8 +172,13 @@ var __spulIdle = (() => {
         this.#leaving.delete(leaving);
       };
     }
+    /** Calls `then` with each URL that turns out to bring no page. */
+    onStaying(then) {
+      this.#stayed.push(then);
+    }
     /** Ends the wait for `url`, or for every URL. */
     staying(url) {
+      if (url !== void 0) this.#stayed.forEach((then) => then(url));
       for (const leaving of this.#leaving) {
         if (url !== void 0 && leaving.url !== url) continue;
         leaving.end();
@@ -191,9 +198,19 @@ var __spulIdle = (() => {
     addSoon(due) {
       this.#soon.push(due);
     }
+    /** Runs `then` once a re-check could have followed another so many times. */
+    after(checks, then) {
+      if (checks === 0) then();
+      else this.#defer(() => this.after(checks - 1, then));
+    }
     /** Re-checks soon, for sources that cannot say when they change. */
     recheck() {
       this.#schedule();
+    }
+    /** Reports the current state now, even if unchanged. */
+    report() {
+      this.#last = void 0;
+      this.#evaluate();
     }
     /** Checks now instead of later, for when there will be no later. */
     flush() {
@@ -243,7 +260,10 @@ var __spulIdle = (() => {
       }
     }
   }
-  var IMAGE_REASON_URL = 120;
+  var REASON_URL = 120;
+  function shortened(url) {
+    return url.length > REASON_URL ? `${url.slice(0, REASON_URL)}…` : url;
+  }
   function trackImages(win, tracker, later) {
     const doc = win.document;
     if (!doc?.images) return;
@@ -253,10 +273,7 @@ var __spulIdle = (() => {
       for (let i = 0; i < images.length; i++) {
         const image = images[i];
         if (!image.complete && image.loading !== "lazy") {
-          const url = image.currentSrc || image.src;
-          reasons.push(
-            `image ${url.length > IMAGE_REASON_URL ? `${url.slice(0, IMAGE_REASON_URL)}…` : url}`
-          );
+          reasons.push(`image ${shortened(image.currentSrc || image.src)}`);
         }
       }
       if (reasons.length > 0) later(() => tracker.recheck());
@@ -496,6 +513,60 @@ var __spulIdle = (() => {
       }
     };
   }
+  var REPORT_CHECKS = 3;
+  var FRAME_LOAD_MS = 2e3;
+  var LOADING = /* @__PURE__ */ new Set([LOAD, "navigation"]);
+  var BRINGS_A_FRAME = /^(https?|blob|data|about|javascript):/i;
+  function onFrameLoad(win, loaded) {
+    win.document?.addEventListener?.(
+      "load",
+      (e) => {
+        const frame = e?.target?.contentWindow;
+        if (frame) loaded(frame);
+      },
+      { capture: true }
+    );
+  }
+  function trackAddedFrames(win, tracker, later, setTimeout, gaveUp) {
+    const seen = /* @__PURE__ */ new WeakSet();
+    const started = /* @__PURE__ */ new WeakSet();
+    const doc = win.document;
+    const added = () => Array.from(doc?.getElementsByTagName?.("iframe") ?? []);
+    const start = (frame) => {
+      started.add(frame);
+      tracker.recheck();
+    };
+    const loaded = (frame) => tracker.after(REPORT_CHECKS, () => start(frame));
+    if (doc?.readyState === "complete") {
+      for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
+    }
+    tracker.addCheck(() => {
+      const reasons = [];
+      for (const iframe of added()) {
+        const { contentWindow: frame, loading, src } = iframe;
+        if (!frame || started.has(frame) || loading === "lazy") continue;
+        if (src && !BRINGS_A_FRAME.test(src)) continue;
+        if (!seen.has(frame)) {
+          seen.add(frame);
+          setTimeout(() => {
+            if (started.has(frame)) return;
+            gaveUp(frame);
+            start(frame);
+          }, FRAME_LOAD_MS);
+          iframe.addEventListener?.("load", () => loaded(frame));
+        }
+        reasons.push(`iframe ${shortened(src || "about:blank")}`);
+      }
+      if (reasons.length > 0) later(() => tracker.recheck());
+      return reasons;
+    });
+    onFrameLoad(win, loaded);
+    tracker.onStaying((url) => {
+      for (const { contentWindow, src } of added()) {
+        if (contentWindow && src === url) start(contentWindow);
+      }
+    });
+  }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
   var MOVING_MS = 1e3;
@@ -526,8 +597,20 @@ var __spulIdle = (() => {
       );
     };
   }
-  function trackFrames(win, tracker, later) {
+  function trackFrames(win, tracker, later, setTimeout) {
     const frames = /* @__PURE__ */ new Map();
+    const unloaded = /* @__PURE__ */ new WeakSet();
+    const note = (frame, state) => {
+      const reasons = unloaded.has(frame) ? state.reasons.filter((r) => !LOADING.has(r)) : state.reasons;
+      if (reasons.length > 0 || state.due !== void 0) frames.set(frame, { ...state, reasons });
+      else frames.delete(frame);
+    };
+    const drop = (frame) => {
+      unloaded.add(frame);
+      const state = frames.get(frame);
+      if (state) note(frame, state);
+      tracker.recheck();
+    };
     tracker.addCheck(() => {
       const reasons = [];
       for (const [frame, state] of frames) {
@@ -557,30 +640,29 @@ var __spulIdle = (() => {
         if (state === void 0) return;
         event?.stopImmediatePropagation?.();
         if (!fromFrame) return;
-        if (state.reasons.length === 0) {
-          if (state.due === void 0) frames.delete(source);
-          else frames.set(source, state);
-          tracker.recheck();
-          return;
+        note(source, state);
+        if (state.reasons.includes("navigation")) {
+          setTimeout(() => {
+            if (frames.get(source)?.reasons === state.reasons) drop(source);
+          }, FRAME_LOAD_MS);
         }
-        frames.set(source, state);
-        tracker.flush();
+        if (state.reasons.length > 0) tracker.flush();
+        else tracker.recheck();
       },
       { capture: true }
     );
-    win.addEventListener(
-      "load",
-      (e) => {
-        const frame = e?.target?.contentWindow;
-        const state = frame ? frames.get(frame) : void 0;
-        if (!frame || !state) return;
+    onFrameLoad(win, (frame) => {
+      unloaded.delete(frame);
+      const state = frames.get(frame);
+      if (!state) return;
+      tracker.after(REPORT_CHECKS, () => {
+        if (frames.get(frame) !== state) return;
         const left = state.reasons.includes("navigation") ? { reasons: [] } : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
-        if (left.reasons.length > 0 || left.due !== void 0) frames.set(frame, left);
-        else frames.delete(frame);
+        note(frame, left);
         tracker.recheck();
-      },
-      { capture: true }
-    );
+      });
+    });
+    return drop;
   }
   var HIDDEN_CHECK_MS = 50;
   function nextFrame(win, raf, setTimeout) {
@@ -615,8 +697,18 @@ var __spulIdle = (() => {
     if (win.document?.readyState !== void 0) {
       const end = isChild ? tracker.begin(LOAD) : tracker.loading();
       const passing = !isChild && win.location?.href === "";
-      if (win.document.readyState !== "complete") win.addEventListener("load", end, { once: true });
-      else if (!passing) end();
+      const loaded = () => {
+        end();
+        if (isChild) tracker.report();
+      };
+      if (win.document.readyState !== "complete") {
+        win.addEventListener("load", loaded, { once: true });
+        if (isChild) {
+          win.document.addEventListener?.("readystatechange", () => {
+            if (win.document?.readyState === "complete") tracker.after(1, loaded);
+          });
+        }
+      } else if (!passing) end();
     }
     const fetch = win.fetch;
     if (fetch) {
@@ -836,8 +928,11 @@ var __spulIdle = (() => {
       );
     }
     if (!isChild) {
-      trackFrames(win, tracker, later);
+      trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
       trackLeaving(win, tracker, setTimeout);
+    } else {
+      trackAddedFrames(win, tracker, later, setTimeout, () => {
+      });
     }
     const held = (press, releases, reason) => {
       let release;
@@ -1046,7 +1141,7 @@ var __spulIdle = (() => {
       code.ended(url, loaded);
       return null;
     };
-    if (!inFrame) registerIdleHandlers(probe, tracker);
+    registerIdleHandlers(probe, tracker);
     return tracker;
   }
   function registerIdleHandlers(probe, tracker) {
