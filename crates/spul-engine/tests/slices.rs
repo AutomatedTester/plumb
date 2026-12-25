@@ -63,27 +63,55 @@ const hang = () => {
   for (let i = 0; i < 3e8; i++) window.last = i;
 };
 const later = () => setTimeout(order, 500);
+const soon = () => {
+  wait();
+  setTimeout(() => {
+    say('Soon at ' + at());
+    order();
+  }, 5);
+};
+const leave = () => {
+  fetch('/after/10').then(() => { location.href = '/next'; });
+  fetch('/after/20');
+  setTimeout(() => {}, 30);
+};
 const work = () => fetch('/work').then(() => say('Worked at ' + at()));
 const picture = () => {
   document.body.append(Object.assign(new Image(), { src: '/slow', alt: '' }));
   document.body.style.background = 'url(/slow?background)';
 };
+const embed = () => document.body.append(Object.assign(document.createElement('iframe'), { src: '/slow' }));
 const listen = async () => {
   await fetch('/news');
   await fetch('/work');
   say('News at ' + at());
 };
+const load = (url) => import(url).then(() => say('Loaded at ' + at()));
 const asks = () => { fetch('/ask'); fetch('/ask/quick'); };
 const both = () => { order(); fetch('/remind'); };
 </script><body>
 <button onclick="order()">Order</button> <button onclick="wait()">Wait</button>
+<button onclick="soon()">Soon</button> <button onclick="leave()">Leave</button>
 <button onclick="later()">Later</button> <button onclick="both()">Both</button>
 <button onclick="asks()">Ask twice</button>
 <button onclick="fetch('/ask')">Ask</button> <button onclick="work()">Work</button>
 <button onclick="fetch('/minute')">Minute</button>
 <button onclick="setInterval(() => {}, 16)">Tick</button>
-<button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
-<button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>"""
+<button onclick="picture()">Picture</button> <button onclick="embed()">Embed</button> <button onclick="listen()">Listen</button>
+<button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>
+<button onclick="load('/chunk.js')">Chunk</button> <button onclick="load('/page.js')">Page</button>
+<button onclick="load('/asks.js')">Data</button>"""
+
+SCRIPTS = {
+    "/chunk.js": b"say('Has chunk at ' + at())",
+    "/page.js": b"import '/chunk.js'; say('Has page at ' + at())",
+    "/asks.js": b"say('Asking at ' + at()); await fetch('/slow'); say('Has data at ' + at())",
+}
+
+NEXT = PAGE.split(b"</script>")[0] + b"""</script><body><script>
+say('Next at ' + at());
+setTimeout(() => say('Next ran at ' + at()), 15);
+</script>"""
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -139,11 +167,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/news":
             asyncio.run_coroutine_threadsafe(asyncio.wait_for(news.wait(), 60), loop).result()
             return self.answer(200, {})
+        if self.path == "/next":
+            return self.answer(200, NEXT, "text/html")
+        if self.path.startswith("/after/"):
+            ms = int(self.path.split("/")[-1])
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(ms / 1000), loop).result()
+            return self.answer(200, {})
         if self.path == "/away":
             self.send_response(302)
             self.send_header("location", "/slow")
             self.send_header("content-length", "0")
             return self.end_headers()
+        if self.path in SCRIPTS:
+            if self.path == "/chunk.js":
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
+            return self.answer(200, SCRIPTS[self.path], "text/javascript")
         if self.path.startswith("/slow"):
             asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
             return self.answer(200, {"now": time.time()})
@@ -1854,6 +1892,45 @@ fn said(node: &Value, out: &mut Vec<String>) {
 const TIMED: &str = "slice = \"both\"\nclock = { start = \"2026-01-01T00:00:00Z\" }";
 
 #[tokio::test]
+async fn a_page_that_waits_for_a_service_that_waits_for_the_clock_still_runs_its_soon_timers() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    let done = api.tap("Soon").await;
+    assert_eq!(done["outcome"], "pass", "{done:#}");
+    assert_eq!(
+        api.says().await,
+        ["Quick at 0", "Soon at 5", "Total 40 at 5"]
+    );
+    // The service's own timer is left to the clock: it is due where it was.
+    let moved = api.advance(995).await;
+    assert_eq!(moved["to"], 1_000_000_000u64, "{moved:#}");
+    assert_eq!(api.says().await.last().unwrap(), "Waited until 1000");
+    // The services moved with the page.
+    let answered = api.events(Stream::Service).pop().unwrap();
+    assert_eq!(answered.body["path"], "/slow", "{answered:?}");
+    assert_eq!(answered.t, 1_000_000_000);
+    api.end().await;
+}
+
+#[tokio::test]
+async fn a_page_opened_on_the_way_to_a_soon_timer_starts_where_the_clock_is() {
+    let dir = repo(TIMED, "");
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    // The page leaves when a service answers, before its own timer is due.
+    let done = api.tap("Leave").await;
+    assert_eq!(done["outcome"], "pass", "{done:#}");
+    assert_eq!(api.says().await, ["Next at 10", "Next ran at 25"]);
+    // The move went on to where it was going, and the new page with it.
+    let moved = api.advance(1).await;
+    assert_eq!(moved["to"], 31_000_000, "{moved:#}");
+    api.end().await;
+}
+
+#[tokio::test]
 async fn a_tap_reaches_every_service_behind_the_page_in_one_trace() {
     let dir = repo(TIMED, "env = { EXPORTS = \"1\" }");
     let Some(api) = behind(dir.path()).await else {
@@ -2037,12 +2114,45 @@ async fn whatever_waits_for_an_answer_can_wait_for_the_clock() {
     };
     // An image, beside a background the page does not wait for.
     api.tap("Picture").await;
+    api.tap("Embed").await;
     // The page knows a redirect by where it began.
     api.tap("Away").await;
     api.tap("Order").await;
     assert_eq!(api.says().await, ["Total 40 at 0"]);
     api.advance(1000).await;
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+/// The code itself, what it needs, or what it awaits before it is done.
+#[tokio::test]
+async fn code_on_demand_can_wait_for_the_clock() {
+    let dir = repo(TIMED, "");
+    for (button, before, after) in [
+        (
+            "Chunk",
+            &[][..],
+            &["Has chunk at 1000", "Loaded at 1000"][..],
+        ),
+        (
+            "Page",
+            &[],
+            &["Has chunk at 1000", "Has page at 1000", "Loaded at 1000"],
+        ),
+        (
+            "Data",
+            &["Asking at 0"],
+            &["Asking at 0", "Has data at 1000", "Loaded at 1000"],
+        ),
+    ] {
+        let Some(api) = behind(dir.path()).await else {
+            return;
+        };
+        api.tap(button).await;
+        assert_eq!(api.says().await, before, "{button}");
+        api.advance(1000).await;
+        assert_eq!(api.says().await, after, "{button}");
+        assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+    }
 }
 
 #[tokio::test]
