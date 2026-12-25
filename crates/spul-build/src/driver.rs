@@ -1471,6 +1471,52 @@ mod tests {
         assert_eq!(outcomes(&r), [("fake:tool", ItemOutcome::Fail)]);
     }
 
+    /// `fake`'s app needs `second`'s lib, which needs `fake`'s lib.
+    #[test]
+    fn a_target_is_built_after_those_of_other_adapters_it_needs() {
+        let repo = Repo::new();
+        let file = repo.dir.path().join("second.src");
+        fs::write(&file, "second").unwrap();
+        let second = Fake {
+            name: "second",
+            targets: vec![Target {
+                id: "second:lib".into(),
+                kind: TargetKind::Library,
+                inputs: vec![file],
+                deps: vec!["fake:lib".into()],
+                stamps: Vec::new(),
+            }],
+            ..repo.fake.clone()
+        };
+        fs::write(
+            repo.dir.path().join("spul.toml"),
+            "[build.targets.\"fake:app\"]\ndeps = [\"second:lib\"]\n",
+        )
+        .unwrap();
+        let d = repo.driver().with_adapter(second);
+        let build = |targets: Option<&[&str]>| {
+            d.build(&BuildRunParams {
+                targets: targets.map(|t| t.iter().map(|t| t.to_string()).collect()),
+                ..Default::default()
+            })
+            .unwrap();
+            repo.fake.calls()
+        };
+        assert_eq!(
+            build(None),
+            [
+                "build fake:lib,fake:tool",
+                "build second:lib",
+                "build fake:app"
+            ]
+        );
+        // Those not asked for are not waited for.
+        assert_eq!(
+            build(Some(&["fake:app", "fake:lib"])),
+            ["build fake:app,fake:lib"]
+        );
+    }
+
     #[test]
     fn building_an_unknown_target_is_a_tool_error() {
         let repo = Repo::new();
