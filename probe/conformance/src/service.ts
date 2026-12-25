@@ -67,9 +67,18 @@ export class Service {
         res.on("data", (chunk: string) => (body += chunk));
         res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
       });
-      req.on("error", reject);
+      req.on("error", (error) => {
+        // A service that has gone says why in what it printed.
+        const said = () => `${error.message}; the service ${this.#state()}, and printed:\n${this.output.join("\n")}`;
+        setTimeout(() => reject(new Error(said(), { cause: error })), 200);
+      });
       req.end(body);
     });
+  }
+
+  #state(): string {
+    const { exitCode, signalCode } = this.child;
+    return exitCode === null && signalCode === null ? "still runs" : `exited (${exitCode ?? signalCode})`;
   }
 
   async stop(): Promise<void> {
