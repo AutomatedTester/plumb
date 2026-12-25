@@ -174,6 +174,8 @@ def free_port():
 class Server:
     """A server's program, with the probe loaded in it."""
 
+    probe_path = SRC
+
     def __init__(self, daemon, dir, *args):
         self.port = free_port()
         self.url = "http://127.0.0.1:%d" % self.port
