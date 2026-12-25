@@ -435,6 +435,8 @@ pub struct Bounds {
 }
 
 /// Finds an element by meaning, never by structure or position.
+/// When several elements match and exactly one of them is not hidden, it is
+/// that one; otherwise several matches are ambiguous.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Locator {
@@ -556,9 +558,20 @@ pub enum ProbeMessage {
     #[serde(rename = "tree.diff")]
     TreeDiff { diff: TreeDiff },
     #[serde(rename = "idle")]
-    Idle { version: u64 },
+    Idle {
+        version: u64,
+        /// When the page's next soon timer falls due, as a `Date.now`
+        /// value; see "Due soon" in `spec/probe.md`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soon_due_ms: Option<f64>,
+    },
     #[serde(rename = "busy")]
-    Busy { reasons: Vec<String> },
+    Busy {
+        reasons: Vec<String>,
+        /// As on `Idle`. The message is sent again when this changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        soon_due_ms: Option<f64>,
+    },
     #[serde(rename = "version")]
     Version { version: u64 },
     #[serde(rename = "log")]
@@ -690,6 +703,10 @@ pub struct ProbeClockConfig {
     /// The virtual clock's position, a `Date.now` value.
     pub now_ms: f64,
     pub seed: u32,
+    /// The world's `clock.soon_ms`. Without it the probe reports no soon
+    /// timers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soon_ms: Option<u32>,
 }
 
 /// The variables Spul sets in a service that carries a probe: the
@@ -729,6 +746,12 @@ pub enum ServiceProbeMessage {
         api: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    /// The probe refused a connection to another machine that did not go
+    /// through Spul's proxy.
+    Blocked {
+        host: String,
+        port: u16,
     },
     Log {
         level: LogLevel,
@@ -776,6 +799,9 @@ pub struct ServiceWork {
     /// Declared periodic work, which settling never waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic: Option<bool>,
+    /// A job that waits to run, here or in another process of the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
 }
@@ -1007,6 +1033,9 @@ pub enum HistoryPredicate {
     Before,
 }
 
+/// Which events a history assertion counts: those on `stream` that match
+/// every field given. A network request counts once, at its first step, and
+/// each hop of a redirect is one of its own.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventMatcher {

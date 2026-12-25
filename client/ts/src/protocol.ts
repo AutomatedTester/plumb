@@ -86,7 +86,9 @@ export interface Bounds {
   height: number;
 }
 
-/** Find an element by meaning: a role and name, or a declared test handle. */
+/** Find an element by meaning: a role and name, or a declared test handle.
+ * When several elements match and exactly one of them is not hidden, it is
+ * that one; otherwise several matches are ambiguous. */
 export type Locator =
   | { role: string; name?: string; within?: Locator }
   | { handle: string; within?: Locator };
@@ -181,8 +183,8 @@ export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 /** Sent by the in-page probe to the daemon on PROBE_CHANNEL. */
 export type ProbeMessage =
   | { type: "tree.diff"; diff: TreeDiff }
-  | { type: "idle"; version: number }
-  | { type: "busy"; reasons: string[] }
+  | { type: "idle"; version: number; soon_due_ms?: number }
+  | { type: "busy"; reasons: string[]; soon_due_ms?: number }
   | { type: "version"; version: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   /** A timer or time source the clock probe could not take over. */
@@ -230,6 +232,8 @@ export interface ProbeClockState {
 export interface ProbeClockConfig {
   now_ms: number;
   seed: number;
+  /** The world's clock.soon_ms. */
+  soon_ms?: number;
 }
 
 /** The reply each command type gets. */
@@ -337,6 +341,8 @@ export interface ServiceWork {
   detail?: string;
   /** Declared periodic work, which settling never waits for. */
   periodic?: boolean;
+  /** A job that waits to run, here or in another process of the service. */
+  queued?: boolean;
   trace_id?: string;
 }
 
@@ -346,6 +352,7 @@ export type ServiceProbeMessage =
   /** Idle when items has nothing but periodic work. */
   | { type: "work"; items: ServiceWork[]; next_due_ms: number | null }
   | { type: "escaped"; api: string; detail?: string }
+  | { type: "blocked"; host: string; port: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }
   | { type: "record"; origin: Origin; body: ServiceBody }
   /** The answer to the command with the same id. */
@@ -406,7 +413,7 @@ export interface NetworkBody {
 /** The body of an event on the clock stream. from and to are nanoseconds on the run clock. */
 export type ClockBody =
   | { kind: "start"; mode: "virtual" | "real"; wall: string; seed?: number }
-  | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer"; fired: number }
+  | { kind: "advance"; from: number; to: number; reason: "duration" | "next_timer" | "settle"; fired: number }
   | { kind: "escaped"; api: string; detail?: string };
 
 /** Spul's record, on the action stream, that a run's browser state was
@@ -488,7 +495,8 @@ export type DivergeResult = {
 );
 
 /** Which events a history assertion counts: those on stream matching every
- * field given. url and path take * as a wildcard. */
+ * field given. url and path take * as a wildcard. A network request counts
+ * once, at its first step, and each hop of a redirect is one of its own. */
 export interface EventMatcher {
   stream: Stream;
   locator?: Locator;
