@@ -95,6 +95,35 @@ fn directories_git_ignores_do_not_count_but_files_do() {
 }
 
 #[test]
+fn what_git_keeps_of_a_directory_it_ignores_counts() {
+    let t = repo(&[(
+        ".gitignore",
+        "build/*\n!build/icons\n!build/plan.md\n**/generated/\n/gen/**\n!/gen/kept/\nout\n!src/out\n!/coverage\n",
+    )]);
+    for path in [
+        "build/index.js",
+        "build/server/x.js",
+        "src/generated/x.ts",
+        "gen/x.ts",
+        "gen/deep/x.ts",
+        "out/x.js",
+        "e2e/out/x.js",
+    ] {
+        assert!(!counts(t.path(), path), "{path}");
+    }
+    for path in [
+        "build/icons/a.svg",
+        "build/plan.md",
+        "src/build/x.ts",
+        "gen/kept/x.ts",
+        "src/out/x.ts",
+        "src/gen/x.ts",
+    ] {
+        assert!(counts(t.path(), path), "{path}");
+    }
+}
+
+#[test]
 fn a_gitignore_above_a_project_counts_for_it() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
@@ -147,6 +176,14 @@ fn a_file_served_from_what_a_build_writes_is_that_build() {
         ("examples/shop/package-lock.json", "{}"),
         ("examples/shop/.gitignore", "/build\n"),
         ("examples/shop/about.html", ""),
+        ("examples/one/package.json", r#"{"name":"twin"}"#),
+        ("examples/one/package-lock.json", "{}"),
+        ("examples/two/package.json", r#"{"name":"twin"}"#),
+        ("examples/two/package-lock.json", "{}"),
+        ("examples/two/build/icons/a.svg", ""),
+        ("examples/two/.gitignore", "build/*\n!build/icons\n"),
+        // Next.js writes one there.
+        (".next/package.json", r#"{"type":"commonjs"}"#),
     ]);
     let r = t.path();
     for (file, id) in [
@@ -154,6 +191,12 @@ fn a_file_served_from_what_a_build_writes_is_that_build() {
         (".output/public/index.html", Some("npm:app")),
         ("examples/shop/build/client/index.html", Some("npm:shop")),
         ("examples/shop/about.html", None),
+        (".next/server/app/index.html", Some("npm:app")),
+        (
+            "examples/two/build/index.html",
+            Some("npm:twin@examples/two"),
+        ),
+        ("examples/two/build/icons/a.svg", None),
     ] {
         let fixture = format!(
             "[world.fixtures.page]\nmatch = {{ url = \"http://shop.test/\" }}\n\
