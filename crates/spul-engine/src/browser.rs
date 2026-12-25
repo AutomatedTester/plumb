@@ -313,8 +313,10 @@ struct Mounted {
 /// document at its position.
 struct LiveClock {
     clock: Arc<VirtualClock>,
-    /// The clock preload's id. Held across a whole advance, so that the
-    /// script left registered is the one for where the clock ended.
+    /// The clock preload's id. A wait for the page takes it after the
+    /// clock's own lock and an advance before: a session answers one call
+    /// at a time, so the two never meet. Held across a whole advance, so
+    /// that the script left registered is the one for where the clock ended.
     preload: tokio::sync::Mutex<String>,
 }
 

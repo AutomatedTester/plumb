@@ -17,9 +17,10 @@
 // messages could not be told apart. A frame's probe tracks its own work the
 // same way but posts to the top window instead: each committing input, which
 // the top marks, and each change in what the frame has pending, which the
-// top reports as its own, as "frame <reason>". Two gaps remain: work the
+// top reports as its own, as "frame <reason>". Three gaps remain: work the
 // top starts in a frame by posting to it is not waited for (the top can go
-// idle before the frame's report arrives), and any frame can post an input
+// idle before the frame's report arrives), nor is a frame the page has just
+// added, so whether its soon timers run is up to the browser, and any frame can post an input
 // mark it never follows with a report, which holds the page busy until the
 // daemon's ceiling. Frames are matched to their iframe elements only in the
 // top document: a frame inside a frame, or inside a shadow root, that shows

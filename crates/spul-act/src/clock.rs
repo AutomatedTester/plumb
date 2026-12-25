@@ -25,7 +25,7 @@ use spul_browser::BrowserSession;
 use spul_protocol::{
     protocol::{
         ClockAdvanceParams, ClockAdvanceResult, ClockState, ClockTarget, Error, ErrorKind,
-        ProbeClockConfig, ProbeClockState, ProbeMessage,
+        LogLevel, ProbeClockConfig, ProbeClockState, ProbeMessage,
     },
     timeline::{AdvanceReason, ClockBody, ClockMode, Stream},
     tool::ToolError,
@@ -239,7 +239,11 @@ impl VirtualClock {
         self.run_ns(to_ms)?;
         drain(browser, timeline).await?;
         let mut moved = Moved::default();
-        let ran = self.move_to(browser, timeline, to_ms, ceiling, beside, &mut moved);
+        let along = Along {
+            beside,
+            documents: None,
+        };
+        let ran = self.move_to(browser, timeline, to_ms, ceiling, along, &mut moved);
         let state = match ran.await {
             Err(e) if !moved.at_all => return Err(e),
             state => state,
@@ -280,7 +284,7 @@ impl VirtualClock {
         timeline: &dyn TimelineWriter,
         to_ms: f64,
         ceiling: Duration,
-        beside: Option<&dyn Beside>,
+        Along { beside, documents }: Along<'_>,
         moved: &mut Moved,
     ) -> ActResult<ProbeClockState> {
         let begun = std::time::Instant::now();
@@ -292,6 +296,12 @@ impl VirtualClock {
                 if let Some(due) = earliest(page, beside.timers().await?.1) {
                     stop = due.clamp(self.now_ms(), to_ms);
                 }
+            }
+            if let Some(documents) = documents {
+                // Before anything runs at `stop`: it may open another page.
+                documents.start_with(&self.probe_config_at(stop)).await?;
+            }
+            if let Some(beside) = beside {
                 // What it does happens at `stop`.
                 *self.now_ms.lock().expect("clock lock") = stop;
                 moved.at_all = true;
@@ -453,6 +463,21 @@ impl Soon<'_> {
                 lost,
             )?;
         }
+        if result.is_err() {
+            // The wait's own error is the answer; keep what else there is.
+            let mut logs = std::mem::take(&mut moved.settled.logs);
+            if let Err(lost) = self.documents.start_with(&clock.probe_config()).await {
+                let text = format!(
+                    "new documents may start at the wrong time: {}",
+                    lost.message
+                );
+                logs.push((LogLevel::Error, text));
+            }
+            for (level, text) in logs {
+                let log = json!({"level": level, "text": text});
+                timeline.append(Stream::Log, cause, log)?;
+            }
+        }
         result.map(|()| moved.settled)
     }
 
@@ -468,11 +493,12 @@ impl Soon<'_> {
         if let Some(beside) = self.beside {
             beside.settle().await?;
         }
-        // Before the timers run: one may open another page.
-        let config = self.clock.probe_config_at(to_ms);
-        self.documents.start_with(&config).await?;
+        let along = Along {
+            beside: self.beside,
+            documents: Some(self.documents),
+        };
         self.clock
-            .move_to(browser, timeline, to_ms, ceiling, self.beside, moved)
+            .move_to(browser, timeline, to_ms, ceiling, along, moved)
             .await
             .map(drop)
     }
@@ -501,6 +527,13 @@ fn record_move(
         timeline.append(Stream::Log, Some(&seq), log)?;
     }
     Ok(seq)
+}
+
+/// What a move takes along with the page.
+struct Along<'a> {
+    beside: Option<&'a dyn Beside>,
+    /// Told of every stop, unless the caller does that after the move.
+    documents: Option<&'a dyn NewDocuments>,
 }
 
 /// What an advance did on its way.

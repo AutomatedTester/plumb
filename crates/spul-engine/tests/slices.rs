@@ -1763,12 +1763,9 @@ async fn a_page_opened_on_the_way_to_a_soon_timer_starts_where_the_clock_is() {
     let done = api.tap("Leave").await;
     assert_eq!(done["outcome"], "pass", "{done:#}");
     assert_eq!(api.says().await, ["Next at 10", "Next ran at 25"]);
+    // The move went on to where it was going, and the new page with it.
     let moved = api.advance(1).await;
-    assert_eq!(
-        moved["wall_ms"].as_f64().unwrap() % 1000.0,
-        26.0,
-        "{moved:#}"
-    );
+    assert_eq!(moved["to"], 31_000_000, "{moved:#}");
     api.end().await;
 }
 
