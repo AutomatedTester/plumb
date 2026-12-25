@@ -98,8 +98,14 @@ module SpulProbe
 
       # The clock's time as a `time_class`, in the zone given as `in:`.
       def time(time_class, **zone)
-        ns = (@clock.now * 1_000_000).round
+        ns = nanoseconds(@clock.now)
         REAL_AT.bind_call(time_class, ns / 1_000_000_000, ns % 1_000_000_000, :nsec, **zone)
+      end
+
+      # A float holds milliseconds since 1970 well enough, but not nanoseconds.
+      def nanoseconds(ms)
+        whole = ms.floor
+        (whole * 1_000_000) + ((ms - whole) * 1_000_000).round
       end
 
       def escaped(api, detail) = @escaped.call(api, detail)
@@ -111,7 +117,7 @@ module SpulProbe
           return Clock::REAL_CLOCK.bind_call(Process, id, unit)
         end
 
-        convert.call(((kind == :wall ? @clock.now : @clock.elapsed) * 1_000_000).round)
+        convert.call(nanoseconds(kind == :wall ? @clock.now : @clock.elapsed))
       end
 
       def sleep(receiver, args, path)

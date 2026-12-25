@@ -15,21 +15,38 @@ module SpulProbe
     def add(kind, id, detail: nil, periodic: nil, trace_id: nil)
       item = { kind:, id:, detail:, periodic:, trace_id: }.compact.freeze
       key = Object.new
-      @lock.synchronize { @items[key] = item }
-      @changed.call
+      Work.uninterrupted do
+        @lock.synchronize { @items[key] = item }
+        @changed.call
+      end
       lambda do
-        @changed.call if @lock.synchronize { @items.delete(key) }
+        Work.uninterrupted { @changed.call if @lock.synchronize { @items.delete(key) } }
         nil
       end
     end
 
+    # Runs the block, with an item of work for as long as it runs. Nothing
+    # that interrupts it, such as a timeout, leaves the item behind.
+    def during(kind, id, **rest)
+      finish = nil
+      Work.uninterrupted { finish = add(kind, id, **rest) }
+      yield
+    ensure
+      finish&.call
+    end
+
+    # Runs the block with what other threads raise in this one, or its end,
+    # put off until after it.
+    def self.uninterrupted(&) = Thread.handle_interrupt(Object => :never, &)
+
     # Work the application declares, periodic when it has the name of the
     # service's periodic work.
-    def declare(id, detail)
+    def declare(id, detail, &)
       id = id.to_s
       raise ArgumentError, "declare needs a non-empty id" if id.empty?
 
-      add("other", id, detail: detail&.to_s, periodic: @periodic.include?(id) || nil)
+      rest = { detail: detail&.to_s, periodic: @periodic.include?(id) || nil }
+      block_given? ? during("other", id, **rest, &) : add("other", id, **rest)
     end
 
     def items
