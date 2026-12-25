@@ -1262,7 +1262,8 @@ mod tests {
         assert_eq!(built[0].outcome, ItemOutcome::ToolError);
         let why = built[0].reason.as_deref().unwrap();
         assert!(why.contains("spul-no-such-ruby"), "{why}");
-        assert_eq!(ruby.check().unwrap()[0].outcome, ItemOutcome::ToolError);
+        let checked = ruby.check_targets(&["rb:ios".into()]).unwrap();
+        assert_eq!(checked[0].outcome, ItemOutcome::ToolError);
         // It has no tests, so it needs nothing installed to run them.
         assert_eq!(ruby.test(&["rb:ios".into()]).unwrap(), []);
     }
