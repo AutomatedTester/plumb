@@ -103,6 +103,14 @@ selects a field's text with Command+A on a Mac.
 `.github/workflows/windows.yml` runs `spul ci` on Windows too, split in much
 the same way, in Chrome for every pull request and in Firefox each night. The
 plays with a step cut out run only on Linux.
+`.github/workflows/shops.yml` gives each `examples/shop-<stack>` jobs of its
+own, on Linux in both browsers and on Windows in Chrome, with Windows in
+Firefox each night. It finds the shops by their directories, and keeps to the
+targets with `shop-<stack>` in their names, which every package of a shop needs.
+What a shop needs from the machine, such as Ruby or pnpm, it reads from the
+shop's files (`.github/actions/setup-shop`). A Postgres is running for the
+shop's own tests, with `PGHOST`, `PGUSER` and `PGPASSWORD` saying how to reach
+it.
 
 ### Speed budgets
 
