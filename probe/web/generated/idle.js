@@ -99,6 +99,7 @@ var __spulIdle = (() => {
     #scheduled = false;
     /** Where the page has set off for, and what ends each wait. */
     #leaving = /* @__PURE__ */ new Set();
+    #stayed = [];
     /** What was last reported: "idle", the busy reasons, or nothing yet. */
     #last = "idle";
     /**
@@ -160,8 +161,13 @@ var __spulIdle = (() => {
         this.#leaving.delete(leaving);
       };
     }
+    /** Calls `then` with each URL that turns out to bring no page. */
+    onStaying(then) {
+      this.#stayed.push(then);
+    }
     /** Ends the wait for `url`, or for every URL. */
     staying(url) {
+      if (url !== void 0) this.#stayed.forEach((then) => then(url));
       for (const leaving of this.#leaving) {
         if (url !== void 0 && leaving.url !== url) continue;
         leaving.end();
@@ -180,6 +186,11 @@ var __spulIdle = (() => {
     /** Adds a source of when a soon timer falls due, read on every check. */
     addSoon(due) {
       this.#soon.push(due);
+    }
+    /** Runs `then` once `tasks` more tasks, each posted by the last, have run. */
+    after(tasks, then) {
+      if (tasks === 0) then();
+      else this.#defer(() => this.after(tasks - 1, then));
     }
     /** Re-checks soon, for sources that cannot say when they change. */
     recheck() {
@@ -233,7 +244,10 @@ var __spulIdle = (() => {
       }
     }
   }
-  var IMAGE_REASON_URL = 120;
+  var REASON_URL = 120;
+  function shortened(url) {
+    return url.length > REASON_URL ? `${url.slice(0, REASON_URL)}…` : url;
+  }
   function trackImages(win, tracker, later) {
     const doc = win.document;
     if (!doc?.images) return;
@@ -243,10 +257,7 @@ var __spulIdle = (() => {
       for (let i = 0; i < images.length; i++) {
         const image = images[i];
         if (!image.complete && image.loading !== "lazy") {
-          const url = image.currentSrc || image.src;
-          reasons.push(
-            `image ${url.length > IMAGE_REASON_URL ? `${url.slice(0, IMAGE_REASON_URL)}…` : url}`
-          );
+          reasons.push(`image ${shortened(image.currentSrc || image.src)}`);
         }
       }
       if (reasons.length > 0) later(() => tracker.recheck());
@@ -255,6 +266,44 @@ var __spulIdle = (() => {
     const settled = () => tracker.recheck();
     doc.addEventListener?.("load", settled, { capture: true });
     doc.addEventListener?.("error", settled, { capture: true });
+  }
+  var REPORT_TASKS = 20;
+  function onFrameLoad(win, loaded) {
+    win.document?.addEventListener?.(
+      "load",
+      (e) => {
+        const frame = e?.target?.contentWindow;
+        if (frame) loaded(frame);
+      },
+      { capture: true }
+    );
+  }
+  function trackAddedFrames(win, tracker, later) {
+    const started = /* @__PURE__ */ new WeakSet();
+    const doc = win.document;
+    const added = () => Array.from(doc?.getElementsByTagName?.("iframe") ?? []);
+    if (doc?.readyState === "complete") {
+      for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
+    }
+    tracker.addCheck(() => {
+      const waiting = added().filter(
+        ({ contentWindow, loading }) => contentWindow && !started.has(contentWindow) && loading !== "lazy"
+      );
+      if (waiting.length > 0) later(() => tracker.recheck());
+      return waiting.map(({ src }) => `iframe ${shortened(src || "about:blank")}`);
+    });
+    onFrameLoad(win, (frame) => {
+      tracker.after(REPORT_TASKS, () => {
+        started.add(frame);
+        tracker.recheck();
+      });
+    });
+    tracker.onStaying((url) => {
+      for (const { contentWindow, src } of added()) {
+        if (contentWindow && src === url) started.add(contentWindow);
+      }
+      tracker.recheck();
+    });
   }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
@@ -323,19 +372,17 @@ var __spulIdle = (() => {
       },
       { capture: true }
     );
-    win.addEventListener(
-      "load",
-      (e) => {
-        const frame = e?.target?.contentWindow;
-        const state = frame ? frames.get(frame) : void 0;
-        if (!frame || !state) return;
+    onFrameLoad(win, (frame) => {
+      const state = frames.get(frame);
+      if (!state) return;
+      tracker.after(REPORT_TASKS, () => {
+        if (frames.get(frame) !== state) return;
         const left = state.reasons.includes("navigation") ? { reasons: [] } : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
         if (left.reasons.length > 0 || left.due !== void 0) frames.set(frame, left);
         else frames.delete(frame);
         tracker.recheck();
-      },
-      { capture: true }
-    );
+      });
+    });
   }
   var HIDDEN_CHECK_MS = 50;
   function nextFrame(win, raf, setTimeout) {
@@ -587,6 +634,7 @@ var __spulIdle = (() => {
         capture
       );
     }
+    trackAddedFrames(win, tracker, later);
     if (!isChild) {
       trackFrames(win, tracker, later);
       trackLeaving(win, tracker, setTimeout);
