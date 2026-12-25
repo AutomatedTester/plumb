@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use spul_protocol::{
     protocol::{ItemOutcome, RunItem},
@@ -60,8 +59,6 @@ pub struct Npm {
     built: Built,
     /// Where the package managers are, when not on the `PATH`.
     managers: Option<PathBuf>,
-    /// Held while a project's packages are installed.
-    installing: Arc<Mutex<()>>,
 }
 
 impl Npm {
@@ -72,7 +69,6 @@ impl Npm {
             root,
             commands: Commands::default(),
             managers: None,
-            installing: Arc::default(),
         }
     }
 
@@ -406,19 +402,41 @@ impl Npm {
     /// installed yet: a project fresh from its repository builds as it is.
     /// Later changes to the lockfile are the person's to install.
     fn install(&self, p: &Package) -> ToolResult<()> {
-        // Two adapters can ask at once.
-        let _held = self.installing.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(args) = p.install() else {
-            return Ok(());
-        };
-        let mut cmd = self.manager(p);
-        cmd.args(args).current_dir(&p.project);
-        let out = self.run(p, &mut cmd)?;
-        if out.status.success() {
+        // There while an install runs, so still there after one that Spul did
+        // not live to see the end of.
+        let place = p.project.strip_prefix(&self.root).unwrap_or(&p.project);
+        let place = place.to_string_lossy().replace(['/', '\\'], "+");
+        let place = if place.is_empty() { "root" } else { &place };
+        let installs = self.root.join("target/spul/installs");
+        let begun = installs.join(place);
+        if !begun.exists() && p.install().is_none() {
             return Ok(());
         }
-        // A cut-off install must not pass for a whole one.
-        let _ = std::fs::remove_dir_all(p.project.join("node_modules"));
+        let lock = installs.join(format!("{place}.lock"));
+        let failed = |e| internal(format!("cannot write in {}: {e}", installs.display()));
+        let _held = crate::lock::hold(&lock).map_err(failed)?;
+        let packages = p.project.join("node_modules");
+        // Unless someone has installed them since.
+        if begun.exists() && !files::recorded(&packages) {
+            remove(&packages)?;
+        }
+        let Some(args) = p.install() else {
+            return remove(&begun);
+        };
+        std::fs::write(&begun, "").map_err(failed)?;
+        let mut cmd = self.manager(p);
+        cmd.args(args).current_dir(&p.project);
+        let out = self.run(p, &mut cmd);
+        let whole = out.as_ref().is_ok_and(|out| out.status.success());
+        if !whole {
+            // A cut-off install must not pass for a whole one.
+            remove(&packages)?;
+        }
+        remove(&begun)?;
+        let out = out?;
+        if whole {
+            return Ok(());
+        }
         Err(internal(format!(
             "cannot install the packages of {}: {} {} {}",
             p.project.display(),
@@ -450,6 +468,21 @@ impl Npm {
             };
             internal(format!("cannot run {tool} for {}: {e}{hint}", p.name))
         })
+    }
+}
+
+/// Removes a file, or a directory and all in it, that need not be there.
+fn remove(path: &Path) -> ToolResult<()> {
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match removed {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(internal(format!("cannot remove {}: {e}", path.display())))
+        }
+        _ => Ok(()),
     }
 }
 
