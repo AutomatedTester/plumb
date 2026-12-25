@@ -1254,6 +1254,28 @@ mod tests {
         assert_eq!(ruby.test(&["rb:ios".into()]).unwrap(), []);
     }
 
+    /// Some systems package Ruby without it. That is the machine's fault, not
+    /// the project's.
+    #[cfg(unix)]
+    #[test]
+    fn a_ruby_without_bundler_is_a_tool_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "cart/Gemfile", "");
+        write(t.path(), "cart/x.rb", "");
+        let bare = "#!/bin/sh\n\
+                    echo 'ruby: No such file or directory -- bundle (LoadError)' >&2\nexit 1\n";
+        write(t.path(), "bare-ruby", bare);
+        let bare = t.path().join("bare-ruby");
+        std::fs::set_permissions(&bare, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ruby = Ruby::new(t.path());
+        ruby.ruby = bare.into();
+        let built = ruby.build(&["rb:cart".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::ToolError);
+        let why = built[0].reason.as_deref().unwrap();
+        assert!(why.contains("gem install bundler"), "{why}");
+    }
+
     #[test]
     fn each_projects_own_command_runs_its_tests() {
         let locked = |gems: &[&str]| {
