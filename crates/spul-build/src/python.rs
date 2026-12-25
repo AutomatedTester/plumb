@@ -231,6 +231,8 @@ struct PyProject {
     build_system: Option<toml::Table>,
     #[serde(default, rename = "dependency-groups")]
     groups: BTreeMap<String, Vec<toml::Value>>,
+    #[serde(default)]
+    tool: toml::Table,
 }
 
 #[derive(Deserialize, Default)]
@@ -344,14 +346,28 @@ impl Project {
     }
 
     /// Whether its tests are Django's: run by `manage.py test`, unless the
-    /// project brings pytest, whose Django plugin then finds them.
+    /// project uses pytest, whose Django plugin then finds them.
     fn tested_by_django(&self) -> bool {
+        // Flask projects and others have a manage.py too.
+        let manage = std::fs::read_to_string(self.dir.join("manage.py"));
+        manage.is_ok_and(|text| text.contains("django")) && !self.uses_pytest()
+    }
+
+    /// Whether the project requires pytest or a plugin of it, or configures
+    /// it: its requirements may be where Spul does not look.
+    fn uses_pytest(&self) -> bool {
         let pytest = |n: String| n == "pytest" || n.starts_with("pytest-");
-        let mut names = self
-            .test_requirements()
-            .into_iter()
-            .filter_map(requirement_name);
-        self.dir.join("manage.py").is_file() && !names.any(pytest)
+        let sets = |name: &str, section: &str| {
+            std::fs::read_to_string(self.dir.join(name))
+                .is_ok_and(|t| t.lines().any(|l| l.trim() == section))
+        };
+        self.requirements().filter_map(requirement_name).any(pytest)
+            || self.manifest.tool.contains_key("pytest")
+            || ["pytest.ini", ".pytest.ini", "conftest.py"]
+                .into_iter()
+                .any(|name| self.dir.join(name).is_file())
+            || sets("setup.cfg", "[tool:pytest]")
+            || sets("tox.ini", "[pytest]")
     }
 
     fn venv_python(&self) -> PathBuf {
@@ -594,6 +610,13 @@ impl Python {
             .env("PYTHONPATH", path)
             .env("SPUL_JUNIT", &report);
         let out = run(&self.commands, &mut cmd)?;
+        if out.status.success() && !report.is_file() {
+            // Its test runner is one that runs tests in a way of its own.
+            return Err(internal(format!(
+                "manage.py test in {} did not report its tests",
+                p.dir.display()
+            )));
+        }
         reported(p, &report, &out)
     }
 }
@@ -1233,6 +1256,13 @@ class Items(TestCase):
     def test_later(self): pass
     @unittest.expectedFailure
     def test_known(self): self.fail()
+    def test_skips_one(self):
+        with self.subTest(n=1):
+            self.skipTest("no till")
+class Unspeakable(Exception):
+    def __str__(self): raise RuntimeError
+class Errors(SimpleTestCase):
+    def test_says_nothing(self): raise Unspeakable
 class Broken(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
@@ -1276,6 +1306,11 @@ class Broken(SimpleTestCase):
                     Fail,
                     Some("ValueError: no such till")
                 ),
+                (
+                    "shop::shop.tests.Errors.test_says_nothing",
+                    Fail,
+                    Some("Unspeakable")
+                ),
                 ("shop::shop.tests.Items.test_adds", Pass, None),
                 (
                     "shop::shop.tests.Items.test_counts",
@@ -1293,6 +1328,11 @@ class Broken(SimpleTestCase):
                     Skipped,
                     Some("not yet")
                 ),
+                (
+                    "shop::shop.tests.Items.test_skips_one",
+                    Skipped,
+                    Some("no till")
+                ),
             ]
         );
         assert!(!has_pytest(t.path()), "it did not ask for pytest");
@@ -1306,17 +1346,74 @@ class Broken(SimpleTestCase):
         assert!(why.contains("No module named 'nowhere'"), "{why}");
     }
 
+    /// Runners often used make results of their own.
     #[test]
-    fn a_django_project_that_requires_pytest_is_tested_with_it() {
+    fn a_django_project_s_own_runner_reports_or_is_a_tool_error() {
         let t = django();
-        let by_django = || Python::new(t.path()).projects().unwrap()[0].tested_by_django();
-        assert!(by_django());
+        let settings = fs::read_to_string(t.path().join("settings.py")).unwrap();
+        let with = |runner: &str| settings.replace("runner.Own", runner);
         write(
             t.path(),
             "pyproject.toml",
-            "[project]\nname = \"shop\"\n[dependency-groups]\ndev = [\"pytest-django\"]\n",
+            "[project]\nname = \"shop\"\ndependencies = [\"django\", \"unittest-xml-reporting\"]\n",
         );
-        assert!(!by_django());
+        let theirs = with("xmlrunner.extra.djangotestrunner.XMLTestRunner");
+        write(t.path(), "settings.py", &theirs);
+        write(
+            t.path(),
+            "shop/tests.py",
+            "from django.test import SimpleTestCase\nclass T(SimpleTestCase):\n    \
+             def test_a(self): pass\n    def test_b(self): self.fail(\"no\")\n",
+        );
+        let py = Python::new(t.path());
+        let items = py.test(&["py:shop".into()]).unwrap();
+        let found: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
+        assert_eq!(
+            found,
+            [
+                ("shop::shop.tests.T.test_a", ItemOutcome::Pass),
+                ("shop::shop.tests.T.test_b", ItemOutcome::Fail),
+            ]
+        );
+
+        write(t.path(), "settings.py", &with("runner.Silent"));
+        write(
+            t.path(),
+            "runner.py",
+            "from django.test.runner import DiscoverRunner\nclass Silent(DiscoverRunner):\n    \
+             def run_tests(self, *args, **kwargs): return 0\n",
+        );
+        let e = py.test(&["py:shop".into()]).unwrap_err();
+        assert!(e.to_string().contains("did not report its tests"), "{e}");
+    }
+
+    #[test]
+    fn only_a_django_project_without_pytest_is_tested_with_manage_py() {
+        let t = django();
+        let by_django = || Python::new(t.path()).projects().unwrap()[0].tested_by_django();
+        assert!(by_django());
+        let manifest = "[project]\nname = \"shop\"\n";
+        for uses in [
+            "[dependency-groups]\ndev = [\"pytest-django\"]\n",
+            "[dependency-groups]\nqa = [\"pytest\"]\n",
+            "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+        ] {
+            write(t.path(), "pyproject.toml", &format!("{manifest}{uses}"));
+            assert!(!by_django(), "{uses}");
+        }
+        write(t.path(), "pyproject.toml", manifest);
+        for (file, text) in [("conftest.py", ""), ("setup.cfg", "[tool:pytest]\n")] {
+            assert!(by_django());
+            write(t.path(), file, text);
+            assert!(!by_django(), "{file}");
+            fs::remove_file(t.path().join(file)).unwrap();
+        }
+        write(
+            t.path(),
+            "manage.py",
+            "from flask.cli import main\nmain()\n",
+        );
+        assert!(!by_django(), "Flask's");
     }
 
     fn has_pytest(project: &Path) -> bool {
