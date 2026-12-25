@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::ruby;
 use spul_protocol::tool::{ToolError, ToolResult};
 
 /// Directories skipped at the top of a package: build output and
@@ -86,18 +87,28 @@ pub fn walk(dir: &Path, markers: &[&str]) -> ToolResult<Vec<PathBuf>> {
 }
 
 /// The manifests of the packages Spul builds: what a package is and needs.
-pub const MANIFESTS: &[&str] = &["package.json", "pyproject.toml", "Cargo.toml"];
+pub const MANIFESTS: &[&str] = &[
+    "package.json",
+    "pyproject.toml",
+    "Cargo.toml",
+    ruby::GEMFILE,
+];
 
 /// Every file under `dir`, nested packages included, sorted: code as
 /// someone wrote it. Skips what tools write at any depth: hidden
 /// directories, dependencies and environments, Python's caches and package
-/// metadata, and the build output beside a manifest or directly under `dir`.
+/// metadata, what Rails and Bundler write, and the build output beside a manifest or directly under `dir`.
 pub fn walk_code(dir: &Path) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
+    let mut written = Vec::new();
     while let Some(at) = todo.pop() {
         let package = at == dir || MANIFESTS.iter().any(|m| at.join(m).is_file());
         let python = at.join("pyproject.toml").is_file();
+        let gems = at.join(ruby::GEMFILE).is_file();
+        if gems {
+            written.extend(ruby::SKIP_PATHS.iter().map(|p| at.join(p)));
+        }
         for entry in std::fs::read_dir(&at).map_err(|e| io(&at, e))? {
             let entry = entry.map_err(|e| io(&at, e))?;
             let path = entry.path();
@@ -105,13 +116,15 @@ pub fn walk_code(dir: &Path) -> ToolResult<Vec<PathBuf>> {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if kind.is_dir() {
-                let written = name.starts_with('.')
+                let is_written = name.starts_with('.')
                     || matches!(name.as_ref(), "node_modules" | "__pycache__")
                     || name.ends_with(".egg-info")
                     || (package && SKIP_DIRS.contains(&name.as_ref()))
                     || (python && name == "build")
+                    || (gems && ruby::SKIP_DIRS.contains(&name.as_ref()))
+                    || written.contains(&path)
                     || path.join("pyvenv.cfg").is_file();
-                if !written {
+                if !is_written {
                     todo.push(path);
                 }
             } else if kind.is_file()

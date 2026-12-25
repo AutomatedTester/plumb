@@ -1,8 +1,8 @@
 //! The build driver: adapters to each project's own compiler, joined into one
 //! hashed, acyclic dependency graph.
 //!
-//! - [`cargo::Cargo`], [`npm::Npm`] and [`python::Python`] wrap each
-//!   ecosystem's own tools; [`components::Components`] builds the harness
+//! - [`cargo::Cargo`], [`npm::Npm`], [`python::Python`] and [`ruby::Ruby`]
+//!   wrap each ecosystem's own tools; [`components::Components`] builds the harness
 //!   pages of the components `spul.toml` declares and runs their tests.
 //! - [`graph::Graph`] joins their targets into one acyclic graph, hashing
 //!   each node over its inputs and its dependencies' hashes. [`world`] and
@@ -53,8 +53,8 @@ pub enum TargetKind {
 /// One node of the static dependency layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// Stable id, such as `cargo:spul-protocol`, `npm:@spul/probe-web` or
-    /// `py:spul-probe`.
+    /// Stable id, such as `cargo:spul-protocol`, `npm:@spul/probe-web`,
+    /// `py:spul-probe` or `rb:shop`.
     pub id: String,
     pub kind: TargetKind,
     /// Files whose content feeds this target's hash.

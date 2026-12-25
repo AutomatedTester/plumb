@@ -22,6 +22,7 @@ use crate::graph::Graph;
 use crate::lead::Lead;
 use crate::npm::Npm;
 use crate::python::Python;
+use crate::ruby::Ruby;
 use crate::{files, services, world, BuildAdapter, Commands, Target};
 
 /// What one build or test call did.
@@ -123,7 +124,8 @@ impl Driver {
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
     /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
-    /// for any `pyproject.toml` project under the root. The components
+    /// for any `pyproject.toml` project under the root and Ruby for any
+    /// `Gemfile` there. The components
     /// adapter is always there, as `spul.toml` may declare one later.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         Driver::new(root).with_adapters_found()
@@ -187,6 +189,10 @@ impl Driver {
         let python = Python::new(&root);
         if python.has_projects() {
             driver = driver.with_adapter(python);
+        }
+        let ruby = Ruby::new(&root);
+        if ruby.has_projects() {
+            driver = driver.with_adapter(ruby);
         }
         // It reads its table each time, and a daemon's driver outlives the
         // edit that adds the first component.
