@@ -719,6 +719,99 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
     }
 }
 
+/// The shop queues a job in a file for each order, and its worker looks for
+/// one over and over on real time, as a queue's library does. The job asks
+/// pricing something.
+const QUEUE: &str = r#"
+import http.server, os, pathlib, sys, threading, urllib.request
+from spul_probe import job
+
+QUEUE = pathlib.Path("queue")
+QUEUE.mkdir(exist_ok=True)
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path == "/order":
+            (QUEUE / "1.new").touch()
+            (QUEUE / "1.new").rename(QUEUE / "1")
+            job("mail", "receipt", "1").queued()
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+def work():
+    while True:
+        threading.Event().wait(0.4)
+        for file in QUEUE.glob("1"):
+            if "LOSES" in os.environ:
+                print("lost the queue", flush=True)
+                os._exit(5)
+            file.unlink()
+            with job("mail", "receipt", file.name).run():
+                threading.Event().wait(0.3)
+                urllib.request.urlopen(os.environ["SPUL_SERVICE_PRICING_URL"] + "/up").close()
+
+if "PORT" in os.environ:
+    http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Web).serve_forever()
+threading.Thread(target=work).start()
+"#;
+
+/// A repository whose shop queues jobs, and whose shop's table goes on with
+/// `shop`.
+fn queueing(shop: &str) -> tempfile::TempDir {
+    let dir = repo(BOTH, "");
+    let start = "start = [\"python3\", \"app.py\"]\nruntime = \"python\"";
+    let queue = format!(
+        "start = [\"python3\", \"queue_app.py\"]\nruntime = \"python\"\n\
+         workers = [[\"python3\", \"queue_app.py\"]]\n{shop}"
+    );
+    std::fs::write(dir.path().join("queue_app.py"), QUEUE).unwrap();
+    let toml = std::fs::read_to_string(dir.path().join("spul.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("spul.toml"),
+        toml.replacen(start, &queue, 1),
+    )
+    .unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_request_settles_once_the_job_it_queued_has_run_in_a_worker() {
+    let dir = queueing("");
+    let api = start(dir.path()).await.unwrap();
+    // A timer somewhere in the slice does not make the job look as if it
+    // waits for the clock.
+    api.send("pricing", "GET", "/remind").await;
+    api.send("shop", "GET", "/order").await;
+    let steps: Vec<_> = api.events(Stream::Service).into_iter().collect();
+    let steps = steps.iter().filter(|e| e.body["kind"] == "job");
+    let steps: Vec<_> = steps.map(|e| e.body["phase"].as_str().unwrap()).collect();
+    assert_eq!(steps, ["queued", "started", "finished"]);
+    let asked = json!({"stream": "service", "process": "service:pricing", "path": "/up", "phase": "answered"});
+    assert_eq!(api.once(asked).await["outcome"], "pass");
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_job_whose_worker_has_gone_is_not_waited_for() {
+    let dir = queueing("env = { LOSES = \"1\" }");
+    let api = start(dir.path()).await.unwrap();
+    let asked = std::time::Instant::now();
+    let params = json!({"service": "shop", "method": "GET", "path": "/order"});
+    let error = api.call(Method::HttpSend, params).await.unwrap_err();
+    assert_eq!(error.data.kind, ErrorKind::NotIdle);
+    for part in [
+        "worker 1 of service shop exited",
+        "lost the queue",
+        "receipt",
+    ] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+    assert!(asked.elapsed() < Duration::from_secs(20), "waited in vain");
+    assert_eq!(api.end().await.outcome, RunOutcome::Fail);
+}
+
 /// What pricing's worker does: tells the shop that it is up, then asks it
 /// something a second later on its own clock, or ends if it is told to.
 const WORKER: &str = r#"
