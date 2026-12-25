@@ -4,7 +4,8 @@
 // the daemon settles on a signal instead of a sleep. The page is idle when
 // nothing is pending: no fetch or XHR, no timer due, no frame requested, no
 // finite animation running, no image loading (unless lazy), no message on
-// its way between two ports of the page's own, no registered one-off work. Declared periodic work (setInterval, infinite animations,
+// its way between two ports of the page's own, no registered one-off work.
+// Declared periodic work (setInterval, infinite animations,
 // `register(work, true)`) never keeps it busy.
 //
 // Every committing input (pointerdown, keydown, wheel) is marked at once
@@ -31,10 +32,10 @@
 // its body is read. A wheel stays pending until the scroll it starts ends.
 //
 // Work re-armed from its own callback (a polling setTimeout, an animation
-// loop) counts as periodic, so it cannot keep the page busy forever. So
-// does a MessageChannel that never falls quiet, after TASK_HOPS messages.
-// Timers
-// further out than TIMER_HORIZON_MS are background work too.
+// loop) counts as periodic, so it cannot keep the page busy forever. So do
+// tasks that a page goes on posting itself on a MessageChannel, after
+// TASK_HOPS of them or TASK_CHECKS looks. Timers further out than
+// TIMER_HORIZON_MS are background work too.
 //
 // Under a virtual clock (src/clock.ts) the clock probe owns timers,
 // animation frames and animations: the page is busy with "timer" only while
@@ -315,23 +316,39 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
   doc.addEventListener?.("error", settled, { capture: true });
 }
 
-/** How many messages in a row a channel carries before it is background work. */
+/** How many tasks, each posted by the one before, are background work. */
 export const TASK_HOPS = 1000;
 
-/** How often a channel with messages on their way is looked at. */
-const TASK_CHECK_MS = 500;
+/** How often the messages on their way are looked at. */
+export const TASK_CHECK_MS = 500;
+
+/** How many looks tasks can go on for before they are background work. */
+export const TASK_CHECKS = 8;
+
+/** The messages posted on one port of a channel, for the other. */
+interface Posts {
+  onTheirWay: number;
+  /** Whether any has arrived since the last look, and the one before it. */
+  arrived: boolean;
+  overdue: boolean;
+  /** Whether what is posted arrives nowhere the probe can see. */
+  lost: boolean;
+}
 
 /**
  * A message on its way between the two ports of a MessageChannel is how a
  * page gives itself a task that is not a timer: React renders, and runs the
- * effects that fetch, in tasks it posts this way. The channel is busy from
- * the first message until one has arrived and its handler has posted no
- * other.
+ * effects that fetch, in tasks it posts this way. The page is busy with
+ * "task" from the first message until one has arrived and its handler has
+ * posted no other, on any channel.
  *
- * A port can also be sent to a worker or a frame, closed, or never started,
- * and its messages then arrive nowhere the probe can see. A channel that
- * delivers nothing between two looks is no longer tracked. `setTimeout` must
- * not be tracked work.
+ * Tasks that go on and on are background work, as a polling timer is: the
+ * page stops waiting for them until they have all fallen quiet.
+ *
+ * A port that nothing here listens to has been sent to a worker or a frame,
+ * or is not in use, and is not waited for. One sent away after it had a
+ * listener delivers nothing either: it is let go at the second look, until
+ * something does arrive. `setTimeout` must not be tracked work.
  */
 function trackTasks(
   win: IdleWindow,
@@ -345,65 +362,106 @@ function trackTasks(
   probe.MessageChannel = Native;
   const task = taskQueue(win);
 
-  const trackPosts = (from: MessagePort, to: MessagePort) => {
-    let tracked = true;
-    let onTheirWay = 0;
-    let inARow = 0;
-    let arrived = 0;
-    let end: (() => void) | undefined;
-    const finish = () => {
-      end?.();
-      end = undefined;
-      onTheirWay = 0;
-      inARow = 0;
-    };
-    let looking = false;
-    const look = (before: number, quiet: boolean) => {
-      looking = true;
-      setTimeout(() => {
-        looking = false;
-        if (!end) return;
-        const still = arrived === before;
+  const waiting = new Set<Posts>();
+  let end: (() => void) | undefined;
+  let background = false;
+  let hops = 0;
+  let checks = 0;
+  let arrivedSincePost = false;
+  let looking = false;
+
+  const letGo = () => {
+    end?.();
+    end = undefined;
+  };
+  const done = (posts: Posts) => {
+    posts.onTheirWay = 0;
+    if (!waiting.delete(posts) || waiting.size > 0) return;
+    letGo();
+    background = false;
+    hops = 0;
+    checks = 0;
+  };
+  const look = () => {
+    looking = true;
+    setTimeout(() => {
+      looking = false;
+      for (const posts of [...waiting]) {
         // Looked at twice: a page that was held up delivers in between.
-        if (still && quiet) {
-          tracked = false;
-          finish();
-        } else look(arrived, still);
-      }, TASK_CHECK_MS);
-    };
-    const post = from.postMessage;
-    from.postMessage = (...args: unknown[]) => {
-      (post as (...a: unknown[]) => void).apply(from, args);
-      if (!tracked) return;
-      onTheirWay++;
-      if (end) return;
-      end = tracker.begin("task");
-      if (!looking) look(arrived, false);
-    };
-    // Heard before the page's own handler, which runs in the same task.
-    to.addEventListener("message", () => {
-      if (!end) return;
-      onTheirWay--;
-      arrived++;
-      if (++inARow >= TASK_HOPS) {
-        tracked = false;
-        finish();
-      } else if (onTheirWay === 0) {
-        task(() => {
-          if (onTheirWay === 0) finish();
-        });
+        if (posts.overdue && !posts.arrived) {
+          posts.lost = true;
+          done(posts);
+        }
+        posts.overdue = !posts.arrived;
+        posts.arrived = false;
       }
+      if (waiting.size === 0) return;
+      if (++checks >= TASK_CHECKS) background = true;
+      if (background) letGo();
+      look();
+    }, TASK_CHECK_MS);
+  };
+  const posted = (posts: Posts) => {
+    posts.onTheirWay++;
+    if (!waiting.has(posts)) {
+      waiting.add(posts);
+      posts.arrived = posts.overdue = false;
+    }
+    if (arrivedSincePost && ++hops >= TASK_HOPS) background = true;
+    arrivedSincePost = false;
+    if (background) letGo();
+    else end ??= tracker.begin("task");
+    if (!looking) look();
+  };
+  const arrived = (posts: Posts) => {
+    posts.lost = false;
+    if (!waiting.has(posts)) return;
+    posts.arrived = arrivedSincePost = true;
+    // Never below none: what a restored page still delivers is not counted.
+    if (--posts.onTheirWay > 0) return;
+    posts.onTheirWay = 0;
+    task(() => {
+      if (posts.onTheirWay === 0) done(posts);
     });
-    // Firefox drops what is on its way when it puts a page aside.
-    win.addEventListener("pageshow", (e) => {
-      if ((e as PageTransitionEvent | undefined)?.persisted) finish();
-    });
+  };
+
+  // Firefox drops what is on its way when it puts a page aside.
+  win.addEventListener("pageshow", (e) => {
+    if ((e as PageTransitionEvent | undefined)?.persisted) [...waiting].forEach(done);
+  });
+
+  /** Replaces a method of one port, out of sight. */
+  const replace = (port: MessagePort, name: "postMessage" | "start" | "close", then: () => void) => {
+    const native = port[name] as (...args: unknown[]) => void;
+    const value = {
+      [name](...args: unknown[]) {
+        native.apply(port, args);
+        then();
+      },
+    }[name];
+    Object.defineProperty(port, name, { value, configurable: true, writable: true });
   };
   win.MessageChannel = new Proxy(Native, {
     construct(target, args, newTarget) {
       const channel = Reflect.construct(target, args, newTarget) as MessageChannel;
-      trackPosts(channel.port1, channel.port2);
-      trackPosts(channel.port2, channel.port1);
+      const { port1, port2 } = channel;
+      let closed = false;
+      for (const [from, to] of [[port1, port2], [port2, port1]] as const) {
+        const posts: Posts = { onTheirWay: 0, arrived: false, overdue: false, lost: false };
+        let started = false;
+        replace(from, "postMessage", () => {
+          if (!closed && !posts.lost && (started || to.onmessage)) posted(posts);
+        });
+        replace(to, "start", () => (started = true));
+        for (const port of [from, to]) {
+          replace(port, "close", () => {
+            closed = true;
+            done(posts);
+          });
+        }
+        // Heard before the page's own handler, which runs in the same task.
+        to.addEventListener("message", () => arrived(posts));
+      }
       return channel;
     },
   });
