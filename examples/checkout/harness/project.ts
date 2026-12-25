@@ -257,7 +257,7 @@ export function link(from: string, to: string): void {
 
 /** This repository's spul.toml, less its comments and what is about the
  * parts left out. */
-function config(text: string): string {
+export function config(text: string): string {
   const tables = text.replace(/^#.*\n/gm, "").split(/^(?=\[)/m);
   let skipping = false;
   const kept = tables.filter((table) => {
