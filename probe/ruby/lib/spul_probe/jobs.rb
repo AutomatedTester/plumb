@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "trace"
+require_relative "work"
 
 module SpulProbe
   # The jobs this process has queued and runs. A job is work from when it is
@@ -17,7 +18,23 @@ module SpulProbe
       @running = Hash.new(0)
     end
 
-    def queued(job)
+    def queued(job) = Work.uninterrupted { note_queued(job) }
+
+    # Runs the job, in the trace it was queued in.
+    def run(job)
+      finish = trace = error = nil
+      Work.uninterrupted { finish, trace = started(job) }
+      Trace.in(trace) { yield }
+    rescue Exception => e # rubocop:disable Lint/RescueException -- raised again
+      error = e
+      raise
+    ensure
+      Work.uninterrupted { ended(job, error, trace, finish) } if finish
+    end
+
+    private
+
+    def note_queued(job)
       trace = Trace.current
       # A worker may have claimed it before the application said so.
       unless @lock.synchronize { @running.key?(job.key) }
@@ -28,7 +45,8 @@ module SpulProbe
       record(job, "queued", trace)
     end
 
-    def run(job)
+    # Returns what ends the job's work, and the trace it runs in.
+    def started(job)
       waiting = @lock.synchronize do
         @running[job.key] += 1
         @waiting.delete(job.key)
@@ -39,18 +57,19 @@ module SpulProbe
       finish = add(job, trace)
       waiting&.first&.call
       record(job, "started", trace)
-      result = Trace.in(trace) { yield }
-      record(job, "finished", trace)
-      result
-    rescue Exception => e # rubocop:disable Lint/RescueException -- raised again
-      record(job, "failed", trace, error: e.message.to_s.empty? ? e.class.name : e.message)
-      raise
-    ensure
-      @lock.synchronize { @running.delete(job.key) if (@running[job.key] -= 1) < 1 }
-      finish&.call
+      [finish, trace]
     end
 
-    private
+    def ended(job, error, trace, finish)
+      if error
+        record(job, "failed", trace, error: error.message.to_s.empty? ? error.class.name : error.message.to_s)
+      else
+        record(job, "finished", trace)
+      end
+    ensure
+      @lock.synchronize { @running.delete(job.key) if (@running[job.key] -= 1) < 1 }
+      finish.call
+    end
 
     def add(job, trace, **rest)
       @probe.work.add("job", job.key.join(" "), detail: job.kind, trace_id: trace&.trace_id, **rest)

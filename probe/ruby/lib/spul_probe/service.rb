@@ -122,6 +122,7 @@ module SpulProbe
           SeededRandom.install(probe.seed, probe.service)
         end
         Http.install
+        Trace.install
         Process.singleton_class.prepend(Fork)
       end
     end
