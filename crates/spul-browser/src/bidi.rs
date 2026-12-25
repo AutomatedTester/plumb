@@ -117,7 +117,7 @@ impl Pending {
 /// A call cancelled either way cleans up after itself.
 #[derive(Debug)]
 pub struct BidiClient {
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<Pending>>,
     outgoing: mpsc::UnboundedSender<Message>,
     events: broadcast::Sender<BidiEvent>,
@@ -220,7 +220,7 @@ impl BidiClient {
         };
 
         Ok(Self {
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             pending,
             outgoing,
             events,
@@ -301,6 +301,29 @@ impl BidiClient {
         let text = json!({"id": id, "method": method, "params": params}).to_string();
         let _ = self.outgoing.send(Message::Text(text.into()));
         rx
+    }
+
+    /// Sends a command for every event from now on that `answer` gives one
+    /// for, for as long as the connection is open. Nobody waits for replies.
+    pub(crate) fn answer_events(
+        &self,
+        answer: impl Fn(&BidiEvent) -> Option<(&'static str, Value)> + Send + Sync + 'static,
+    ) {
+        let next_id = Arc::clone(&self.next_id);
+        // Weak: the connection ends when the client's own sender goes.
+        let outgoing = self.outgoing.downgrade();
+        let mut events = self.events_where(move |event| {
+            answer(event).is_some_and(|(method, params)| {
+                if let Some(outgoing) = outgoing.upgrade() {
+                    let id = next_id.fetch_add(1, Ordering::Relaxed);
+                    let text = json!({"id": id, "method": method, "params": params}).to_string();
+                    let _ = outgoing.send(Message::Text(text.into()));
+                }
+                false
+            })
+        });
+        // Nothing comes, but the queue has to be there.
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
     }
 
     /// Resolves once the connection has closed, for whatever reason.

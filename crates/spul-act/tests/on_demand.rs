@@ -8,6 +8,7 @@
 //! is in CI.
 
 use std::{
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -15,12 +16,12 @@ use std::{
 use serde_json::{json, Value};
 use spul_act::{settle, SettleFrom};
 use spul_browser::{
-    browser::{Browser, LaunchOptions},
+    browser::{Browser, BrowserKind, LaunchOptions},
     BrowserSession,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     time::timeout,
 };
 
@@ -70,7 +71,9 @@ impl Site {
                     let body = files.iter().find(|(at, _)| *at == path).map(|(_, b)| *b);
                     let body = body.filter(|_| !(first && path.starts_with("/flaky")));
                     let body = body.or((path == "/log.js").then_some("window.log = [];"));
-                    let status = if body.is_some() {
+                    let status = if path == "/private" {
+                        "401 Unauthorized\r\nwww-authenticate: Basic realm=\"shop\""
+                    } else if body.is_some() {
                         "200 OK"
                     } else {
                         "404 Not Found"
@@ -105,7 +108,12 @@ impl Site {
 /// A browser with the idle probe in every document, as the daemon's preload
 /// installs it.
 async fn launch() -> Option<Browser> {
-    let options = match LaunchOptions::try_from_env() {
+    launch_with(&[]).await
+}
+
+/// The same, with more arguments for the browser.
+async fn launch_with(args: &[String]) -> Option<Browser> {
+    let mut options = match LaunchOptions::try_from_env() {
         Ok(options) => options,
         Err(missing) => {
             assert!(
@@ -116,6 +124,7 @@ async fn launch() -> Option<Browser> {
             return None;
         }
     };
+    options.args.extend_from_slice(args);
     let browser = within(Browser::launch(&options)).await.unwrap();
     let probe =
         format!("(send) => {{\n{IDLE_PROBE}\n__spulIdle.startIdle(window, send, () => 1);\n}}");
@@ -163,6 +172,44 @@ async fn read(browser: &Browser, expression: &str) -> String {
         Value::String(text) => text.clone(),
         _ => panic!("{expression}: {result}"),
     }
+}
+
+/// A SOCKS 5 proxy that takes this long to connect, as a server far away
+/// does. Gives its port.
+async fn far_away(delay: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connect = move |mut client: TcpStream| async move {
+        let mut buf = [0u8; 256];
+        // How to sign in: not at all.
+        client.read_exact(&mut buf[..2]).await?;
+        let ways = usize::from(buf[1]);
+        client.read_exact(&mut buf[..ways]).await?;
+        client.write_all(&[5, 0]).await?;
+        // Where to: Chrome gives every host as text.
+        client.read_exact(&mut buf[..5]).await?;
+        let host = usize::from(buf[4]);
+        client.read_exact(&mut buf[..host + 2]).await?;
+        let port = u16::from_be_bytes([buf[host], buf[host + 1]]);
+        // The browser's own errands go nowhere.
+        let Some(ip) = std::str::from_utf8(&buf[..host])
+            .ok()
+            .and_then(|host| host.parse::<Ipv4Addr>().ok())
+        else {
+            return Ok(());
+        };
+        tokio::time::sleep(delay).await;
+        let mut server = TcpStream::connect((ip, port)).await?;
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+        std::io::Result::Ok(())
+    };
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(connect(client));
+        }
+    });
+    port
 }
 
 /// Opens a page with a button, presses it, and gives what `log`, an array
@@ -761,6 +808,61 @@ async fn an_import_in_a_frame_is_waited_for() {
         return;
     };
     assert_eq!(log, "page,shown");
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn an_import_is_waited_for_while_the_browser_connects() {
+    // Firefox takes no proxy as an argument.
+    let chrome = |o: LaunchOptions| o.browser == BrowserKind::Chrome;
+    if !LaunchOptions::try_from_env().is_ok_and(chrome) {
+        eprintln!("skipped: only Chrome can be given the proxy this needs");
+        return;
+    }
+    let port = far_away(Duration::from_millis(100)).await;
+    let proxy = [
+        format!("--proxy-server=socks5://127.0.0.1:{port}"),
+        "--proxy-bypass-list=<-loopback>".to_owned(),
+    ];
+    let browser = launch_with(&proxy).await.expect("Chrome is there");
+    let site = Site::serve(
+        "",
+        &[
+            ("/", page!("<script type=module src=/app.js></script>")),
+            (
+                "/app.js",
+                "go.onclick = () => import('/page.js').then(() => log.push('shown'));",
+            ),
+            ("/page.js", "import '/shared.js'; log.push('page');"),
+            ("/shared.js", "log.push('shared');"),
+        ],
+    )
+    .await;
+    open(&browser, &site).await;
+    press(&browser).await;
+    assert_eq!(read(&browser, "log").await, "shared,page,shown");
+    close(browser).await;
+}
+
+#[tokio::test]
+async fn a_server_that_asks_who_it_is_is_not_answered() {
+    // Nobody sees the box to sign in with, so it must not stay open.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[(
+            "/",
+            page!(
+                "<script>go.onclick = async () => {\
+                   log.push((await fetch('/private')).status);\
+                 };</script>"
+            ),
+        )],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!((&*log, site.asked("/private")), ("401", 1));
     close(browser).await;
 }
 
