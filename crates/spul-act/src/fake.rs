@@ -132,6 +132,8 @@ pub struct FakeClock {
     pub now_ms: f64,
     /// When each pending timer is due.
     pub due: Vec<f64>,
+    /// Those of them that are soon.
+    pub soon: Vec<f64>,
     /// Work the timers start, pending before the page goes idle.
     pub after_advance: Option<Vec<String>>,
     /// Sent before the mark, as a page may between two calls.
@@ -155,6 +157,18 @@ impl FakeClock {
 }
 
 impl PageState {
+    /// The idle the probe reports now.
+    fn idle(&self) -> ProbeMessage {
+        let soon = self.clock.iter().flat_map(|c| {
+            let waiting = c.soon.iter().filter(|due| **due > c.now_ms);
+            waiting.copied()
+        });
+        ProbeMessage::Idle {
+            version: self.version,
+            soon_due_ms: soon.reduce(f64::min),
+        }
+    }
+
     /// Replaces the tree and bumps the version, as a re-render would.
     pub fn rerender(&mut self, root: Node) {
         self.root = root;
@@ -262,7 +276,6 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
     if !kind.starts_with("clock.") {
         return None;
     }
-    let version = s.version;
     let stuck = s.stuck.clone();
     let Some(clock) = s.clock.as_mut() else {
         return Some(Err(ToolError::Internal(
@@ -291,13 +304,23 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
     }
     s.messages.push_back(ProbeMessage::Busy {
         reasons: vec![spul_protocol::protocol::BUSY_CLOCK.into()],
+        soon_due_ms: None,
     });
     if let Some(reasons) = after {
-        s.messages.push_back(ProbeMessage::Busy { reasons });
+        s.messages.push_back(ProbeMessage::Busy {
+            reasons,
+            soon_due_ms: None,
+        });
     }
     match stuck {
-        Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
-        None => s.messages.push_back(ProbeMessage::Idle { version }),
+        Some(reasons) => s.messages.push_back(ProbeMessage::Busy {
+            reasons,
+            soon_due_ms: None,
+        }),
+        None => {
+            let idle = s.idle();
+            s.messages.push_back(idle);
+        }
     }
     Some(Ok(reply))
 }
@@ -354,15 +377,22 @@ impl BrowserSession for FakePage {
         }
         s.messages.push_back(ProbeMessage::Busy {
             reasons: vec!["input".into()],
+            soon_due_ms: None,
         });
         if let Some(reasons) = s.after_mark.take() {
-            s.messages.push_back(ProbeMessage::Busy { reasons });
+            s.messages.push_back(ProbeMessage::Busy {
+                reasons,
+                soon_due_ms: None,
+            });
         }
         match s.stuck.clone() {
-            Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
+            Some(reasons) => s.messages.push_back(ProbeMessage::Busy {
+                reasons,
+                soon_due_ms: None,
+            }),
             None => {
-                let version = s.version;
-                s.messages.push_back(ProbeMessage::Idle { version });
+                let idle = s.idle();
+                s.messages.push_back(idle);
             }
         }
         Ok(Value::Null)
@@ -404,24 +434,28 @@ impl BrowserSession for FakePage {
         for i in 0..marks {
             s.messages.push_back(ProbeMessage::Busy {
                 reasons: vec!["input".into()],
+                soon_due_ms: None,
             });
             if std::mem::take(&mut s.navigates) {
                 s.messages.extend([
                     ProbeMessage::Busy {
                         reasons: vec!["navigation".into()],
+                        soon_due_ms: None,
                     },
                     ProbeMessage::Busy {
                         reasons: vec!["load".into()],
+                        soon_due_ms: None,
                     },
                 ]);
             }
             match s.stuck.clone() {
-                Some(reasons) if i + 1 == marks => {
-                    s.messages.push_back(ProbeMessage::Busy { reasons })
-                }
+                Some(reasons) if i + 1 == marks => s.messages.push_back(ProbeMessage::Busy {
+                    reasons,
+                    soon_due_ms: None,
+                }),
                 _ => {
-                    let version = s.version;
-                    s.messages.push_back(ProbeMessage::Idle { version });
+                    let idle = s.idle();
+                    s.messages.push_back(idle);
                 }
             }
         }

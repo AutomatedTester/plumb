@@ -22,12 +22,17 @@ var __spulIdle = (() => {
   // src/idle.ts
   var idle_exports = {};
   __export(idle_exports, {
+    AWAIT_FRAMES: () => AWAIT_FRAMES,
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     MOVING_MS: () => MOVING_MS,
+    RUN_FRAMES: () => RUN_FRAMES,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
+    TASK_CHECKS: () => TASK_CHECKS,
+    TASK_CHECK_MS: () => TASK_CHECK_MS,
+    TASK_HOPS: () => TASK_HOPS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
@@ -37,6 +42,153 @@ var __spulIdle = (() => {
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
+
+  // src/hydration.ts
+  var HYDRATION = "hydration";
+  var STALLED_FRAMES = 60;
+  var field = (of, ...names) => names.reduce((at, name) => at?.[name], of);
+  function places(win) {
+    const doc = win.document;
+    const body = doc.body ? [doc.body, ...Array.from(doc.body.children)] : [];
+    return [doc, ...body, ...Array.from(doc.querySelectorAll("astro-island"))];
+  }
+  var BOUNDARIES = [13, 31];
+  function dehydrated(root) {
+    let count = 0;
+    let at = root;
+    while (at) {
+      if (BOUNDARIES.includes(at.tag) && at.memoizedState?.dehydrated) count++;
+      if (at.child) {
+        at = at.child;
+        continue;
+      }
+      while (at && at !== root && !at.sibling) at = at.return;
+      at = at === root ? null : at?.sibling ?? null;
+    }
+    return count;
+  }
+  var REACT = {
+    name: "React",
+    state(win) {
+      let parts;
+      for (const place of places(win)) {
+        if ("_reactRootContainer" in place) parts ??= 0;
+        const key = Object.keys(place).find((key2) => key2.startsWith("__reactContainer$"));
+        const root = field(place, key ?? "", "stateNode", "current");
+        if (!root || "_reactRootContainer" in place) continue;
+        const whole = root.memoizedState?.isDehydrated;
+        if (typeof whole !== "boolean") return { unknown: "a version of React it does not know" };
+        parts = (parts ?? 0) + (whole ? 1 : dehydrated(root));
+      }
+      if (parts !== void 0) return parts;
+      const marks = ["__next_f", "__reactRouterContext", "__remixContext"];
+      const marked = marks.some((mark) => win[mark]) || win.document.getElementById("__NEXT_DATA__");
+      return marked ? "marked" : void 0;
+    }
+  };
+  var NUXT = {
+    name: "Nuxt",
+    state(win) {
+      const data = win.document.getElementById("__NUXT_DATA__");
+      if (data?.dataset["ssr"] !== "true") return void 0;
+      const app = places(win).map((place) => field(place, "__vue_app__")).find(Boolean);
+      if (!app) return "marked";
+      const hydrating = field(app, "$nuxt", "isHydrating");
+      if (typeof hydrating !== "boolean") return { unknown: "a version of Nuxt it does not know" };
+      return hydrating ? 1 : 0;
+    }
+  };
+  var SVELTEKIT = {
+    name: "SvelteKit",
+    state(win) {
+      const started = Object.keys(win).some((key) => key.startsWith("__sveltekit_"));
+      if (!started) return void 0;
+      return win.history.scrollRestoration === "manual" ? 0 : "marked";
+    }
+  };
+  var islands = (win) => Array.from(win.document.querySelectorAll("astro-island[ssr]")).map((island) => {
+    const when = island.getAttribute("client");
+    let value;
+    try {
+      value = field(JSON.parse(island.getAttribute("opts") ?? ""), "value");
+    } catch {
+    }
+    const seen = Array.from(island.children).some((part) => {
+      const { top, left, bottom, right } = part.getBoundingClientRect();
+      return bottom > 0 && right > 0 && top < win.innerHeight && left < win.innerWidth;
+    });
+    const now = when === "load" || when === "idle" || when === "only" || when === "visible" && seen || when === "media" && win.matchMedia(String(value)).matches;
+    const why = typeof value === "string" ? `client:${when}="${value}"` : `client:${when}`;
+    return { now, late: !now && when !== "visible", why };
+  });
+  var ASTRO = {
+    name: "Astro",
+    state(win) {
+      if (!win.document.querySelector("astro-island")) return void 0;
+      return islands(win).filter((island) => island.now).length;
+    },
+    late: (win) => islands(win).flatMap((island) => island.late ? [island.why] : [])
+  };
+  var ANGULAR = {
+    name: "Angular",
+    state(win) {
+      const roots = Array.from(win.document.querySelectorAll("[ng-server-context]"));
+      if (roots.length === 0) return void 0;
+      const dead = roots.filter((root) => root.hasAttribute("ngh") || !("__ngContext__" in root));
+      return dead.length > 0 ? "marked" : 0;
+    }
+  };
+  var SOLID = {
+    name: "Solid",
+    state: (win) => win["_$HY"] ? { unknown: "Solid leaves nothing that says so" } : void 0
+  };
+  var FRAMEWORKS = [REACT, NUXT, SVELTEKIT, ASTRO, ANGULAR, SOLID];
+  function trackHydration(target, watch) {
+    const win = target;
+    let waiting;
+    let left = FRAMEWORKS;
+    let last = "";
+    let still = 0;
+    const look = () => {
+      waiting = true;
+      const states = left.map((framework) => ({ framework, state: framework.state(win) }));
+      const unknown = states.filter(({ state }) => typeof state === "object");
+      for (const { framework, state } of unknown) {
+        watch.unknown(framework.name.toLowerCase(), state.unknown);
+      }
+      const open = states.filter(
+        ({ state }) => state === "marked" || typeof state === "number" && state > 0
+      );
+      for (const { framework } of states.filter((one) => !open.includes(one))) {
+        for (const why of framework.late?.(win) ?? []) {
+          watch.warn(
+            `${framework.name} hydrates a part of the page later (${why}): a tap there does nothing until then`
+          );
+        }
+      }
+      left = open.map(({ framework }) => framework);
+      const now = JSON.stringify(open.map(({ state }) => state));
+      still = now === last && !watch.pending((reason) => reason !== HYDRATION) ? still + 1 : 0;
+      last = now;
+      if (still >= STALLED_FRAMES) {
+        for (const { framework, state } of open) {
+          watch.warn(
+            state === "marked" ? `${framework.name} has not started in a page its server rendered: its controls may be dead` : `${framework.name} has yet to hydrate ${String(state)} part${state === 1 ? "" : "s"} of the page and nothing is left to wait for: controls there may be dead`
+          );
+        }
+        left = [];
+      }
+      waiting = left.length > 0;
+      if (waiting) watch.later(look);
+      else watch.recheck();
+    };
+    watch.addCheck(() => {
+      if (waiting === void 0 && win.document?.readyState === "complete") {
+        look();
+      }
+      return waiting ? [HYDRATION] : [];
+    });
+  }
 
   // src/probe.ts
   function probeGlobal(win) {
@@ -51,7 +203,8 @@ var __spulIdle = (() => {
     };
   }
   function taskQueue(win) {
-    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const { __spulProbe: probe } = win;
+    const Channel = probe?.MessageChannel ?? win.MessageChannel ?? globalThis.MessageChannel;
     const channel = new Channel();
     const queue = [];
     channel.port1.onmessage = () => queue.shift()?.();
@@ -73,6 +226,7 @@ var __spulIdle = (() => {
     return probeGlobal(win).clock ??= {
       virtual: false,
       reasons: () => [],
+      soonDue: () => void 0,
       changed: () => {
       },
       mark: () => {
@@ -85,6 +239,7 @@ var __spulIdle = (() => {
   // src/idle.ts
   var INPUT = "input";
   var LOAD = "load";
+  var ONLY_LOADING = JSON.stringify([LOAD]);
   var TIMER_HORIZON_MS = 5e3;
   var IdleTracker = class {
     #send;
@@ -92,6 +247,7 @@ var __spulIdle = (() => {
     #defer;
     #work = /* @__PURE__ */ new Map();
     #checks = [];
+    #soon = [];
     #nextId = 1;
     #scheduled = false;
     /** Where the page has set off for, and what ends each wait. */
@@ -112,6 +268,10 @@ var __spulIdle = (() => {
     /** Whether nothing is pending right now. */
     get idle() {
       return this.#reasons().length === 0;
+    }
+    /** Whether any pending work's reason is one of these. */
+    pending(which) {
+      return this.#reasons().some(which);
     }
     /** Marks work as pending. Call the returned function when it ends. */
     begin(reason) {
@@ -165,6 +325,10 @@ var __spulIdle = (() => {
         this.#leaving.delete(leaving);
       }
     }
+    /** Says something that is no state of the page's. */
+    say(message) {
+      this.#send(message);
+    }
     /** App-declared work. Periodic work is ignored. */
     register(work, periodic) {
       return periodic ? () => {
@@ -173,6 +337,10 @@ var __spulIdle = (() => {
     /** Adds a source of reasons that is polled on every check. */
     addCheck(check) {
       this.#checks.push(check);
+    }
+    /** Adds a source of when a soon timer falls due, read on every check. */
+    addSoon(due) {
+      this.#soon.push(due);
     }
     /** Re-checks soon, for sources that cannot say when they change. */
     recheck() {
@@ -200,11 +368,14 @@ var __spulIdle = (() => {
     }
     #evaluate() {
       const reasons = this.#reasons();
-      const key = reasons.length > 0 ? JSON.stringify(reasons) : "idle";
+      const state = reasons.length > 0 ? JSON.stringify(reasons) : "idle";
+      const due = state === ONLY_LOADING ? Infinity : Math.min(...this.#soon.map((s) => s() ?? Infinity));
+      const soon = due === Infinity ? {} : { soon_due_ms: due };
+      const key = due === Infinity ? state : `${state} ${due}`;
       if (key === this.#last) return;
       this.#last = key;
       this.#send(
-        reasons.length > 0 ? { type: "busy", reasons } : { type: "idle", version: this.#version() }
+        reasons.length > 0 ? { type: "busy", reasons, ...soon } : { type: "idle", version: this.#version(), ...soon }
       );
     }
   };
@@ -246,6 +417,237 @@ var __spulIdle = (() => {
     doc.addEventListener?.("load", settled, { capture: true });
     doc.addEventListener?.("error", settled, { capture: true });
   }
+  var TASK_HOPS = 1e3;
+  var TASK_CHECK_MS = 500;
+  var TASK_CHECKS = 8;
+  function trackTasks(win, tracker, setTimeout) {
+    const Native = win.MessageChannel;
+    if (!Native) return;
+    const probe = probeGlobal(win);
+    if (probe.MessageChannel) return;
+    probe.MessageChannel = Native;
+    const task = taskQueue(win);
+    const waiting = /* @__PURE__ */ new Set();
+    let end;
+    let background = false;
+    let hops = 0;
+    let checks = 0;
+    let arrivedSincePost = false;
+    let looking = false;
+    const letGo = () => {
+      end?.();
+      end = void 0;
+    };
+    const done = (posts) => {
+      posts.onTheirWay = 0;
+      if (!waiting.delete(posts) || waiting.size > 0) return;
+      letGo();
+      background = false;
+      hops = 0;
+      checks = 0;
+    };
+    const look = () => {
+      looking = true;
+      setTimeout(() => {
+        looking = false;
+        for (const posts of [...waiting]) {
+          if (posts.overdue && !posts.arrived) {
+            posts.lost = true;
+            done(posts);
+          }
+          posts.overdue = !posts.arrived;
+          posts.arrived = false;
+        }
+        if (waiting.size === 0) return;
+        if (++checks >= TASK_CHECKS) background = true;
+        if (background) letGo();
+        look();
+      }, TASK_CHECK_MS);
+    };
+    const posted = (posts) => {
+      posts.onTheirWay++;
+      if (!waiting.has(posts)) {
+        waiting.add(posts);
+        posts.arrived = posts.overdue = false;
+      }
+      if (arrivedSincePost && ++hops >= TASK_HOPS) background = true;
+      arrivedSincePost = false;
+      if (background) letGo();
+      else end ??= tracker.begin("task");
+      if (!looking) look();
+    };
+    const arrived = (posts) => {
+      posts.lost = false;
+      if (!waiting.has(posts)) return;
+      posts.arrived = arrivedSincePost = true;
+      if (--posts.onTheirWay > 0) return;
+      posts.onTheirWay = 0;
+      task(() => {
+        if (posts.onTheirWay === 0) done(posts);
+      });
+    };
+    win.addEventListener("pageshow", (e) => {
+      if (e?.persisted) [...waiting].forEach(done);
+    });
+    const replace = (port, name, then) => {
+      const native = port[name];
+      const value = {
+        [name](...args) {
+          native.apply(port, args);
+          then();
+        }
+      }[name];
+      Object.defineProperty(port, name, { value, configurable: true, writable: true });
+    };
+    win.MessageChannel = new Proxy(Native, {
+      construct(target, args, newTarget) {
+        const channel = Reflect.construct(target, args, newTarget);
+        const { port1, port2 } = channel;
+        let closed = false;
+        for (const [from, to] of [[port1, port2], [port2, port1]]) {
+          const posts = { onTheirWay: 0, arrived: false, overdue: false, lost: false };
+          let started = false;
+          replace(from, "postMessage", () => {
+            if (!closed && !posts.lost && (started || to.onmessage)) posted(posts);
+          });
+          replace(to, "start", () => started = true);
+          for (const port of [from, to]) {
+            replace(port, "close", () => {
+              closed = true;
+              done(posts);
+            });
+          }
+          to.addEventListener("message", () => arrived(posts));
+        }
+        return channel;
+      }
+    });
+  }
+  var RUN_FRAMES = 2;
+  var AWAIT_FRAMES = 30;
+  var IMPORT = "import ";
+  function trackCode(win, tracker, later, load) {
+    const doc = win.document;
+    const asked = /* @__PURE__ */ new Set();
+    const again = /* @__PURE__ */ new Set();
+    const named = /* @__PURE__ */ new Set();
+    let inline = false;
+    const ran = /* @__PURE__ */ new WeakSet();
+    const bare = (url) => typeof url === "string" ? url.split("#", 1)[0] : void 0;
+    const elements = (names, url) => {
+      const all = doc?.querySelectorAll?.(names) ?? [];
+      return Array.from(all).filter((e) => bare(e.src ?? e.href) === url);
+    };
+    const isNaming = (e) => e.localName === "script" || e.localName === "link";
+    const name = (element) => {
+      const url = bare(element.src ?? element.href);
+      if (url) named.add(url);
+    };
+    const isOver = (code) => {
+      if (asked.delete(code)) code.end();
+      if (asked.size === 0) inline = false;
+    };
+    const isMapped = (url) => Array.from(doc?.querySelectorAll?.("script[type=importmap]") ?? []).some((map) => {
+      try {
+        const { imports, scopes } = JSON.parse(map.textContent ?? "");
+        const maps = [imports, ...Object.values(scopes ?? {})];
+        const names = maps.flatMap((names2) => Object.keys(names2 ?? {}));
+        return names.some((name2) => {
+          if (!/^(\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name2)) return false;
+          const from = new URL(name2, doc?.baseURI).href;
+          return from === url || from.endsWith("/") && url.startsWith(from);
+        });
+      } catch {
+        return false;
+      }
+    });
+    const after = (frames, then) => {
+      if (frames === 0) then();
+      else later(() => after(frames - 1, then));
+    };
+    const other = (reason) => !reason.startsWith(IMPORT) && reason !== HYDRATION;
+    const letGo = (code, frames) => {
+      let quiet = 0;
+      const look = () => {
+        if (!asked.has(code)) return;
+        const coming = [...asked].some((one) => !one.there);
+        quiet = coming || tracker.pending(other) ? 0 : quiet + 1;
+        if (quiet >= frames) isOver(code);
+        else later(look);
+      };
+      later(look);
+    };
+    const finish = (code) => {
+      if (code.finishing) return;
+      code.finishing = true;
+      const { url } = code;
+      const file = bare(url);
+      if (elements("script", file).some((script) => !ran.has(script))) {
+        letGo(code, AWAIT_FRAMES);
+        return;
+      }
+      elements("script, link", file).forEach(name);
+      const mayRun = code.called && !named.has(file) && !isMapped(url);
+      if (!mayRun || code.broken || again.has(url)) {
+        letGo(code, RUN_FRAMES);
+        return;
+      }
+      again.add(url);
+      const over = () => isOver(code);
+      load(url).then(over, over);
+      letGo(code, AWAIT_FRAMES);
+    };
+    let settling = false;
+    const settle = () => {
+      if (settling) return;
+      settling = true;
+      after(RUN_FRAMES, () => {
+        settling = false;
+        const all = [...asked];
+        if (all.some((code) => !code.there)) return;
+        for (const code of all) finish(code);
+      });
+    };
+    const heard = (e) => {
+      const script = e?.target;
+      if (!script || !isNaming(script)) return;
+      name(script);
+      if (script.localName !== "script") return;
+      ran.add(script);
+      for (const code of asked) if (code.there && bare(code.url) === bare(script.src)) isOver(code);
+    };
+    doc?.addEventListener?.("load", heard, { capture: true });
+    doc?.addEventListener?.("error", heard, { capture: true });
+    if (doc && win.MutationObserver) {
+      const observer = new win.MutationObserver((changes) => {
+        for (const { addedNodes } of changes) {
+          for (const node of Array.from(addedNodes)) {
+            if (!isNaming(node)) continue;
+            name(node);
+            if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
+          }
+        }
+      });
+      observer.observe(doc, { childList: true, subtree: true });
+    }
+    return {
+      started(url, called) {
+        called &&= !(inline && isGecko(win));
+        const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
+        asked.add({ url, called, there: false, broken: false, finishing: false, end });
+        tracker.flush();
+      },
+      ended(url, loaded) {
+        const code = [...asked].find((one) => !one.there && one.url === url);
+        if (!code) return;
+        if (!loaded) for (const other2 of asked) other2.broken = true;
+        code.there = true;
+        const element = elements("script", bare(url));
+        if (element.length > 0 && element.every((script) => ran.has(script))) isOver(code);
+        settle();
+      }
+    };
+  }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
   var MOVING_MS = 1e3;
@@ -262,14 +664,17 @@ var __spulIdle = (() => {
   }
   function frameState(data) {
     if (typeof data !== "object" || data === null) return void 0;
-    const reasons = data["spulFrame"];
-    return Array.isArray(reasons) && reasons.every((r) => typeof r === "string") ? reasons : void 0;
+    const { spulFrame: reasons, soon_due_ms: due } = data;
+    if (!Array.isArray(reasons) || !reasons.every((r) => typeof r === "string")) return void 0;
+    return { reasons, due: typeof due === "number" ? due : void 0 };
   }
   function frameSender(top) {
     return (m) => {
+      if (m.type !== "busy" && m.type !== "idle") return;
       const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
+      const soon = m.soon_due_ms === void 0 ? {} : { soon_due_ms: m.soon_due_ms };
       top.postMessage(
-        mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
+        mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [], ...soon },
         "*"
       );
     };
@@ -278,12 +683,16 @@ var __spulIdle = (() => {
     const frames = /* @__PURE__ */ new Map();
     tracker.addCheck(() => {
       const reasons = [];
-      for (const [frame, pending] of frames) {
+      for (const [frame, state] of frames) {
         if (frame.closed) frames.delete(frame);
-        else reasons.push(...pending.map((r) => `frame ${r}`));
+        else reasons.push(...state.reasons.map((r) => `frame ${r}`));
       }
       if (reasons.length > 0) later(() => tracker.recheck());
       return reasons;
+    });
+    tracker.addSoon(() => {
+      const due = [...frames.values()].flatMap((state) => state.due ?? []);
+      return due.length > 0 ? Math.min(...due) : void 0;
     });
     win.addEventListener(
       "message",
@@ -293,7 +702,7 @@ var __spulIdle = (() => {
         const fromFrame = typeof source === "object" && source !== null && source !== win;
         if (isForwardedInput(event?.data)) {
           event?.stopImmediatePropagation?.();
-          if (fromFrame) frames.set(source, [INPUT]);
+          if (fromFrame) frames.set(source, { reasons: [INPUT] });
           tracker.input();
           return;
         }
@@ -301,9 +710,13 @@ var __spulIdle = (() => {
         if (state === void 0) return;
         event?.stopImmediatePropagation?.();
         if (!fromFrame) return;
-        if (state.length > 0) frames.set(source, state);
-        else frames.delete(source);
-        tracker.recheck();
+        if (state.reasons.length === 0 && state.due === void 0) {
+          frames.delete(source);
+          tracker.recheck();
+          return;
+        }
+        frames.set(source, state);
+        tracker.flush();
       },
       { capture: true }
     );
@@ -311,10 +724,10 @@ var __spulIdle = (() => {
       "load",
       (e) => {
         const frame = e?.target?.contentWindow;
-        const pending = frame ? frames.get(frame) : void 0;
-        if (!frame || !pending) return;
-        const left = pending.includes("navigation") ? [] : pending.filter((r) => r !== LOAD);
-        if (left.length > 0) frames.set(frame, left);
+        const state = frame ? frames.get(frame) : void 0;
+        if (!frame || !state) return;
+        const left = state.reasons.includes("navigation") ? { reasons: [] } : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
+        if (left.reasons.length > 0 || left.due !== void 0) frames.set(frame, left);
         else frames.delete(frame);
         tracker.recheck();
       },
@@ -339,7 +752,7 @@ var __spulIdle = (() => {
       setTimeout(look, HIDDEN_CHECK_MS);
     };
   }
-  function installIdle(target, tracker) {
+  function installIdle(target, tracker, load = (url) => import(url)) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
     const clock = clockLink(target);
@@ -348,6 +761,7 @@ var __spulIdle = (() => {
     clock.settled = isChild ? () => tracker.flush() : () => {
     };
     tracker.addCheck(() => clock.reasons());
+    tracker.addSoon(() => clock.soonDue());
     const virtual = clock.virtual;
     const raf = clock.native?.requestAnimationFrame ?? win.requestAnimationFrame.bind(win);
     if (win.document?.readyState !== void 0) {
@@ -404,6 +818,7 @@ var __spulIdle = (() => {
     const frame = nextFrame(win, raf, setTimeout);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
     if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
+    trackTasks(win, tracker, setTimeout);
     trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
     if (getAnimations) {
@@ -416,7 +831,19 @@ var __spulIdle = (() => {
         return running ? ["animation"] : [];
       });
     }
+    if (typeof target.document?.getElementById === "function") {
+      trackHydration(target, {
+        pending: (which) => tracker.pending(which),
+        addCheck: (check) => tracker.addCheck(check),
+        recheck: () => tracker.recheck(),
+        later,
+        warn: (text) => tracker.say({ type: "log", level: "warn", text }),
+        unknown: (framework, detail) => tracker.say({ type: "hydration.unknown", framework, detail })
+      });
+    }
+    const code = trackCode(win, tracker, later, load);
     installInputs(win, tracker, isChild, later, setTimeout);
+    return code;
   }
   function trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame) {
     const timers = /* @__PURE__ */ new Map();
@@ -625,7 +1052,9 @@ var __spulIdle = (() => {
     const watchWheel = () => {
       if (!wheel) return;
       const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
-      const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+      const moved = wheel.boxes.some(
+        ([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left
+      );
       if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
         wheel.end();
         wheel = void 0;
@@ -636,7 +1065,11 @@ var __spulIdle = (() => {
     win.addEventListener(
       "wheel",
       (event) => {
-        const boxes = scrollableBy(win, event).map((b) => [b, b.scrollTop, b.scrollLeft]);
+        const boxes = scrollableBy(win, event).map((b) => [
+          b,
+          b.scrollTop,
+          b.scrollLeft
+        ]);
         if (wheel) {
           Object.assign(wheel, { frames: 0, event, boxes });
           return;
@@ -769,10 +1202,19 @@ var __spulIdle = (() => {
       setTimer(go, 50);
     };
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
-    installIdle(target, tracker);
-    if (!inFrame) {
-      registerIdleHandlers(probeGlobal(target), tracker);
-    }
+    const code = installIdle(target, tracker);
+    const probe = probeGlobal(target);
+    probe.handlers["import.started"] = (command) => {
+      const { url, called } = command;
+      code.started(url, called);
+      return null;
+    };
+    probe.handlers["import.ended"] = (command) => {
+      const { url, loaded } = command;
+      code.ended(url, loaded);
+      return null;
+    };
+    if (!inFrame) registerIdleHandlers(probe, tracker);
     return tracker;
   }
   function registerIdleHandlers(probe, tracker) {

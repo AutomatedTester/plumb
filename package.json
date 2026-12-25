@@ -3,7 +3,7 @@
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
-  "workspaces": ["client/ts", "probe/web", "probe/node", "probe/conformance", "liveview", "e2e", "examples/checkout", "examples/checkout/skills", "examples/shop"],
+  "workspaces": ["client/ts", "probe/web", "probe/node", "probe/conformance", "liveview", "e2e", "examples/checkout", "examples/checkout/skills", "examples/shop", "examples/shop/stacks/next", "examples/shop/stacks/react"],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
@@ -13,6 +13,8 @@
     "@types/node": "^22.0.0",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^7.1.2"
   },
   "engines": { "node": ">=22.18" }

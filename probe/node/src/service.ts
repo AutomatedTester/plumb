@@ -12,11 +12,14 @@ import timers from "node:timers";
 import timersPromises from "node:timers/promises";
 import workerThreads from "node:worker_threads";
 import nodeCrypto from "node:crypto";
-import { installClock, installRandom, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
+import { installClock, installRandom, natives, seededRandom, uuidFrom, VirtualClock, whose, type ClockState, type Natives } from "./clock.ts";
 import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, type RequestBody, type Trace } from "./http.ts";
 import { onModule } from "./modules.ts";
-import { idleJob, jobs, type Job, type JobBody, type JobProbe } from "./jobs.ts";
+import { idleJob, jobs, jobSteps, type Job, type JobBody, type JobProbe } from "./jobs.ts";
+import { hearWorkers, installOutside, outsideOf, tellMain, type Blocked, type Outside } from "./outside.ts";
 import { instrumentPg, type QueryBody, type QueryProbe } from "./pg.ts";
+import { findPgBoss } from "./pgboss-bundled.ts";
+import { instrumentPgBoss, type Asking, type PgBossModules } from "./pgboss.ts";
 import { connect as wsConnect, type Socket } from "./ws.ts";
 import { Work, type WorkItem } from "./work.ts";
 
@@ -51,6 +54,9 @@ export interface ServiceApi {
   /** Whether the probe is connected to the daemon. */
   readonly connected: boolean;
 }
+
+/** What sets pg-boss's job ids apart from the other seeded numbers. */
+const PG_BOSS_SEED = 0x626f7373;
 
 const API_KEY = "__spulService";
 
@@ -87,8 +93,16 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
   if (!url || !token || !service) return undefined;
   // A worker thread shares its process's pid, and Node.js runs --import in
   // it too; the main thread's probe is the process's, and covers its
-  // workers (their clocks are reported as escaped).
-  if (!workerThreads.isMainThread) return undefined;
+  // workers (their clocks are reported as escaped). What a worker asks of
+  // other machines goes the way the main thread's does.
+  const outside = outsideOf(options.env);
+  if (!workerThreads.isMainThread) {
+    if (outside) {
+      installOutside(outside, tellMain());
+      syncBuiltinESMExports();
+    }
+    return undefined;
+  }
   const own = options.natives ?? natives();
   // Node.js loads fetch's HTTP client on first use; load it now, so the
   // timers it keeps for itself are the runtime's, not the virtual clock's.
@@ -114,7 +128,7 @@ export async function start(options: StartOptions): Promise<Probe | undefined> {
     return undefined;
   }
   try {
-    return install(socket, welcome, service, own);
+    return install(socket, welcome, service, own, outside);
   } catch (e) {
     // The service runs on without the probe rather than fail to start.
     socket.close();
@@ -169,7 +183,7 @@ function handshake(socket: Socket, own: Natives, hello: object): Promise<Welcome
   });
 }
 
-function install(socket: Socket, welcome: Welcome, service: string, own: Natives): Probe {
+function install(socket: Socket, welcome: Welcome, service: string, own: Natives, outside: Outside | undefined): Probe {
   let open = !socket.closed;
   const send = (message: object) => {
     if (open) socket.send(JSON.stringify(message));
@@ -218,24 +232,57 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
     syncBuiltinESMExports();
   }
 
+  if (outside) {
+    const blocked: Blocked = (host, port) => send({ type: "blocked", host, port });
+    installOutside(outside, blocked);
+    hearWorkers(blocked);
+  }
+
   const process_ = `service:${service}`;
   const now = clock ? () => clock.now : () => performance.now();
-  const httpProbe: HttpProbe & QueryProbe & JobProbe = {
+  const httpProbe: HttpProbe & QueryProbe & Pick<JobProbe, "record"> = {
     work,
     trace: new AsyncLocalStorage<Trace | undefined>(),
     now,
     record(body: RequestBody | QueryBody | JobBody, trace: Trace | undefined) {
+      // The daemon stops counting a job that waits once its start is
+      // recorded, so the one that runs has to be work there by then.
+      if (body.kind === "job" && flushing) flush();
       const origin = trace ? { process: process_, trace_id: trace.trace_id, span_id: trace.span_id } : { process: process_ };
       send({ type: "record", origin, body });
     },
   };
+  const at = later(clock, own);
+  const jobProbe: JobProbe = { ...httpProbe, date: () => (clock ? clock.now : own.Date.now()), at };
   instrumentServer(http.Server as never, httpProbe);
   instrumentServer(https.Server as never, httpProbe);
   instrumentClient(http as never, "http", httpProbe);
   instrumentClient(https as never, "https", httpProbe);
   instrumentFetch(globalThis as { fetch?: typeof fetch }, httpProbe);
   syncBuiltinESMExports();
-  onModule("pg", (pg: { Client: { prototype: object } }) => instrumentPg(pg, httpProbe));
+  const asking = new AsyncLocalStorage<Asking | undefined>();
+  // pg-boss names the connections it opens for itself.
+  const pgBossOwn = (client: { connectionParameters?: { application_name?: unknown } }) =>
+    /^pgboss(:|$)/.test(String(client.connectionParameters?.application_name));
+  const quiet = (client: object) => (asking.getStore() ?? (pgBossOwn(client) ? "pg-boss" : "application")) === "pg-boss";
+  onModule("pg", (pg: { Client: { prototype: object } }) => instrumentPg(pg, { ...httpProbe, quiet }));
+  const steps = jobSteps(jobProbe);
+  // A generator of its own, so that a job sent does not change what the
+  // application draws next.
+  const ids = clock && seededRandom((welcome.seed ^ PG_BOSS_SEED) >>> 0);
+  const uuid = () => (ids ? uuidFrom(ids) : nodeCrypto.randomUUID());
+  const bossProbe = { ...jobProbe, steps, asking, clock, own, uuid, connected: () => open };
+  const managers = new WeakSet<object>();
+  onModule("pg-boss", (pgBoss: { systemClock?: object }, load) => {
+    const { default: Manager } = load<{ default: PgBossModules["Manager"] }>("./manager.js");
+    managers.add(Manager.prototype);
+    if (!pgBoss.systemClock) throw new Error("this version is too old");
+    const { default: Telemetry } = load<{ default: NonNullable<PgBossModules["Telemetry"]> }>("./telemetry.js");
+    const { systemClock } = pgBoss;
+    const modules = { Manager, Telemetry, isOwnClock: (clock: object) => clock === systemClock };
+    instrumentPgBoss(modules, bossProbe);
+  });
+  findPgBoss(bossProbe, managers);
 
   // Commands, one at a time, in the order they came.
   let queue = Promise.resolve();
@@ -289,7 +336,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
 
   const api: ServiceApi = {
     declare: (id, detail) => work.declare(id, detail),
-    job: jobs(httpProbe),
+    job: jobs(jobProbe, steps),
     get connected() {
       return open;
     },
@@ -297,6 +344,29 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
   (globalThis as Record<string, unknown>)[API_KEY] = api;
   flush();
   return { api, welcome, clock, socket };
+}
+
+/** The longest a runtime's timer waits. */
+const LONGEST_MS = 2 ** 31 - 1;
+
+/**
+ * Calls something back once the service's clock reaches a time, without the
+ * daemon hearing of a timer or the process staying alive for it.
+ */
+function later(clock: VirtualClock | undefined, own: Natives): JobProbe["at"] {
+  return (due, callback) => {
+    let off = () => {};
+    const wait = () => {
+      const left = Math.max(0, due - (clock ? clock.now : own.Date.now()));
+      const next = left > LONGEST_MS ? wait : callback;
+      const ms = Math.min(left, LONGEST_MS);
+      const timer = clock ? clock.quiet("setTimeout", next, ms) : own.setTimeout(next, ms);
+      timer.unref();
+      off = () => (clock ? clock.clear(timer) : own.clearTimeout(timer as NodeJS.Timeout));
+    };
+    wait();
+    return () => off();
+  };
 }
 
 type Options = { signal?: AbortSignal; ref?: boolean };
@@ -325,8 +395,11 @@ function installTimerPromises(clock: VirtualClock, escaped: (api: string, detail
       if (options?.ref === false) timer.unref();
       signal?.addEventListener("abort", abort, { once: true });
     });
+  const wait = target.setTimeout as <T>(ms?: number, value?: T, options?: Options) => Promise<T>;
+  // A library waits so for something under way, such as a statement it has
+  // sent, which takes real time.
   target.setTimeout = <T>(ms?: number, value?: T, options?: Options) =>
-    later((cb) => clock.setTimeout(cb, ms), value, options);
+    whose() !== "service" ? wait(ms, value, options) : later((cb) => clock.setTimeout(cb, ms), value, options);
   target.setImmediate = <T>(value?: T, options?: Options) => later((cb) => clock.setImmediate(cb), value, options);
   const scheduler = target.scheduler as { wait?: unknown } | undefined;
   if (scheduler) {
