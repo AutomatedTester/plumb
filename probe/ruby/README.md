@@ -7,7 +7,7 @@ so `bundle exec` and binstubs load it too. It needs Ruby 3.3 or later and no
 change to the application. What it does is fixed by `spec/probe.md`, "Service
 probes".
 
-It uses core Ruby and the socket extension only, and none of the libraries
+It uses core Ruby and its socket library only, and none of the libraries
 Ruby ships as default gems (`json`, `date`, `uri`, `timeout`, `securerandom`).
 Requiring one activates the version Ruby came with, and Bundler then refuses
 a `Gemfile.lock` that names another.
@@ -17,7 +17,21 @@ a `Gemfile.lock` that names another.
   waits for `welcome` before the application runs. Without them, or if the
   daemon cannot be reached or refuses it, the service runs unchanged. A
   process forked after it connected (a Puma worker, say) connects on its own.
-- **Work.** Each piece of declared work, sent as `work` whenever it changes.
+- **Work.** Each request Puma is serving, each `Net::HTTP` call not yet
+  answered, each query while it runs, each job on a
+  queue and each that runs, and each piece of declared work, sent as `work` whenever it changes.
+- **Records.** Each request, when received and when answered. A stream of
+  events (`text/event-stream`) is answered, and no longer work, once it
+  begins. A connection the application takes over (Rack's `hijack`, as Action
+  Cable does) is work only until it has. Each query pg runs, once answered,
+  with its statement, database, rows and duration; Active Record's own, about
+  the types and tables there are, are left out, since how often it asks
+  depends on how many connections its pool happened to open.
+- **The trace.** A request's `traceparent` is kept while it is served, for the
+  threads and fibers it starts and what it gives a Concurrent Ruby thread pool
+  too, and added to every `Net::HTTP` call made
+  meanwhile that has none of its own. Most Ruby clients use `Net::HTTP`
+  (Faraday, HTTParty, `open-uri`, and Stripe's and AWS's libraries).
 - **The clock.** Under a virtual clock: `Time.now`, `Time.new` without
   arguments, `Date.today`, `DateTime.now`, `Process.clock_gettime` for the
   real and monotonic clocks, and `sleep`. A sleep ends when the clock gets
@@ -55,7 +69,42 @@ finished&.call
 
 With a block, the work lasts as long as the block.
 
-Not yet: requests, outgoing calls, queries and jobs.
+It reports the jobs it queues and runs with `job(queue, kind, id)`: a job is
+work from when it is queued until it starts, and while it runs, and is
+recorded queued, started, and finished or failed, in the trace it was queued
+in when the same process runs it:
+
+```ruby
+SpulProbe.job("mail", "send-receipt", order.id).queued # once it is queued
+SpulProbe.job("mail", "send-receipt", id).run { deliver(id) }
+```
+
+`queued(at: time)` is for one that is not to run before then, and `cancelled`
+for one taken off the queue before it started.
+
+Active Job's jobs need none of this. Each is recorded, whichever queue it is
+on, once the queue has it, and when it starts and ends. On a queue that is a
+table (Solid Queue, GoodJob, Delayed Job, Que) that is once the transaction
+it was queued in is committed. So are the jobs Solid Queue queues itself: its
+recurring tasks, and what a batch ends with. It carries its trace along with its arguments, so
+it runs in that trace in another process too. A job queued for later is work
+once the clock gets to its time, which its record gives. One taken off Solid
+Queue before it starts (`discard` or `destroy`), or that Solid Queue drops as
+a duplicate, is recorded as cancelled. One that `retry_on` or `discard_on` handled,
+or that goes on later from the step that failed, is recorded as failed, with
+its error. What Solid Queue and other queues
+look up for themselves, over and over on real time, is not recorded.
+
+Three things to know with Solid Queue: after a jump of the clock, its
+dispatcher finds a job that is due at its next look (every second unless
+configured otherwise). Its recurring tasks run on real time. And a worker
+says it is alive once a real minute, so for up to a minute after a jump of
+more than five minutes its supervisor could take it for dead, if the
+supervisor happens to check (every five real minutes) just then.
+
+Not yet: a job that failed for good and is put back on Solid Queue by hand
+(`retry`), jobs that Sidekiq and other queues run without Active Job, pg's `send_query`, `copy_data` and pipelines, servers other than Puma, and clients that do
+not use `Net::HTTP` (`http`, HTTPX, Excon, Typhoeus).
 
 Its tests need the gems in the `Gemfile`; the probe itself needs none:
 

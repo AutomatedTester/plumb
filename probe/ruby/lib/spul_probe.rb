@@ -4,7 +4,7 @@
 # Spul puts this directory first on RUBYLIB and adds -rspul_probe to
 # RUBYOPT. See spec/probe.md, "Service probes".
 #
-# The probe uses core Ruby and the socket extension only. A library that
+# The probe uses core Ruby and its socket library only. A library that
 # Ruby ships as a default gem (json, date, uri, timeout, securerandom and
 # most others) must not be required here: that activates the version Ruby
 # came with, and Bundler then refuses a Gemfile.lock that names another.
@@ -21,17 +21,20 @@ module SpulProbe
   # Without one, calling the proc this returns ends it. Work declared with
   # the name of one of the service's `periodic` entries in spul.toml is
   # periodic: settling never waits for it.
-  def self.declare(id, detail: nil)
+  def self.declare(id, detail: nil, &)
     probe = Service.current
-    finished = probe&.connected? ? probe.work.declare(id, detail) : -> {}
-    return finished unless block_given?
+    return probe.work.declare(id, detail, &) if probe&.connected?
 
-    begin
-      yield
-    ensure
-      finished.call
-    end
+    block_given? ? yield : -> {}
   end
+
+  # A job on a queue the service runs, such as a row in a jobs table. Call
+  # `queued` once it is queued, and run it inside `run`, which may be in
+  # another process of the service:
+  #
+  #   SpulProbe.job("mail", "send-receipt", order.id).queued
+  #   SpulProbe.job("mail", "send-receipt", id).run { deliver(id) }
+  def self.job(queue, kind, id) = Job.new(queue, kind, id)
 
   # Whether the service runs under Spul with its probe connected.
   def self.connected? = Service.current&.connected? || false

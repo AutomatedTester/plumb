@@ -19,7 +19,7 @@ pub mod run;
 pub mod token;
 
 pub use databases::Databases;
-pub use env::{env_name, Environment, ProbeLoad, Probes};
+pub use env::{env_name, Environment, ProbeLoad, Probes, INHERITED};
 pub use hub::{Hub, HubEvent, SessionClock};
 pub use plan::{plan, Planned};
 pub use postgres::Postgres;

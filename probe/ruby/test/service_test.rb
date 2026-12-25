@@ -22,6 +22,11 @@ class ServiceTest < Minitest::Test
     end
   end
 
+  # Bootsnap takes `require "socket"` for done once the extension is loaded.
+  def test_loads_the_whole_of_the_socket_library
+    assert_equal [true], eval_with_probe("[Socket.respond_to?(:tcp)]")
+  end
+
   def test_starts_without_rubygems
     assert_equal "2000\n", Bundler.with_unbundled_env { FakeDaemon.run("puts Time.now.utc.year", flags: %w[--disable-gems]) { nil } }
   end
@@ -76,13 +81,23 @@ class ServiceTest < Minitest::Test
       { now: Time.now.to_r * 1000 == #{START}, new: Time.new.to_i, zone: Time.new(in: "+09:00").to_s, now_in: Time.now(in: "UTC").to_s,
         given: Time.new(2001, 2, 3, in: "UTC").to_s, today: Date.today.to_s, datetime: DateTime.now.new_offset(0).to_s,
         wall: Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond), mono: Process.clock_gettime(Process::CLOCK_MONOTONIC),
-        cpu: Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) > 0 }
+        # Windows has no such clock.
+        cpu: !defined?(Process::CLOCK_PROCESS_CPUTIME_ID) || Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID) > 0 }
     RUBY
     assert_equal(
       { "now" => true, "new" => START / 1000, "zone" => "2000-01-01 09:00:00 +0900", "now_in" => "2000-01-01 00:00:00 UTC",
         "given" => "2001-02-03 00:00:00 UTC", "today" => Time.at(START / 1000).strftime("%F"), "datetime" => "2000-01-01T00:00:00+00:00",
         "wall" => START, "mono" => 0.0, "cpu" => true }, out
     )
+  end
+
+  def test_the_time_is_exact
+    script = "200.times { sleep 0.001; n = Time.now.nsec; puts(n) if n % 1_000_000 != 0 }; puts Time.now.nsec; $stdin.read"
+    FakeDaemon.run(script) do |daemon, peer|
+      peer.wait_until_due(1)
+      peer.advance(200)
+      assert_equal "200000000", daemon.line
+    end
   end
 
   def test_what_replaces_the_time_later_still_can
@@ -319,8 +334,9 @@ class ServiceTest < Minitest::Test
       require "concurrent"
       # As if from the gem's own file.
       turns = Queue.new
-      eval("Concurrent::TimerTask.new(execution_interval: 0.01) { turns << 1 }", binding, "/gems/solid_queue-1.0.0/lib/x.rb").execute
+      eval("Concurrent::TimerTask.new(execution_interval: 0.01) { turns << 1 }.execute", binding, "/gems/solid_queue-1.0.0/lib/x.rb")
       3.times { turns.pop }
+      SpulProbe.declare("turned").call
       puts Concurrent::ScheduledTask.execute(0.01) { 5 }.value
       Concurrent::ScheduledTask.new(1) { }
     RUBY
@@ -329,6 +345,8 @@ class ServiceTest < Minitest::Test
       daemon.finish
       escaped = peer.messages.select { |m| m["type"] == "escaped" }
       assert_equal ["Concurrent::ScheduledTask"], escaped.map { |m| m["api"] }
+      turned = peer.messages.index { |m| m["items"]&.any? { |i| i["id"] == "turned" } }
+      assert_operator turned, :<, peer.messages.index(escaped.first), "the job runner's turns are its own"
     end
   end
 

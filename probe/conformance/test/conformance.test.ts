@@ -99,7 +99,7 @@ async function echoServer(t: TestContext, hold = false): Promise<Echo> {
 }
 
 for (const probe of probes) {
-  describe(`the ${probe.name} service probe`, () => {
+  describe(`the ${probe.name} service probe`, { skip: probe.missing ?? false }, () => {
     describe("connecting", () => {
       test("says hello first, with protocol 1, the token, the service and its process", async (t) => {
         const { conn, hello, service } = await launch(t, probe);
@@ -229,8 +229,9 @@ for (const probe of probes) {
             (w) => w.items.some((i) => i.kind === "job") && !w.items.some((i) => i.kind === "request") && w.next_due_ms === START + 100,
             "the job queued, waiting on its timer",
           );
+          // A probe that cannot know where the job will run says that it waits.
           assert.deepEqual(
-            queued.items.filter((i) => i.kind === "job"),
+            queued.items.filter((i) => i.kind === "job").map(({ queued: _, ...item }) => item),
             [{ kind: "job", id: "jobs 7", detail: "send-receipt", trace_id: TRACE_ID }],
           );
           const reply = await conn.command({ type: "clock.advance", to_ms: START + 100 });

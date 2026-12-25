@@ -74,18 +74,37 @@ class ConnectionTest < Minitest::Test
     end
   end
 
+  # Writes a message in two halves, as a socket does whose buffer is full.
+  # How much a buffer takes at once differs from one system to another.
+  module Halting
+    def write(data)
+      half = data.bytesize / 2
+      super(data.byteslice(0, half))
+      sleep 0.3
+      super(data.byteslice(half..))
+    end
+  end
+
   def test_a_timeout_does_not_cut_a_message_short
     connected do |connection, peer|
-      # Holds less than the message, so the write waits for the daemon.
-      connection.instance_variable_get(:@socket).setsockopt(:SOCKET, :SNDBUF, 4096)
-      long = "x" * 1_000_000
-      sending = Thread.new { Timeout.timeout(0.1) { connection.send(long) } }
+      connection.instance_variable_get(:@socket).extend(Halting)
+      sending = Thread.new { Timeout.timeout(0.1) { connection.send("a long message") } }
       sending.report_on_exception = false
-      sleep 0.3
-      assert_equal long.bytesize, frame_from(peer).last.bytesize
+      assert_equal [0x1, 1, "a long message"], frame_from(peer)
       assert_raises(Timeout::Error) { sending.join }
       connection.send("next")
       assert_equal [0x1, 1, "next"], frame_from(peer)
+    end
+  end
+
+  def test_a_thread_that_sends_as_the_connection_closes_goes_on
+    connected do |connection, _peer|
+      connection.instance_variable_get(:@socket).setsockopt(:SOCKET, :SNDBUF, 4096)
+      sending = Thread.new { connection.send("x" * 1_000_000) }
+      sending.report_on_exception = false
+      Thread.pass while sending.status == "run"
+      connection.drop("the probe stopped")
+      sending.join
     end
   end
 
