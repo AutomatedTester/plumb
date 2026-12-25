@@ -36,7 +36,8 @@ a `Gemfile.lock` that names another.
   `HTTPS_PROXY` and `HTTP_PROXY`, also from `Net::HTTP` when it is given
   another proxy or told to use none, and from the `http` gem, which reads no
   such variable. A client with certificates of its own, as Stripe's library
-  has, trusts the proxy's too, for connections to the proxy only. Any other
+  has, trusts the proxy's too, for connections to the proxy only (all that share
+  one `OpenSSL::X509::Store` trust it from the first of those on). Any other
   TCP connection from Ruby code to another machine, such as mail by SMTP, fails as
   one that nobody answers (`Errno::ECONNREFUSED`), and is reported as
   `blocked`. This machine is open: loopback, its own addresses, and a name

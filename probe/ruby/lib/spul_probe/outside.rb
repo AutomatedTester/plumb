@@ -2,6 +2,7 @@
 
 require "socket"
 require_relative "constants"
+require_relative "wrapping"
 
 module SpulProbe
   # Requests to other machines. Spul answers them through a proxy that it
@@ -49,8 +50,14 @@ module SpulProbe
     def refuse(host, port)
       number = Integer(port, exception: false) || Socket.getservbyname(port.to_s)
       # A Ractor cannot use the probe, which has reported it as escaped.
-      Service.current&.blocked(host, number) if Ractor.current.equal?(MAIN) && number.between?(1, 65_535)
+      report(host, number) if Ractor.current.equal?(MAIN) && number.between?(1, 65_535)
       raise Errno::ECONNREFUSED, "Spul lets a service connect to another machine through its HTTP proxy only, and this is #{host}:#{number}"
+    end
+
+    def report(host, port)
+      Service.current&.blocked(host, port)
+    rescue ThreadError
+      nil # In a signal handler, which may take no lock.
     end
 
     # Where Spul's proxy for a kind of URL listens, as [host, port].
@@ -94,7 +101,10 @@ module SpulProbe
       private
 
       def connect
-        if Outside.proxy(use_ssl? ? "https" : "http") && !Outside.here?(address)
+        if Outside.here?(address)
+          # The variables do not name every address this machine has.
+          @proxy_from_env = false
+        elsif Outside.proxy(use_ssl? ? "https" : "http")
           @proxy_from_env = true
           @proxy_uri = @proxy_use_ssl = nil
         end
@@ -108,20 +118,28 @@ module SpulProbe
         return @spul_proxy if defined?(@spul_proxy)
 
         host, port = Outside.proxy(uri.scheme.to_s)
-        @spul_proxy = host && !Outside.here?(uri.host) ? { proxy_address: host, proxy_port: port } : super
+        ours = { proxy_address: host, proxy_port: port }
+        @spul_proxy = if host && !Outside.here?(uri.host) then ours
+                      # Handed on by the request that this one is redirected from.
+                      elsif super == ours then {}
+                      else super
+                      end
       end
     end
 
     # A connection through the proxy trusts the certificate Spul made, also
     # when the client brings certificates of its own.
     module Tls
-      def initialize(io, context = nil, *)
+      def initialize(io, context = nil, *, **)
         Tls.trust(context) if context && Tls.to_proxy?(io)
         super
       end
 
       def self.to_proxy?(io)
-        address = io.to_io.remote_address
+        socket = io.to_io if io.respond_to?(:to_io)
+        return false unless socket.is_a?(BasicSocket)
+
+        address = socket.remote_address
         address.ip? && [address.ip_address, address.ip_port] == Outside.proxy("https")
       rescue SystemCallError, IOError
         false
@@ -142,12 +160,12 @@ module SpulProbe
     end
 
     def self.install
-      TCPSocket.prepend(Named)
-      Socket.singleton_class.prepend(Tcp)
-      Socket.prepend(Addressed)
-      Constants.on("Net::HTTP") { |http| http.prepend(NetHttp) }
-      Constants.on("HTTP::Request") { |request| request.prepend(HttpGem) }
-      Constants.on("OpenSSL::SSL::SSLSocket") { |socket| socket.prepend(Tls) }
+      Wrapping.wrap(TCPSocket, Named)
+      Wrapping.wrap(Socket.singleton_class, Tcp)
+      Wrapping.wrap(Socket, Addressed)
+      Constants.on("Net::HTTP") { |http| Wrapping.wrap(http, NetHttp) }
+      Constants.on("HTTP::Request") { |request| Wrapping.wrap(request, HttpGem) }
+      Constants.on("OpenSSL::SSL::SSLSocket") { |socket| Wrapping.wrap(socket, Tls) }
     end
   end
 end
