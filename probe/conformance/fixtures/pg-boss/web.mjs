@@ -14,6 +14,12 @@ const routes = {
       if (declined) throw new Error("the card was declined");
       return { order: rows[0].id, job };
     }),
+  // The mail of an order that comes in two parcels, the second after the first.
+  "POST /parcels": async ({ email }) =>
+    boss.flow([
+      { ref: "first", name: "receipt", data: { email, note: "it's on its way" } },
+      { ref: "second", name: "receipt", data: { email }, dependsOn: ["first"] },
+    ]),
   "POST /reminders": async ({ email, hours }) => ({
     job: await boss.send("reminder", { email }, { startAfter: hours * 3600, singletonKey: email }),
   }),

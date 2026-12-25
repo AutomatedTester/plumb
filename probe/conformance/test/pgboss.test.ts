@@ -140,16 +140,15 @@ test("the jobs of a service run by tsx are seen too", async (t) => {
   assert.deepEqual(said(conn), ["started receipt", "finished receipt"]);
 });
 
-// As the build of a Next.js or Nuxt server leaves it, with only the database
-// driver outside: no hook on modules sees pg-boss, and its names are gone.
-test("the jobs of a service that has pg-boss in its own files are seen too", async (t) => {
+/** Where a build of a fixture's `files` is that has pg-boss in it, with only the database driver outside, as that of a Next.js or Nuxt server does. */
+async function bundled(t: TestContext, files: Record<string, string>): Promise<URL> {
   // Where the driver is found, and nothing is part of the sources.
   const modules = fileURLToPath(new URL("../node_modules/", import.meta.url));
   mkdirSync(modules, { recursive: true });
   const outdir = mkdtempSync(`${modules}.pg-boss-`);
   t.after(() => rmSync(outdir, { recursive: true }));
   await build({
-    entryPoints: ["web.mjs", "worker.mjs"].map((file) => fileURLToPath(new URL(file, fixture))),
+    entryPoints: Object.fromEntries(Object.entries(files).map(([name, file]) => [name, fileURLToPath(new URL(file, fixture))])),
     outdir,
     outExtension: { ".js": ".mjs" },
     bundle: true,
@@ -159,7 +158,13 @@ test("the jobs of a service that has pg-boss in its own files are seen too", asy
     external: ["pg"],
     banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' },
   });
-  const { web, worker } = await shop(t, 7, undefined, [], pathToFileURL(`${outdir}/`));
+  return pathToFileURL(`${outdir}/`);
+}
+
+// No hook on modules sees pg-boss there, and its names are gone.
+test("the jobs of a service that has pg-boss in its own files are seen too", async (t) => {
+  const dir = await bundled(t, { web: "web.mjs", worker: "worker.mjs" });
+  const { web, worker } = await shop(t, 7, undefined, [], dir);
   const { job } = await web.post("/orders", { email: "ada@example.com" });
   assert.equal((await step(web.conn, "queued", "receipt")).body.id, job);
   const { conn } = await worker();
@@ -169,6 +174,27 @@ test("the jobs of a service that has pg-boss in its own files are seen too", asy
   await idle(conn);
   assert.equal(conn.lastWork()!.next_due_ms, null);
 });
+
+test("pg-boss in a service's own files can be extended, and given a clock and a database that cannot be changed", async (t) => {
+  const { web } = await shop(t, 7, undefined, [], await bundled(t, { web: "own.mjs" }));
+  await web.post("/orders", {});
+  // It looks for jobs by the clock it was given, which asks the service's.
+  await web.conn.command({ type: "clock.advance", to_ms: START + 1000 });
+  const finished = await step(web.conn, "finished", "receipt");
+  assert.equal(finished.origin.trace_id, TRACE_ID);
+  assert.deepEqual(said(web.conn), ["queued receipt", "started receipt", "finished receipt"]);
+});
+
+for (const where of ["installed", "in the service's own files"]) {
+  test(`the first job of a flow runs in its request's trace, with pg-boss ${where}`, async (t) => {
+    const dir = where === "installed" ? fixture : await bundled(t, { web: "web.mjs", worker: "worker.mjs" });
+    const { web, worker } = await shop(t, 7, undefined, [], dir);
+    const { first } = await web.post("/parcels", { email: "ada@example.com" });
+    const { conn } = await worker();
+    const finished = await step(conn, "finished", "receipt");
+    assert.deepEqual([finished.body.id, finished.origin.trace_id], [first, TRACE_ID]);
+  });
+}
 
 test("a job whose transaction is rolled back was never queued", async (t) => {
   const { web } = await shop(t);
