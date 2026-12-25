@@ -2,7 +2,7 @@
 every fixture (see fixtures/README.md), served by uvicorn, with calls made
 by ``httpx.AsyncClient`` and, for ``via=http``, by ``http.client`` in a
 plain ``def`` that FastAPI runs on a worker thread, and queries made by
-``asyncpg``. It knows nothing of Spul beyond the optional ``spul_probe``
+``psycopg``'s async pool. It knows nothing of Spul beyond the optional ``spul_probe``
 module.
 """
 
@@ -17,8 +17,8 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from urllib.parse import urlsplit
 
-import asyncpg
 import httpx
+import psycopg_pool
 import uvicorn
 from fastapi import Body, FastAPI, Response
 from fastapi.concurrency import run_in_threadpool
@@ -48,7 +48,8 @@ async def lifespan(app: FastAPI):
         app.state.client = client
         app.state.pool = None
         if "DATABASE_URL" in os.environ:
-            app.state.pool = await asyncpg.create_pool(os.environ["DATABASE_URL"])
+            app.state.pool = psycopg_pool.AsyncConnectionPool(os.environ["DATABASE_URL"], open=False)
+            await app.state.pool.open()
         yield
         if app.state.pool is not None:
             await app.state.pool.close()
@@ -150,25 +151,27 @@ async def end_work(id: str):
 
 @app.get("/query")
 async def query():
-    selected = await app.state.pool.fetch(
-        """SELECT id, name
-             FROM items
-            WHERE id > $1""",
-        1,
-    )
-    status = await app.state.pool.execute(
-        """UPDATE items
-              SET name = name
-            WHERE id <= $1""",
-        2,
-    )
-    body = f'{{"selected": {len(selected)}, "updated": {status.split()[-1]}}}'
+    async with app.state.pool.connection() as conn:
+        selected = await conn.execute(
+            """SELECT id, name
+                 FROM items
+                WHERE id > %s""",
+            [1],
+        )
+        updated = await conn.execute(
+            """UPDATE items
+                  SET name = name
+                WHERE id <= %(last)s""",
+            {"last": 2},
+        )
+    body = f'{{"selected": {len(await selected.fetchall())}, "updated": {updated.rowcount}}}'
     return Response(body, media_type="application/json")
 
 
 @app.get("/sleep")
 async def sleep(s: float):
-    await app.state.pool.fetchval("SELECT pg_sleep($1)", s)
+    async with app.state.pool.connection() as conn:
+        await conn.execute("SELECT pg_sleep(%s)", [s])
     return "slept"
 
 
