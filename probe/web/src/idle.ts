@@ -48,11 +48,13 @@
 import { HYDRATION, trackHydration } from "./hydration.ts";
 import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
 
-export type IdleMessage =
-  | { type: "busy"; reasons: string[] }
-  | { type: "idle"; version: number }
+/** What the probe says that is no state of the page's. */
+type Said =
   | { type: "log"; level: "warn"; text: string }
   | { type: "hydration.unknown"; framework: string; detail: string };
+
+export type IdleMessage =
+  { type: "busy"; reasons: string[] } | { type: "idle"; version: number } | Said;
 
 /** The busy reason the daemon waits on after an input. */
 export const INPUT = "input";
@@ -165,7 +167,7 @@ export class IdleTracker {
   }
 
   /** Says something that is no state of the page's. */
-  say(message: Exclude<IdleMessage, { type: "busy" | "idle" }>): void {
+  say(message: Said): void {
     this.#send(message);
   }
 
@@ -609,6 +611,33 @@ function frameState(data: unknown): string[] | undefined {
     : undefined;
 }
 
+/** What a frame's probe says that is no work of the frame's. */
+function frameSays(data: unknown): Said | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const said = (data as Record<string, unknown>)["spulSays"] as Partial<Said> | undefined;
+  if (said?.type === "log" && typeof said.text === "string") {
+    return { type: "log", level: "warn", text: said.text };
+  }
+  return said?.type === "hydration.unknown" && typeof said.framework === "string"
+    ? { type: said.type, framework: said.framework, detail: String(said.detail) }
+    : undefined;
+}
+
+/** In the top window: passes on what its frames say. */
+function hearFrames(win: IdleWindow, tracker: IdleTracker): void {
+  win.addEventListener(
+    "message",
+    (e?: unknown) => {
+      const event = e as { data?: unknown; stopImmediatePropagation?: () => void } | undefined;
+      const said = frameSays(event?.data);
+      if (!said) return;
+      event?.stopImmediatePropagation?.();
+      tracker.say(said);
+    },
+    { capture: true },
+  );
+}
+
 /** The top window, as a frame sees it: only postMessage is reachable. */
 export interface TopWindow {
   postMessage(data: unknown, origin: string): void;
@@ -624,8 +653,10 @@ export interface TopWindow {
  */
 export function frameSender(top: TopWindow): (m: IdleMessage) => void {
   return (m) => {
-    // The top has no way to pass on what is not work.
-    if (m.type !== "busy" && m.type !== "idle") return;
+    if (m.type !== "busy" && m.type !== "idle") {
+      top.postMessage({ spulSays: m }, "*");
+      return;
+    }
     const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
     top.postMessage(
       mark ? FORWARDED_INPUT : { spulFrame: m.type === "busy" ? m.reasons : [] },
@@ -859,6 +890,7 @@ export function installIdle(
       unknown: (framework, detail) => tracker.say({ type: "hydration.unknown", framework, detail }),
     });
   }
+  if (!isChild) hearFrames(win, tracker);
   const code = trackCode(win, tracker, later, load);
   installInputs(win, tracker, isChild, later, setTimeout);
   return code;
