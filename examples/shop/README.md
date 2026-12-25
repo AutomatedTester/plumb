@@ -24,7 +24,10 @@ An app is never bent to suit Spul. No test ids, no hooks, no flags that only a
 test sets. Where a shop written the normal way shows a gap in Spul, Spul is
 what changes.
 
-A shop runs on its production build in the suite.
+A shop runs on its production build in the suite, over plain HTTP, as it would
+behind a proxy that ends TLS. Settings that need HTTPS at the application
+itself (a redirect to it, `Secure` cookies) come from the environment, as a
+team that deploys to more than one place has them.
 
 ## Its pages
 
@@ -40,7 +43,7 @@ The one customer is Sam Taylor, sam@example.com, who is always signed in.
 | `/basket` | `Basket` | A `group` for each product, named after it. A `table` named `Order summary`. The discount code. A link, `Check out`. |
 | `/checkout` | `Checkout` | The delivery form and the saved cards, with `Pay £10.20` for whatever the total is. |
 | `/orders` | `Orders` | A link for each order, newest first, named `Order 1001`, with its date and total. |
-| `/orders/<number>` | `Order 1001` | What was bought, what it cost, how it was paid, and where its receipt is. |
+| `/orders/<number>` | `Order 1001` | What was bought, when, what it cost, how it was paid, and where its receipt is. |
 | anything else | `Page not found` | A link back, `Go to the catalogue`. |
 
 Every address works when it is opened directly, and when the page is loaded
@@ -66,11 +69,15 @@ again. Back and forward go where a person expects.
 | None is chosen | `Choose a card.` |
 | A card has expired | `Your Visa ending 0005 expired in 11/2025. Choose another card.`, in an `alert` |
 | An order has been paid | `/orders/1001`, with `Thank you. Your order is confirmed.` in a `status`, the first time it is shown |
+| When it was placed | `Placed on 1 January 2026.` |
 | How it was paid | `Paid £10.20 with Visa ending 4242.` |
 | The receipt is waiting | `A receipt is on its way to sam@example.com.` |
 | The receipt has gone | `A receipt was sent to sam@example.com.` |
 | No orders yet | `You have not ordered anything yet.` |
 | The shop cannot be reached | `Something went wrong. Try again in a moment.`, in an `alert`, with a button `Try again` where the page can load again by itself |
+
+Each of these is a sentence of its own, and is on the page once: not both
+beside a field and in a list of what is wrong.
 
 Dates are read as `1 January 2026`, in UTC. Money is read as `£1,234.50`.
 
@@ -81,10 +88,13 @@ shop's own tests check it.
 ### What it does
 
 - The basket belongs to the browser: closing the page and opening it again
-  keeps it. It ends when it is paid for.
+  keeps it, which each shop's own tests check. It ends when it is paid for.
 - Adding a product that is in the basket adds to its line. Lines keep the
   order they were first added in. `One fewer` than one removes the line.
 - A quantity is from 1 to 99.
+- The shop says what is wrong with a form, and the browser does not: `Pay` can
+  be pressed on an empty form, and brings back every sentence that applies.
+- A form that is refused, or a card that is declined, keeps what was typed.
 - An order's receipt is an email, sent by a background job once the order is
   placed, and tried again ten minutes later when the mail provider fails.
 - Paying twice for one basket places one order.

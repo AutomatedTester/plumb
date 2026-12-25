@@ -7,7 +7,7 @@
 // naming it, never as a pass or a fail of the shop.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ChildProcess } from "node:child_process";
-import { after, afterEach, before, test as nodeTest, type TestContext } from "node:test";
+import { after, before, test as nodeTest, type TestContext } from "node:test";
 import { resolve } from "node:path";
 import { Session, SpulClient } from "../../../client/ts/src/index.ts";
 import { onInputs, stopDaemon, suiteDaemon } from "../../../e2e/src/daemon.ts";
@@ -32,6 +32,7 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
   nodeTest(name, { skip }, async (t) => {
     try {
       await running.run(name, () => fn(t));
+      await finish();
     } catch (error) {
       const detail = toolErrorOf(error);
       if (detail === undefined) {
@@ -41,8 +42,19 @@ export function test(name: string, fn: (t: TestContext) => Promise<void>): void 
       }
       t.diagnostic(`tool_error: ${detail}`);
       t.todo(`tool_error: ${detail}`);
+    } finally {
+      // What failed is known by now: this only makes way for the next test.
+      await finish().catch((error: unknown) => t.diagnostic(`the session did not end: ${String(error)}`));
     }
   });
+}
+
+/** Ends the running test's session, if it has one. The shop's services have
+ * fixed ports, so one test's make way for the next's. */
+async function finish(): Promise<void> {
+  const ending = session;
+  session = undefined;
+  await ending?.end();
 }
 
 /** Registers the suite's setup and teardown, and returns how to open the
@@ -53,12 +65,6 @@ export function opener(stack: Stack): (path?: string) => Promise<Shop> {
 
   before(async () => {
     if (!skip) client = await SpulClient.connect(await suiteDaemon(repo, children));
-  });
-  // The shop's services have fixed ports, so one test's make way for the next's.
-  afterEach(async () => {
-    const ending = session;
-    session = undefined;
-    await ending?.end();
   });
   after(async () => {
     client?.close();

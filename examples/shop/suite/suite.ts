@@ -73,7 +73,7 @@ export function shopSuite(stack: Stack): void {
     await expect(shop.says("Your basket is empty.")).toBeVisible();
   });
 
-  test("a basket is still there when the page is opened again", async () => {
+  test("a basket is still there when its address is opened directly", async () => {
     const shop = await open();
     await shop.buy("Paper filters, pack of 100", 2);
     await shop.visit("/basket");
@@ -139,13 +139,13 @@ export function shopSuite(stack: Stack): void {
     await expect(shop.heading("Order 1001")).toBeVisible();
     await expect(shop.done("Thank you. Your order is confirmed.")).toBeVisible();
     await expect(shop.says("Paid £10.20 with Visa ending 4242.")).toBeVisible();
-    // The email is a background job, and the action is not over until it is.
-    await shop.session.history.once({ stream: "service", kind: "job", phase: "finished" });
     await shop.menu("Basket").tap();
     await expect(shop.says("Your basket is empty.")).toBeVisible();
     await shop.menu("Orders").tap();
-    await expect(shop.says("1 January 2026")).toBeVisible();
+    // The receipt is sent by a background job, and paying was not over until
+    // that was: the page says so the next time it is read.
     await shop.order(1001).tap();
+    await expect(shop.says("Placed on 1 January 2026.")).toBeVisible();
     await expect(shop.says("A receipt was sent to sam@example.com.")).toBeVisible();
   });
 
