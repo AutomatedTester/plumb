@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use spul_protocol::tool::{ToolError, ToolResult};
 
+use crate::components::extends;
 use crate::vite::{self, Reads};
 use crate::world::normalize;
 use crate::{files, Commands};
@@ -32,6 +33,8 @@ pub(crate) struct Project {
     file: PathBuf,
     /// Where the workspace is.
     dir: PathBuf,
+    /// Where the project is in it.
+    at: PathBuf,
     pub name: String,
     /// Its `build` target.
     target: Value,
@@ -49,22 +52,17 @@ impl Project {
         let workspace: Value = serde_json::from_str(&vite::plain_json(&text))
             .map_err(|e| ToolError::Internal(format!("bad {shown}: {e}")))?;
         let projects = workspace["projects"].as_object().into_iter().flatten();
-        let has = projects
-            .map(|(name, p)| {
-                let at = normalize(&dir.join(p["root"].as_str().unwrap_or_default()));
-                (at, name, p)
-            })
-            .filter(|(at, _, p)| module.starts_with(at) && !target(p).is_null());
-        // The first of those with the same root, which an app shares with
-        // its end-to-end tests.
-        let nearest = has.reduce(|a, b| {
-            if b.0.components().count() > a.0.components().count() {
-                b
-            } else {
-                a
-            }
-        });
-        let Some((_, name, project)) = nearest else {
+        let under =
+            |p: &Value, key: &str| normalize(&dir.join(p[key].as_str().unwrap_or_default()));
+        // Apps can share the workspace's root, each with sources of its own.
+        let nearest = projects
+            .filter(|(_, p)| module.starts_with(under(p, "root")) && !target(p).is_null())
+            .max_by_key(|(_, p)| {
+                let sources =
+                    p["sourceRoot"].is_string() && module.starts_with(under(p, "sourceRoot"));
+                (under(p, "root").components().count(), sources)
+            });
+        let Some((name, project)) = nearest else {
             return Err(ToolError::Internal(format!(
                 "{shown} has no project with a build target over {}",
                 module.strip_prefix(root).unwrap_or(module).display()
@@ -72,6 +70,7 @@ impl Project {
         };
         let source = project["sourceRoot"].as_str().unwrap_or("src");
         Ok(Project {
+            at: under(project, "root"),
             index: normalize(&dir.join(source).join("index.html")),
             name: name.clone(),
             target: target(project).clone(),
@@ -110,7 +109,19 @@ impl Project {
                         // The lockfile answers for a package's files.
                         let installed = at.components().any(|c| c.as_os_str() == "node_modules");
                         if at.is_dir() && at.starts_with(&self.dir) && !installed {
-                            found.extend(files::walk_all(&at)?);
+                            // With a package in it, it has what tools write.
+                            let all = if at.join("package.json").is_file() {
+                                files::walk_code(&at)?
+                            } else {
+                                files::walk_all(&at)?
+                            };
+                            let direct = asset["glob"]
+                                .as_str()
+                                .is_some_and(|g| !g.contains(['/', '{']) && !g.contains("**"));
+                            found.extend(
+                                all.into_iter()
+                                    .filter(|f| !direct || f.parent() == Some(&at)),
+                            );
                         } else {
                             found.extend(input.and_then(|i| self.file(i)));
                         }
@@ -169,8 +180,21 @@ pub(crate) fn version(root: &Path, project: &Project) -> String {
 pub(crate) fn reads(root: &Path, project: &Project, entries: &[PathBuf]) -> ToolResult<Reads> {
     let mut entries = entries.to_vec();
     entries.extend(project.named()?);
+    entries.extend(vite::settings(&project.at)?);
+    entries.extend(vite::settings(&project.dir)?);
+    entries.extend(Some(project.at.join("ng-package.json")).filter(|f| f.is_file()));
+    entries.extend(extended(&entries));
+    // Types that no import names: Angular takes them from the tsconfig.
+    let code = files::walk_code(&project.dir)?;
+    let types = |f: &&PathBuf| {
+        let name = f.to_string_lossy();
+        [".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|e| name.ends_with(e))
+    };
+    entries.extend(code.iter().filter(types).cloned());
     loop {
-        let read = vite::reads(root, &project.dir, Some(&project.file), &entries)?;
+        let mut read = vite::reads(root, &project.dir, Some(&project.file), &entries)?;
         // `templateUrl: "card.html"` names a file beside the component, with
         // nothing in the name to say that it is one.
         let beside: Vec<_> = read
@@ -181,10 +205,48 @@ pub(crate) fn reads(root: &Path, project: &Project, entries: &[PathBuf]) -> Tool
             .filter(|f| !read.files.contains(f))
             .collect();
         if beside.is_empty() {
+            // Angular looks for the module that declares it in all the code.
+            if read.files.iter().any(|f| in_a_module(f)) {
+                read.files.extend(code);
+            }
             return Ok(read);
         }
         entries.extend(beside);
     }
+}
+
+/// Whether the module `file` has something that an `NgModule` declares.
+fn in_a_module(file: &Path) -> bool {
+    if file.extension().is_none_or(|e| e != "ts") {
+        return false;
+    }
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut said = text.match_indices("standalone");
+    said.any(|(at, word)| {
+        let value = text[at + word.len()..].trim_start().strip_prefix(':');
+        value.is_some_and(|v| v.trim_start().starts_with("false"))
+    })
+}
+
+/// The files that the `tsconfig` files among `files` extend, and those that
+/// these do.
+fn extended(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut todo: Vec<_> = files.to_vec();
+    todo.retain(|f| f.extension().is_some_and(|e| e == "json"));
+    while let Some(file) = todo.pop() {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for name in extends(&text) {
+            let named = normalize(&file.with_file_name("").join(&name));
+            let with = PathBuf::from(format!("{}.json", named.display()));
+            let there = [named, with].into_iter().find(|f| f.is_file());
+            if let Some(there) = there.filter(|f| !found.contains(f)) {
+                found.push(there.clone());
+                todo.push(there);
+            }
+        }
+    }
+    found
 }
 
 /// The files beside the module `file` that its components name as their
@@ -230,6 +292,8 @@ pub(crate) struct Built {
     pub base: String,
     /// The files made from code, relative to `site`. The others are assets.
     pub code: BTreeSet<String>,
+    /// Those of them that an app loads while it runs, from its base.
+    pub later: BTreeSet<String>,
 }
 
 const BUILD: &str = include_str!("harness/angular.mjs");

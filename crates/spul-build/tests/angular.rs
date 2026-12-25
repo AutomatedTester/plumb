@@ -303,3 +303,147 @@ fn what_spul_cannot_build_is_a_tool_error() {
     let e = error();
     assert!(e.contains("no angular.json"), "{e}");
 }
+
+/// The hash follows what no import names, which Angular finds for itself.
+#[test]
+fn the_hash_moves_with_what_angular_finds_for_itself() {
+    let t = shop();
+    let r = t.path();
+    // An app in the workspace's `projects`, with a library as it is built.
+    edit(
+        r,
+        "shop/angular.json",
+        "\"root\": \"\"",
+        "\"root\": \"apps/shop\"",
+    );
+    fs::create_dir_all(r.join("shop/apps")).unwrap();
+    fs::rename(r.join("shop/src"), r.join("shop/apps/src")).unwrap();
+    fs::create_dir_all(r.join("shop/apps/shop")).unwrap();
+    fs::rename(r.join("shop/apps/src"), r.join("shop/apps/shop/src")).unwrap();
+    edit(r, "shop/angular.json", "\"src", "\"apps/shop/src");
+    write(
+        r,
+        "spul.toml",
+        &TOML.replace("shop/src", "shop/apps/shop/src"),
+    );
+    edit(
+        r,
+        "shop/tsconfig.json",
+        "./src/app/*\"]",
+        "./apps/shop/src/app/*\"], \"ui\": [\"./dist/ui\"]",
+    );
+    write(r, "shop/dist/ui/package.json", r#"{"module": "ui.mjs"}"#);
+    write(r, "shop/config/base.json", "{}");
+    edit(
+        r,
+        "shop/tsconfig.app.json",
+        "./tsconfig.json",
+        "./config/base.json",
+    );
+    let card = "shop/apps/shop/src/app/product-card.ts";
+    edit(
+        r,
+        card,
+        "import { money }",
+        "import \"ui\";\nimport { money }",
+    );
+    edit(
+        r,
+        card,
+        "styleUrl: \"./product-card.css\"",
+        "styles: `@use \"../look/mixins\" as m;`",
+    );
+    write(r, "shop/apps/shop/src/look/_mixins.scss", "");
+    let mut last = hash(r);
+    write(r, "shop/apps/shop/src/app/price.ts", "export {};\n");
+    assert_eq!(last, hash(r), "nothing imports it");
+    for (file, text) in [
+        ("shop/dist/ui/ui.mjs", "export const a = 1;\n"),
+        ("shop/config/base.json", "{ }"),
+        ("shop/apps/shop/src/look/_mixins.scss", "$a: 1;\n"),
+        ("shop/apps/shop/src/typings.d.ts", "declare const A: 1;\n"),
+        ("shop/apps/shop/.postcssrc.json", "{}"),
+        ("shop/apps/shop/.browserslistrc", "last 1 Chrome version\n"),
+    ] {
+        write(r, file, text);
+        let now = hash(r);
+        assert_ne!(last, now, "{file}");
+        last = now;
+    }
+    // A module declares the component, and what its template uses.
+    edit(
+        r,
+        card,
+        "@Component({",
+        "@Component({\n  standalone: false,",
+    );
+    last = hash(r);
+    write(r, "shop/apps/shop/src/app/price.ts", "export { };\n");
+    assert_ne!(last, hash(r));
+}
+
+#[test]
+fn a_component_of_a_module_is_built_with_what_the_module_gives_it() {
+    let t = shop();
+    let r = t.path();
+    edit(
+        r,
+        "shop/src/app/product-card.ts",
+        "@Component({",
+        "@Component({\n  standalone: false,",
+    );
+    edit(
+        r,
+        "shop/src/app/product-card.html",
+        "{{ price() }}",
+        "<app-price />",
+    );
+    write(
+        r,
+        "shop/src/app/shop.module.ts",
+        "import { Component, NgModule } from '@angular/core';\n\
+         import { ProductCard } from './product-card';\n\
+         @Component({ selector: 'app-price', template: 'Ask us' })\nexport class Price {}\n\
+         @NgModule({ declarations: [ProductCard], imports: [Price] })\nexport class ShopModule {}\n",
+    );
+    assert_eq!(build(r), (ItemOutcome::Pass, String::new()));
+}
+
+/// Options that would leave the page without something, or put it where the
+/// app does not look.
+#[test]
+fn a_page_has_what_its_app_loads_for_itself() {
+    let t = shop();
+    let r = t.path();
+    edit(r, "shop/src/index.html", "href=\"/\"", "href=\"./\"");
+    write(r, "shop/src/dark.css", "body { color: white }\n");
+    edit(
+        r,
+        "shop/angular.json",
+        "\"styles\": [",
+        "\"externalDependencies\": [\"rxjs\"],\n\
+         \"styles\": [{ \"input\": \"src/dark.css\", \"bundleName\": \"dark\", \"inject\": false }, ",
+    );
+    // Another app at the same root, with sources of its own.
+    edit(
+        r,
+        "shop/angular.json",
+        "\"projects\": {",
+        r#""projects": { "admin": { "projectType": "application", "root": "", "sourceRoot": "admin",
+             "architect": { "build": { "builder": "@angular/build:application" } } },"#,
+    );
+    assert_eq!(build(r), (ItemOutcome::Pass, String::new()));
+    let dir = page_dir(r, "card");
+    let page = Page::read(&dir).unwrap();
+    assert!(page.lookup("/dark.css").is_some(), "{page:?}");
+    assert!(page.lookup("/logo.svg").is_some(), "{page:?}");
+    for served in page.files.values() {
+        let text = fs::read(dir.join(&served.file)).unwrap();
+        let text = String::from_utf8_lossy(&text);
+        assert!(!text.contains("from\"rxjs\"") && !text.contains("<base href=\"./\">"));
+    }
+    assert!(fs::read_dir(r.join("shop/node_modules/.spul"))
+        .unwrap()
+        .next()
+        .is_none());
+}

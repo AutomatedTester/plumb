@@ -5,9 +5,9 @@
 //
 // Exits with 2 for the project's own failure, in words, and with 1 for
 // Spul's.
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const { root, out, page, assets, entry, modules, sources, css, workspace: file, project } = JSON.parse(
@@ -25,8 +25,9 @@ const own = realpathSync(process.cwd());
 const from = (base, ...names) => names.reduce((at, name) => createRequire(at).resolve(name), base);
 const start = join(own, "package.json");
 let angular;
+let build;
+let ts;
 try {
-  let build;
   try {
     build = from(start, "@angular/build/package.json");
   } catch {
@@ -44,16 +45,23 @@ try {
     ...(await load(architect, "@angular-devkit/core")),
     ...(await load(architect, "@angular-devkit/core/node")),
   };
+  ts = await load("typescript");
 } catch (e) {
   end(1, `the project's Angular build does not load; are its packages installed? ${e.message}`);
 }
 const { Architect, WorkspaceNodeModulesArchitectHost, buildApplication, createBuilder, logging, schema, workspaces } =
   angular;
 
-const { workspace } = await workspaces.readWorkspace(
-  resolve(file),
-  workspaces.createWorkspaceHost(new angular.NodeJsSyncHost()),
-);
+const read = (path) => JSON.parse(readFileSync(path, "utf8"));
+const [major, minor] = read(build).version.split(".").map(Number);
+
+let workspace;
+try {
+  const host = workspaces.createWorkspaceHost(new angular.NodeJsSyncHost());
+  ({ workspace } = await workspaces.readWorkspace(resolve(file), host, workspaces.WorkspaceFormat.JSON));
+} catch (e) {
+  end(1, `${file} does not load: ${e.message}`);
+}
 const target = workspace.projects.get(project)?.targets.get("build");
 if (!target) end(1, `the project ${project} in ${file} has no build target`);
 const APPLICATIONS = ["@angular/build:application", "@angular-devkit/build-angular:application"];
@@ -92,36 +100,89 @@ const entries = {
   },
 };
 
+const installed = (name) => {
+  try {
+    return Boolean(from(start, name));
+  } catch {
+    return false;
+  }
+};
+
+// What a library has of an application's options. An app gives its components
+// the rest.
+const ofLibrary = (options) => {
+  const settings = join(own, options.project ?? join(workspace.projects.get(project).root, "ng-package.json"));
+  const { inlineStyleLanguage, styleIncludePaths } = existsSync(settings)
+    ? ts.parseConfigFileTextToJson(settings, readFileSync(settings, "utf8")).config
+    : {};
+  return {
+    tsConfig: options.tsConfig ?? "tsconfig.json",
+    inlineStyleLanguage,
+    stylePreprocessorOptions: styleIncludePaths && {
+      includePaths: styleIncludePaths.map((path) => relative(own, resolve(dirname(settings), path))),
+    },
+    polyfills: [...(major < 21 ? ["zone.js"] : []), "@angular/localize/init"].filter(installed),
+  };
+};
+
 const base = (options) => {
-  if (options.baseHref !== undefined) return options.baseHref;
   const index = typeof options.index === "object" ? options.index.input : options.index;
   const html = join(own, index || join(workspace.projects.get(project).sourceRoot ?? "src", "index.html"));
   const tag = existsSync(html) && /<base\s[^>]*href\s*=\s*["']?([^"'\s>]*)/i.exec(readFileSync(html, "utf8"));
-  return tag ? tag[1] : "/";
+  const href = options.baseHref ?? (tag ? tag[1] : "/");
+  // Relative to the app's own page, which is not where this one is.
+  return /^([a-z][a-z\d+.-]*:|\/\/)/i.test(href) ? href : new URL(href, "http://app/").pathname;
+};
+
+// The project's tsconfig, with the page's modules, which it may leave out, as
+// it does tests. It is where the project's packages are found from.
+const temporary = join(own, "node_modules", ".spul", `tsconfig.${basename(assets)}.${process.pid}.json`);
+const tsconfig = (path, files) => {
+  const named = join(own, path);
+  const { config, error } = ts.readConfigFile(named, ts.sys.readFile);
+  // Angular says what is wrong with it.
+  if (error) return path;
+  const { fileNames } = ts.parseJsonConfigFileContent(config, ts.sys, dirname(named), undefined, named);
+  mkdirSync(dirname(temporary), { recursive: true });
+  writeFileSync(temporary, JSON.stringify({ extends: named, files: [...new Set([...files, ...fileNames])], include: [] }));
+  return relative(own, temporary);
 };
 
 let href = "/";
-const asPage = (options) => {
+// The files an app loads for itself while it runs, by the names it knows.
+let later = [];
+const lazy = (entries, extension) =>
+  (entries ?? [])
+    .filter((entry) => entry.inject === false)
+    .map(({ input, bundleName }) => (bundleName ?? basename(input).replace(/\.[^.]*$/, "")) + extension);
+
+const asPage = (given) => {
+  const options = library ? ofLibrary(given) : given;
   if (!library) href = base(options);
-  const { styles: minify = true } = typeof options.optimization === "object" ? options.optimization : {};
-  const styles = typeof minify === "object" ? minify : { minify };
-  const scripts = typeof options.optimization === "object" ? (options.optimization.scripts ?? true) : options.optimization;
-  const optimized = options.optimization !== false;
+  later = [...lazy(options.styles, ".css"), ...lazy(options.scripts, ".js")];
+  const { optimization = true } = options;
+  const chosen = typeof optimization === "object" ? optimization : { scripts: optimization, styles: optimization };
+  const styles = typeof chosen.styles === "object" ? chosen.styles : { minify: chosen.styles ?? true };
+  const code = Object.values(modules)
+    .filter((f) => /\.[cm]?tsx?$/.test(f))
+    .map((f) => realpathSync(f));
   return {
-    ...(library ? { tsConfig: options.tsConfig ?? "tsconfig.json" } : options),
+    ...options,
     browser: "src/main.ts",
-    // Only what the page reaches is compiled, tests' files included.
-    rootFiles: Object.values(modules).filter((f) => /\.[cm]?tsx?$/.test(f)).map((f) => realpathSync(f)),
+    tsConfig: tsconfig(options.tsConfig, code),
+    // From 22.3 only what the page reaches has to compile. Before, all that
+    // the tsconfig names does, as it has to for the app.
+    ...((major > 22 || (major === 22 && minor >= 3)) && { rootFiles: code }),
     index: { input: relative(own, realpathSync(page)), output: "index.html" },
     baseHref: href,
     // Where the page finds its code and what its stylesheets name.
     deployUrl: `${assets}/`,
-    styles: [...(library ? [] : (options.styles ?? [])), ...css.map((f) => relative(own, realpathSync(f)))],
+    styles: [...(options.styles ?? []), ...css.map((f) => relative(own, realpathSync(f)))],
     outputPath: { base: realpathSync(out), browser: "site", media: "media" },
     outputHashing: "all",
     // The page has no part of its stylesheets, or of another host's, in it.
-    optimization: optimized && {
-      scripts: scripts ?? true,
+    optimization: {
+      scripts: chosen.scripts ?? true,
       styles: { ...styles, inlineCritical: false },
       fonts: false,
     },
@@ -132,6 +193,8 @@ const asPage = (options) => {
     watch: false,
     localize: false,
     budgets: undefined,
+    // Nothing else gives the page the packages an app leaves out.
+    externalDependencies: undefined,
     serviceWorker: false,
     subresourceIntegrity: false,
     security: undefined,
@@ -167,19 +230,22 @@ try {
   await run.stop();
 } catch (e) {
   built = { success: false, error: e.message };
+} finally {
+  rmSync(temporary, { force: true });
 }
 if (!built.success) {
   const [first] = failed;
   if (!first) end(2, plain(said.join("\n") || built.error || "the Angular build failed and did not say why"));
   const { location } = first;
-  const at = location && posix(relative(real, resolve(own, location.file)));
-  end(2, plain(`${location ? `${at}:${location.line}: ` : ""}${first.text}`));
+  const at = location && resolve(own, location.file);
+  const where = at && existsSync(at) ? `${posix(relative(real, realpathSync(at)))}:${location.line}: ` : "";
+  end(2, plain(where + first.text));
 }
 
 // What the build made from code is under the page's own path, where the code
 // looks for it. The rest are the project's assets, at the base of its app.
 const stats = readdirSync(out).filter((name) => /^(browser-)?stats\.json$/.test(name));
-const code = stats.flatMap((name) => Object.keys(JSON.parse(readFileSync(join(out, name), "utf8")).outputs));
+const code = stats.flatMap((name) => Object.keys(read(join(out, name)).outputs));
 stats.forEach((name) => rmSync(join(out, name)));
-writeFileSync(join(out, "built.json"), JSON.stringify({ base: href, code }));
+writeFileSync(join(out, "built.json"), JSON.stringify({ base: href, code, later }));
 process.exit(0);

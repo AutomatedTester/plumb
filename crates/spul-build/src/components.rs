@@ -556,13 +556,14 @@ impl Components {
             } else {
                 format!("{base}/{}", encode(&served))
             };
-            files.insert(
-                url,
-                Served {
-                    file: Path::new("site").join(&served),
-                    content_type: content_type(&served).into(),
-                },
-            );
+            let answer = Served {
+                file: Path::new("site").join(&served),
+                content_type: content_type(&served).into(),
+            };
+            if built.later.contains(&served) {
+                files.insert(format!("{base}/{}", encode(&served)), answer.clone());
+            }
+            files.insert(url, answer);
         }
         write_manifest(files, dir)?;
         Ok(Ok(()))
@@ -1394,7 +1395,7 @@ pub(crate) fn css_references(text: &str) -> Vec<(String, bool)> {
 
 /// What a `tsconfig.json` extends: a string, or a list of them. tsconfig
 /// allows comments and trailing commas, so this reads only that one key.
-fn extends(text: &str) -> Vec<String> {
+pub(crate) fn extends(text: &str) -> Vec<String> {
     let Some(at) = text.find("\"extends\"") else {
         return Vec::new();
     };

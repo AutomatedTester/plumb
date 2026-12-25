@@ -8,9 +8,10 @@ let app;
 export async function mount(at, component, props, config) {
   const type = reflectComponentType(component);
   if (!type) throw new Error(`${component?.name || "what the module exports"} is not an Angular component`);
-  // As in a template, an input that is not there is a mistake.
+  // As in a template, an input that is not there is a mistake. The type does
+  // not list the inputs a component takes from its host directives.
   const inputs = type.inputs.map((input) => input.templateName);
-  const unknown = Object.keys(props).find((name) => !inputs.includes(name));
+  const unknown = component.ɵcmp?.hostDirectives ? undefined : Object.keys(props).find((name) => !inputs.includes(name));
   if (unknown !== undefined) {
     throw new Error(`<${type.selector}> has no input ${unknown}; it has ${inputs.join(", ") || "none"}`);
   }
@@ -24,8 +25,12 @@ export async function mount(at, component, props, config) {
 }
 
 export function unmount(at) {
-  // It takes its views and their styles with it.
-  app?.destroy();
+  const last = app;
   app = undefined;
-  at.replaceChildren();
+  try {
+    // It takes its views and their styles with it.
+    last?.destroy();
+  } finally {
+    at.replaceChildren();
+  }
 }
