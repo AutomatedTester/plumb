@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use spul_protocol::{
     tool::{ToolError, ToolResult},
-    world::World,
+    world::{Fixture, World},
 };
 
 use crate::aliases::Aliases;
@@ -96,6 +96,9 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
         });
     }
 
+    if let Some(refused) = fixtures(world).find_map(|(name, f)| unanswerable(name, f)) {
+        return Err(refused);
+    }
     for (name, files) in fixture_files(world) {
         let mut inputs = Vec::new();
         let mut deps = Vec::new();
@@ -200,22 +203,30 @@ pub(crate) fn building_package(
     None
 }
 
+/// The fixtures of the table and of its overrides.
+fn fixtures(world: &World) -> impl Iterator<Item = (&String, &Fixture)> {
+    let overrides = world.overrides.iter().flatten();
+    let overridden = overrides.filter_map(|o| o.fixtures.as_ref());
+    world.fixtures.iter().chain(overridden).flatten()
+}
+
+/// Why the world cannot answer with this fixture, if it cannot.
+fn unanswerable(name: &str, fixture: &Fixture) -> Option<ToolError> {
+    let response = &fixture.response;
+    if let Some(problem) = response.problem() {
+        return Some(internal(format!("spul.toml: fixture {name}: {problem}")));
+    }
+    let dir = response.dir.as_ref();
+    dir.map(|_| ToolError::NotImplemented("a fixture that serves a directory"))
+}
+
 /// Each fixture answered from a file, by name, with every file the table
 /// and its overrides give it.
 fn fixture_files(world: &World) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let all = world.fixtures.iter().chain(
-        world
-            .overrides
-            .iter()
-            .flatten()
-            .filter_map(|o| o.fixtures.as_ref()),
-    );
-    for fixtures in all {
-        for (name, f) in fixtures {
-            if let Some(file) = &f.response.file {
-                out.entry(name.clone()).or_default().insert(file.clone());
-            }
+    for (name, f) in fixtures(world) {
+        if let Some(file) = &f.response.file {
+            out.entry(name.clone()).or_default().insert(file.clone());
         }
     }
     out
