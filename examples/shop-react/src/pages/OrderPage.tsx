@@ -16,8 +16,12 @@ export function Component() {
 
   if (order) return <OrderDetails key={order.number} order={order} />
   if (isRefusal(error, 'unknown_order')) return <NotFound />
-  if (error) return <SomethingWentWrong onRetry={refetch} />
-  return <Loading />
+  return (
+    <>
+      <PageTitle>{`Order ${number}`}</PageTitle>
+      {error ? <SomethingWentWrong onRetry={refetch} /> : <Loading />}
+    </>
+  )
 }
 
 /** Whether the customer has just placed this order. The browser keeps a

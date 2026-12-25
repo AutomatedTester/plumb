@@ -110,3 +110,30 @@ test('a basket the shop has lost is an empty one', async () => {
   expect(await screen.findByText('Your basket is empty.')).toBeVisible()
   expect(localStorage.getItem('basket')).toBeNull()
 })
+
+test('whatever fails, it is said once, and not of the code', async () => {
+  server.use(
+    http.put('/api/carts/:id/items/:sku', () => HttpResponse.error()),
+    http.put('/api/carts/:id/code', () => HttpResponse.error()),
+  )
+  const { user } = openShop('/basket')
+  await user.click(within(await line('Enamel mug')).getByRole('button', { name: 'One more' }))
+  await screen.findByRole('alert')
+  await user.type(screen.getByRole('textbox'), 'WELCOME10{Enter}')
+  await expect.poll(() => screen.getByRole('button', { name: 'Apply' }).getAttribute('aria-disabled')).toBeNull()
+  expect(screen.getAllByText('Something went wrong. Try again in a moment.')).toHaveLength(1)
+  expect(screen.getByRole('textbox')).toBeValid()
+})
+
+test('the keyboard can go on from where it was', async () => {
+  const { user } = openShop('/basket')
+  const more = within(await line('Enamel mug')).getByRole('button', { name: 'One more' })
+  more.focus()
+  await user.keyboard('{Enter}')
+  expect(await screen.findByText('3 × £12.00')).toBeVisible()
+  expect(more).toHaveFocus()
+  await user.type(screen.getByRole('textbox'), 'NOPE')
+  await user.click(screen.getByRole('button', { name: 'Apply' }))
+  await screen.findByText('NOPE is not a discount code.')
+  expect(screen.getByRole('textbox')).toHaveFocus()
+})

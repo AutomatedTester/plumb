@@ -6,19 +6,35 @@ import { z } from 'zod'
 import { useBasket, useCheckout } from '../api/basket'
 import { isRefusal } from '../api/client'
 import { cardsQuery } from '../api/orders'
-import type { Basket, Card } from '../api/types'
+import type { Basket, Card, Delivery } from '../api/types'
 import { Button } from '../components/Button'
+import { EmptyBasket } from '../components/EmptyBasket'
 import { Alert, Loading, SomethingWentWrong } from '../components/Notice'
 import { PageTitle, Panel } from '../components/Page'
 import { FieldError, TextField } from '../components/TextField'
 import { Totals } from '../components/Totals'
-import { forgetBasketId } from '../lib/basketId'
 import { formatMoney } from '../lib/format'
-import { EmptyBasket } from './BasketPage'
 
 export function Component() {
   const { basket, isError, refetch } = useBasket()
   const cards = useQuery(cardsQuery)
+  const checkout = useCheckout()
+  const navigate = useNavigate()
+  // Paying ends the basket, here or in another tab, before the order is on
+  // screen. Until then the form stays, with the basket that it is for.
+  const isPaying = checkout.isPending || checkout.isSuccess
+  const shown = isPaying ? checkout.variables.basket : basket
+
+  function pay(basket: Basket, payment: Payment) {
+    checkout.mutate(
+      { basket, ...payment },
+      {
+        // Going back from the order must not lead to paying for it again. If
+        // the customer has left this page, they stay where they went.
+        onSuccess: (number) => navigate(`/orders/${number}`, { replace: true, state: { justPlaced: true } }),
+      },
+    )
+  }
 
   function retry() {
     if (isError) void refetch()
@@ -28,10 +44,16 @@ export function Component() {
   return (
     <>
       <PageTitle>Checkout</PageTitle>
-      {basket === null || basket?.quote.lines.length === 0 ? (
+      {shown === null || shown?.quote.lines.length === 0 ? (
         <EmptyBasket />
-      ) : basket && cards.data ? (
-        <CheckoutForm basket={basket} cards={cards.data} />
+      ) : shown && cards.data ? (
+        <CheckoutForm
+          basket={shown}
+          cards={cards.data}
+          problem={checkout.error}
+          isPaying={isPaying}
+          onPay={(payment) => pay(shown, payment)}
+        />
       ) : isError || cards.isError ? (
         <SomethingWentWrong onRetry={retry} />
       ) : (
@@ -39,6 +61,11 @@ export function Component() {
       )}
     </>
   )
+}
+
+interface Payment {
+  delivery: Delivery
+  card: number
 }
 
 const required = (message: string) => z.string().trim().min(1, message)
@@ -56,27 +83,21 @@ const schema = z.object({
   card: z.string('Choose a card.').min(1, 'Choose a card.'),
 })
 
-function CheckoutForm({ basket, cards }: { basket: Basket; cards: Card[] }) {
-  const navigate = useNavigate()
-  const checkout = useCheckout(basket.id)
+interface CheckoutFormProps {
+  basket: Basket
+  cards: Card[]
+  problem: Error | null
+  isPaying: boolean
+  onPay: (payment: Payment) => void
+}
+
+function CheckoutForm({ basket, cards, problem, isPaying, onPay }: CheckoutFormProps) {
   const { register, handleSubmit, formState } = useForm({
     resolver: zodResolver(schema),
     defaultValues: { delivery: { name: '', address: '', town: '', postcode: '' }, card: '' },
   })
   const { errors } = formState
-
-  const pay = handleSubmit(({ delivery, card }) =>
-    checkout.mutate(
-      { delivery, card: Number(card) },
-      {
-        // Going back from the order must not lead to paying for it again.
-        onSuccess: async (number) => {
-          await navigate(`/orders/${number}`, { replace: true, state: { justPlaced: true } })
-          forgetBasketId(basket.id)
-        },
-      },
-    ),
-  )
+  const pay = handleSubmit(({ delivery, card }) => onPay({ delivery, card: Number(card) }))
 
   return (
     <form noValidate onSubmit={pay} className="grid items-start gap-10 lg:grid-cols-[1fr_22rem]">
@@ -129,8 +150,8 @@ function CheckoutForm({ basket, cards }: { basket: Basket; cards: Card[] }) {
       <Panel>
         <Totals quote={basket.quote} caption="Order summary" />
         <div className="mt-6 space-y-4">
-          {checkout.error && <PaymentProblem error={checkout.error} />}
-          <Button type="submit" className="w-full" disabled={checkout.isPending}>
+          {problem && <PaymentProblem error={problem} />}
+          <Button type="submit" className="w-full" isBusy={isPaying}>
             Pay {formatMoney(basket.quote.total_cents)}
           </Button>
         </div>

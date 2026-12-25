@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 import { Form, Link, useSearchParams } from 'react-router'
 import { productsQuery } from '../api/products'
 import type { Product } from '../api/types'
@@ -12,13 +13,18 @@ export function Component() {
   const search = params.get('q')?.trim() ?? ''
   const { data: products, isError, isPlaceholderData, refetch } = useQuery(productsQuery(search))
 
+  // Going back puts the old words back.
+  const searchBox = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (searchBox.current) searchBox.current.value = search
+  }, [search])
+
   return (
     <>
       <PageTitle>Catalogue</PageTitle>
       <Form action="/" role="search" className="mb-8 flex max-w-md gap-2">
-        {/* Keyed by the search, so that going back puts the old words back. */}
         <input
-          key={search}
+          ref={searchBox}
           type="search"
           name="q"
           defaultValue={search}
@@ -28,7 +34,7 @@ export function Component() {
         />
         <Button type="submit">Search</Button>
       </Form>
-      {products ? (
+      {products && !(isPlaceholderData && products.length === 0) ? (
         <div className={isPlaceholderData ? 'opacity-60' : undefined}>
           <Products products={products} search={search} />
         </div>

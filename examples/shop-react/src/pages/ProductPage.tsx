@@ -20,8 +20,12 @@ export function Component() {
 
   if (product) return <ProductDetails key={product.sku} product={product} />
   if (isRefusal(error, 'unknown_product')) return <NotFound />
-  if (error) return <SomethingWentWrong onRetry={refetch} />
-  return <Loading />
+  return (
+    <>
+      <PageTitle>Product</PageTitle>
+      {error ? <SomethingWentWrong onRetry={refetch} /> : <Loading />}
+    </>
+  )
 }
 
 function ProductDetails({ product }: { product: Product }) {
@@ -62,7 +66,7 @@ function AddToBasket({ product }: { product: Product }) {
         error={formState.errors.quantity?.message}
         {...register('quantity')}
       />
-      <Button type="submit" disabled={add.isPending}>
+      <Button type="submit" isBusy={add.isPending}>
         Add to basket
       </Button>
       <div className="mt-6">
