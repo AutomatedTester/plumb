@@ -24,19 +24,22 @@ const running = new Set<ChildProcess>();
 function end(child: ChildProcess): void {
   if (!running.delete(child) || child.pid === undefined) return;
   if (windows) {
-    spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+    // Found by their parent, so while the service still runs.
+    if (spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" }).status !== 0) child.kill();
     return;
   }
   try {
     process.kill(-child.pid, "SIGKILL");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    // None is left, or on macOS only some that have ended already.
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== "ESRCH" && code !== "EPERM") throw error;
   }
 }
 
 // A service leads a process group of its own, so Ctrl-C does not reach it.
 process.once("exit", () => running.forEach(end));
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.once(signal, () => process.exit(1));
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) process.once(signal, () => process.exit(1));
 
 export class Service {
   readonly child: ChildProcess;
@@ -72,7 +75,7 @@ export class Service {
         if (m) resolve(new Service(child, Number(m[1]), output));
       });
       child.once("exit", (code) => {
-        // On Windows a tree is found by its root, which is gone.
+        // On Windows nothing leads to its children any more, so they stay.
         if (!windows) end(child);
         running.delete(child);
         reject(new Error(`the service exited (${code}) before listening:\n${output.join("\n")}`));
