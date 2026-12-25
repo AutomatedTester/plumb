@@ -21,6 +21,13 @@ export async function openShop(address = '/', api = new FakeApi()) {
 export async function openShopWith(items: Record<string, number>, address: string) {
   const api = new FakeApi();
   api.carts.set('1', { items: new Map(Object.entries(items)), code: null });
-  localStorage.setItem('larkrise.cart', '1');
+  localStorage.setItem('larkrise.basket', JSON.stringify({ cart: '1', change: 'before' }));
   return openShop(address, api);
+}
+
+/** What another tab does to the basket: keeps this, and this tab is told. */
+export function keepInAnotherTab(kept: { cart: string | null; order?: number }): void {
+  const newValue = JSON.stringify({ ...kept, change: crypto.randomUUID() });
+  localStorage.setItem('larkrise.basket', newValue);
+  window.dispatchEvent(new StorageEvent('storage', { key: 'larkrise.basket', newValue }));
 }

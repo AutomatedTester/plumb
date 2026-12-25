@@ -1,7 +1,7 @@
 <h1>Checkout</h1>
 
 @if (basket.error() || cards.error()) {
-  <app-problem canRetry (retry)="reload()" />
+  <app-problem canRetry [retrying]="basket.isLoading() || cards.isLoading()" (retry)="reload()" />
 } @else if (basket.cart() === undefined || !cards.hasValue()) {
   <app-loading />
 } @else if (basket.lines().length === 0) {
@@ -47,6 +47,7 @@
         @let cardProblem = checkout.card().touched() && checkout.card().errors()[0]?.message;
         <mat-radio-group
           aria-labelledby="cards"
+          [attr.aria-invalid]="cardProblem ? true : null"
           [attr.aria-describedby]="cardProblem ? 'card-problem' : null"
           [formField]="checkout.card"
         >
@@ -72,7 +73,12 @@
         @if (failed()) {
           <app-problem />
         }
-        <button matButton="filled" type="submit" [disabled]="checkout().submitting()">
+        <button
+          matButton="filled"
+          type="submit"
+          [disabled]="checkout().submitting()"
+          disabledInteractive
+        >
           Pay {{ cart.quote.total_cents | pounds }}
         </button>
       </mat-card-content>

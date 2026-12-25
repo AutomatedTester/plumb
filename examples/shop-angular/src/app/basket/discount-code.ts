@@ -1,4 +1,4 @@
-import { Component, inject, input, signal } from '@angular/core';
+import { Component, computed, inject, input, output, signal } from '@angular/core';
 import { form, FormField, FormRoot } from '@angular/forms/signals';
 import { MatButton } from '@angular/material/button';
 import { MatError, MatFormField, MatLabel } from '@angular/material/form-field';
@@ -20,13 +20,10 @@ export function whyRefused(refusal: Refusal, code: string): string {
   selector: 'app-discount-code',
   imports: [FormField, FormRoot, MatButton, MatError, MatFormField, MatInput, MatLabel, Problem],
   template: `
+    <!-- Always here, so that a screen reader hears what is put in it. -->
+    <p role="status">{{ outcome() }}</p>
     @if (cart().code; as code) {
-      <div class="applied">
-        @if (cart().code_refused; as refusal) {
-          <span>{{ whyRefused(refusal, code) }}</span>
-        } @else {
-          <span>{{ code }} applied.</span>
-        }
+      <div>
         <button matButton type="button" (click)="remove()">Remove {{ code }}</button>
       </div>
     } @else {
@@ -44,7 +41,12 @@ export function whyRefused(refusal: Refusal, code: string): string {
             <mat-error>{{ error.message }}</mat-error>
           }
         </mat-form-field>
-        <button matButton="outlined" type="submit" [disabled]="discount().submitting()">
+        <button
+          matButton="outlined"
+          type="submit"
+          [disabled]="discount().submitting()"
+          disabledInteractive
+        >
           Apply
         </button>
       </form>
@@ -54,7 +56,10 @@ export function whyRefused(refusal: Refusal, code: string): string {
     }
   `,
   styles: `
-    .applied,
+    p {
+      margin: 0;
+    }
+
     form {
       display: flex;
       align-items: flex-start;
@@ -62,12 +67,13 @@ export function whyRefused(refusal: Refusal, code: string): string {
       gap: 0.75rem;
     }
 
-    .applied {
-      align-items: center;
+    div button {
+      margin-left: -0.75rem;
     }
 
     mat-form-field {
       flex: 1;
+      min-width: 0;
     }
 
     form button {
@@ -80,7 +86,14 @@ export class DiscountCode {
 
   readonly cart = input.required<Cart>();
 
-  protected readonly whyRefused = whyRefused;
+  /** The code was put on or taken off, and with it what had the keyboard. */
+  readonly changed = output();
+
+  protected readonly outcome = computed(() => {
+    const { code, code_refused } = this.cart();
+    if (!code) return '';
+    return code_refused ? whyRefused(code_refused, code) : `${code} applied.`;
+  });
   protected readonly failed = signal(false);
 
   private readonly typed = signal({ code: '' });
@@ -99,6 +112,7 @@ export class DiscountCode {
         try {
           await this.basket.applyCode(code);
           discount().reset({ code: '' });
+          this.changed.emit();
           return undefined;
         } catch (error) {
           const refusal = refusalOf(error, 'unknown_code', 'code_needs_more', 'bad_code');
@@ -117,6 +131,7 @@ export class DiscountCode {
     this.failed.set(false);
     try {
       await this.basket.removeCode();
+      this.changed.emit();
     } catch {
       this.failed.set(true);
     }

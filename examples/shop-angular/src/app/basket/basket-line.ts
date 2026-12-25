@@ -65,6 +65,8 @@ import { MAX_QUANTITY } from './basket';
     }
 
     .change {
+      display: flex;
+      align-items: center;
       grid-column: 2 / -1;
       margin-left: -0.5rem;
     }

@@ -39,11 +39,13 @@ export class CataloguePage {
   private readonly router = inject(Router);
 
   /** What is searched for, from the address. */
-  readonly q = input<string>();
-  protected readonly searched = computed(() => this.q()?.trim() ?? '');
+  readonly q = input('', {
+    // The router gives an array when the address has several.
+    transform: (q?: string | string[]) => [q ?? ''].flat()[0].trim(),
+  });
 
   private readonly query = computed((): Record<string, string> => {
-    const q = this.searched();
+    const q = this.q();
     return q ? { q } : {};
   });
 
@@ -57,7 +59,7 @@ export class CataloguePage {
     computation: (products, last) => products ?? last?.value,
   });
 
-  private readonly typed = linkedSignal(() => ({ text: this.searched() }));
+  private readonly typed = linkedSignal(() => ({ text: this.q() }));
   protected readonly search = form(this.typed, {
     submission: {
       action: async (search) => {

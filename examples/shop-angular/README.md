@@ -27,8 +27,9 @@ it has no file for with `index.html`.
 
 The basket is the API's. The browser remembers only its number, in
 `localStorage`, so every tab has the same basket and it outlives them all.
-Changes to it are sent one at a time, and each answer is the whole basket. A
-basket that another tab has paid for leads to its order.
+Changes to it are sent one at a time, and each answer is the whole basket. The
+other tabs hear of it and load it again. A basket that another tab has paid
+for leads to its order, and Pay pays only the total it shows.
 
 Pages read the API with `httpResource`, and forms are signal forms. The app
 has no zone.js: what changes on the page is a signal.

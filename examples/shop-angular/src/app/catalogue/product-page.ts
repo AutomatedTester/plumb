@@ -50,7 +50,9 @@ export class ProductPage {
 
   /** What was last put in the basket from here. */
   protected readonly added = signal('');
+  protected readonly full = signal(false);
   protected readonly failed = signal(false);
+  protected readonly max = MAX_QUANTITY;
 
   private readonly wanted = linkedSignal<{ quantity: number | null }>(() => {
     this.slug();
@@ -73,6 +75,7 @@ export class ProductPage {
           const quantity = order.quantity().value();
           if (!product || quantity === null) return undefined;
           this.added.set('');
+          this.full.set(false);
           this.failed.set(false);
           try {
             await this.basket.add(product.sku, quantity);
@@ -80,10 +83,10 @@ export class ProductPage {
             return undefined;
           } catch (error) {
             if (refusalOf(error, 'bad_quantity')) {
-              const message = `A basket holds at most ${MAX_QUANTITY} of one product.`;
-              return { kind: 'full', message, fieldTree: order.quantity };
+              this.full.set(true);
+            } else {
+              this.failed.set(true);
             }
-            this.failed.set(true);
             return undefined;
           }
         },

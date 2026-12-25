@@ -1,4 +1,5 @@
 @use '@angular/material' as mat;
+@use 'theme-colors';
 
 html {
   // Follows the person's own setting.
@@ -7,8 +8,8 @@ html {
   @include mat.theme(
     (
       color: (
-        primary: mat.$green-palette,
-        tertiary: mat.$orange-palette,
+        primary: theme-colors.$primary-palette,
+        tertiary: theme-colors.$tertiary-palette,
       ),
       typography: (
         plain-family: 'Figtree Variable',
@@ -27,6 +28,7 @@ body {
 }
 
 h1 {
+  outline: none;
   margin: 0 0 1.5rem;
   font: var(--mat-sys-display-small);
 }
@@ -49,6 +51,7 @@ a:not([mat-button], [mat-flat-button], [matButton]) {
 // What was bought beside what it comes to.
 .beside {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2rem;
   align-items: start;
 

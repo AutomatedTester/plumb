@@ -10,7 +10,7 @@
 </form>
 
 @if (found.error()) {
-  <app-problem canRetry (retry)="found.reload()" />
+  <app-problem canRetry [retrying]="found.isLoading()" (retry)="found.reload()" />
 } @else if (products(); as products) {
   @if (products.length > 0) {
     <ul role="list" aria-label="Products" [class.stale]="found.isLoading()">
@@ -26,8 +26,10 @@
         </li>
       }
     </ul>
-  } @else if (!found.isLoading()) {
-    <p>No products match “{{ searched() }}”.</p>
+  } @else if (found.isLoading()) {
+    <app-loading />
+  } @else {
+    <p>No products match “{{ q() }}”.</p>
   }
 } @else {
   <app-loading />

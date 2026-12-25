@@ -1,9 +1,9 @@
-import { HttpClient, httpResource } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, httpResource } from '@angular/common/http';
 import { computed, DOCUMENT, effect, inject, Service, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { firstValueFrom, fromEvent, Observable } from 'rxjs';
+import { filter, firstValueFrom, fromEvent, merge, Observable } from 'rxjs';
 import { Quote } from '../shared/order-summary';
-import { Refusal, refusalOf } from '../shared/refusal';
+import { isRefusal, Refusal, refusalOf } from '../shared/refusal';
 
 /** The most of one product a basket holds. */
 export const MAX_QUANTITY = 99;
@@ -27,7 +27,18 @@ interface CartReply {
   cart: Cart;
 }
 
-const KEY = 'larkrise.cart';
+const KEY = 'larkrise.basket';
+
+/** What the browser keeps, for every tab: which cart it is, or the order the last one became. */
+interface Kept {
+  cart: string | null;
+  order?: number;
+  /** Different after each change, so that the other tabs hear of it. */
+  change: string;
+}
+
+/** The basket is not what the page showed when Pay was pressed. */
+export class BasketChanged extends Error {}
 
 /**
  * This browser's basket. The API keeps what is in it. The browser keeps which
@@ -36,9 +47,11 @@ const KEY = 'larkrise.cart';
 @Service()
 export class Basket {
   private readonly http = inject(HttpClient);
-  private readonly window = inject(DOCUMENT).defaultView!;
+  private readonly document = inject(DOCUMENT);
+  private readonly window = this.document.defaultView!;
 
-  private readonly id = signal(this.window.localStorage.getItem(KEY));
+  private kept = this.read();
+  private readonly id = signal(this.kept.cart);
   private readonly loaded = httpResource(() => (this.id() ? urlOf(this.id()!) : undefined), {
     parse: (body) => (body as CartReply).cart,
   });
@@ -51,15 +64,21 @@ export class Basket {
   readonly lines = computed(() => this.cart()?.quote.lines ?? []);
   readonly count = computed(() => this.lines().reduce((sum, line) => sum + line.quantity, 0));
   readonly error = computed(() => (this.id() === null ? undefined : this.loaded.error()));
+  readonly isLoading = this.loaded.isLoading;
 
-  /** The order that the last cart became in another tab, or that this one was not told of. */
+  /** The order that this basket became in another tab, or by a payment whose answer was lost. */
   readonly paidElsewhere = signal<number | null>(null);
 
   constructor() {
-    fromEvent<StorageEvent>(this.window, 'storage')
+    // Another tab changed the basket, or may have while this one was put aside.
+    merge(
+      fromEvent<StorageEvent>(this.window, 'storage').pipe(filter(({ key }) => key === KEY)),
+      fromEvent(this.document, 'visibilitychange').pipe(filter(() => !this.document.hidden)),
+    )
       .pipe(takeUntilDestroyed())
-      .subscribe(({ key, newValue }) => {
-        if (key === KEY) this.id.set(newValue);
+      .subscribe(() => {
+        this.catchUp();
+        void this.inTurn(() => this.refresh());
       });
     // The API does not have it any more.
     effect(() => {
@@ -67,33 +86,37 @@ export class Basket {
     });
   }
 
-  /** Asks the API again: another tab may have changed it. */
+  /** Loads the basket again, for a page that is opened or that could not load it. */
   reload(): void {
     this.loaded.reload();
   }
 
   add(sku: string, quantity: number): Promise<void> {
     const body = { sku, quantity };
+    const addTo = (id: string) =>
+      this.take(id, this.http.post<CartReply>(`${urlOf(id)}/items`, body));
     return this.inTurn(async () => {
       const id = this.id();
       if (id !== null) {
         try {
-          return await this.take(id, this.http.post<CartReply>(`${urlOf(id)}/items`, body));
+          return await addTo(id);
         } catch (error) {
           if (!refusalOf(error, 'unknown_cart', 'cart_closed')) throw error;
+          this.forget(id);
         }
       }
       const { cart } = await firstValueFrom(this.http.post<CartReply>('/api/carts', null));
-      const fresh = String(cart.id);
-      this.remember(fresh);
-      await this.take(fresh, this.http.post<CartReply>(`${urlOf(fresh)}/items`, body));
+      // Another tab may have started a basket meanwhile. Then this goes in that one.
+      this.catchUp();
+      if (this.id() === null) this.start(String(cart.id));
+      await addTo(this.id()!);
     });
   }
 
   /** Changes a line by so many, from what it holds by then, so that quick taps add up. */
   changeBy(sku: string, by: number): Promise<void> {
-    return this.change((url) => {
-      const line = this.lines().find((line) => line.sku === sku);
+    return this.change((url, { quote }) => {
+      const line = quote.lines.find((line) => line.sku === sku);
       const quantity = Math.min(Math.max((line?.quantity ?? 0) + by, 0), MAX_QUANTITY);
       return this.http.put<CartReply>(`${url}/items/${encodeURIComponent(sku)}`, { quantity });
     });
@@ -112,66 +135,133 @@ export class Basket {
   }
 
   /**
-   * Pays for the basket, and gives its order's number. The basket stays until
-   * `forget`, for the page that paid to be left first.
+   * Pays `total` for the basket, and gives its order's number. Throws
+   * `BasketChanged`, and pays nothing, when it comes to something else by now.
+   * The basket stays until `forget`, for the page that paid to be left first.
    */
-  checkOut(card: number, delivery: Delivery): Promise<{ order: number; forget: () => void }> {
+  checkOut(
+    card: number,
+    delivery: Delivery,
+    total: number,
+  ): Promise<{ order: number; forget: () => void }> {
     return this.inTurn(async () => {
       const id = this.id();
-      const forget = () => this.forget(id);
+      if (id === null) throw new BasketChanged();
+      const cart = await this.fetch(id);
+      if (cart.quote.total_cents !== total) throw new BasketChanged();
       try {
-        const url = `${urlOf(id ?? '')}/checkout`;
+        const url = `${urlOf(id)}/checkout`;
         const reply = this.http.post<{ order: { number: number } }>(url, { card, delivery });
-        return { order: (await firstValueFrom(reply)).order.number, forget };
+        const { order } = await firstValueFrom(reply);
+        return { order: order.number, forget: () => this.forget(id, order.number) };
       } catch (error) {
         // Paid for already, by a payment whose answer was lost or in another tab.
         const paid = refusalOf(error, 'cart_closed')?.order;
-        if (paid !== undefined) return { order: paid, forget };
-        if (refusalOf(error, 'cart_empty', 'unknown_cart')) this.reload();
-        throw error;
+        if (paid === undefined) throw error;
+        return { order: paid, forget: () => this.forget(id, paid) };
       }
     });
   }
 
-  private change(request: (url: string) => Observable<CartReply>): Promise<void> {
+  private change(request: (url: string, cart: Cart) => Observable<CartReply>): Promise<void> {
     return this.inTurn(async () => {
       const id = this.id();
       if (id === null) return;
       try {
-        await this.take(id, request(urlOf(id)));
+        const cart = this.cart() ?? (await this.fetch(id));
+        await this.take(id, request(urlOf(id), cart));
       } catch (error) {
         const over = refusalOf(error, 'unknown_cart', 'cart_closed');
         if (!over) throw error;
+        this.forget(id, over.order);
         this.paidElsewhere.set(over.order ?? null);
-        this.forget(id);
       }
     });
   }
 
+  /** Shows the cart a change left, and tells the other tabs. */
   private async take(id: string, reply: Observable<CartReply>): Promise<void> {
     const { cart } = await firstValueFrom(reply);
-    if (this.id() === id) this.loaded.set(cart);
+    if (this.id() !== id) return;
+    this.loaded.set(cart);
+    this.keep({ cart: id });
   }
 
-  /** One change at a time, each from where the last one left the cart. */
+  private async fetch(id: string): Promise<Cart> {
+    const { cart } = await firstValueFrom(this.http.get<CartReply>(urlOf(id)));
+    if (this.id() === id) this.loaded.set(cart);
+    return cart;
+  }
+
+  /** Asks the API for the cart, and leaves the page as it is when that fails. */
+  private async refresh(): Promise<void> {
+    const id = this.id();
+    if (id === null) return;
+    try {
+      await this.fetch(id);
+    } catch (error) {
+      if (refusalOf(error, 'unknown_cart')) this.forget(id);
+    }
+  }
+
+  /** One change at a time, each from where the last one left the basket. */
   private inTurn<T>(change: () => Promise<T>): Promise<T> {
-    const turn = this.last.then(change, change);
+    const turn = this.last.then(async () => {
+      this.catchUp();
+      try {
+        return await change();
+      } catch (error) {
+        // An answer that was lost may have been to a change that was made.
+        if (error instanceof HttpErrorResponse && !isRefusal(error)) await this.refresh();
+        throw error;
+      }
+    });
     this.last = turn.catch(() => undefined);
     return turn;
   }
   private last: Promise<unknown> = Promise.resolve();
 
-  private remember(id: string): void {
-    this.window.localStorage.setItem(KEY, id);
+  private start(id: string): void {
+    this.keep({ cart: id });
     this.paidElsewhere.set(null);
     this.id.set(id);
   }
 
-  /** Lets go of a cart, unless another has taken its place. */
-  private forget(id: string | null): void {
-    if (this.id() !== id) return;
-    this.window.localStorage.removeItem(KEY);
+  /** Lets go of a cart, and of nothing else that has taken its place. */
+  private forget(id: string | null, order?: number): void {
+    this.catchUp();
+    if (id === null || this.id() !== id) return;
+    this.keep({ cart: null, order });
     this.id.set(null);
+  }
+
+  /** Follows what another tab has kept since this one last looked. */
+  private catchUp(): void {
+    const now = this.read();
+    if (now.change === this.kept.change) return;
+    this.kept = now;
+    if (now.cart === this.id()) return;
+    this.paidElsewhere.set(now.order ?? null);
+    this.id.set(now.cart);
+  }
+
+  // A browser that blocks a site's storage throws. The basket then lasts as long as the page.
+  private read(): Kept {
+    const before = this.kept ?? { cart: null, change: '' };
+    try {
+      return JSON.parse(this.window.localStorage.getItem(KEY) ?? 'null') ?? before;
+    } catch {
+      return before;
+    }
+  }
+
+  private keep(what: Omit<Kept, 'change'>): void {
+    this.kept = { ...what, change: `${Date.now()}-${Math.random()}` };
+    try {
+      this.window.localStorage.setItem(KEY, JSON.stringify(this.kept));
+    } catch {
+      // See `read`.
+    }
   }
 }
 
