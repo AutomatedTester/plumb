@@ -76,7 +76,9 @@ impl<'a> Front<'a> {
             }
             ProbeMessage::Version { version } => seen.version = *version,
             ProbeMessage::TreeDiff { diff } => seen.version = diff.to_version,
-            ProbeMessage::Log { .. } | ProbeMessage::ClockEscaped { .. } => {}
+            ProbeMessage::Log { .. }
+            | ProbeMessage::ClockEscaped { .. }
+            | ProbeMessage::HydrationUnknown { .. } => {}
         }
     }
 

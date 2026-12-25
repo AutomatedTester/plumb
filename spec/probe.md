@@ -66,6 +66,8 @@ globalThis.__spulProbe = {
   | `clock.advance` | `ProbeClockState`: `{ now_ms, fired, pending, next_due_ms }` |
   | `clock.now` | `ProbeClockState` |
   | `navigation.ended` | `null` |
+  | `import.started` | `null` |
+  | `import.ended` | `null` |
 
   `hitTest`'s `x` and `y` are viewport CSS pixels, the same space as a
   `Node`'s `bounds`. `register` declares app work: periodic work is never
@@ -77,13 +79,25 @@ globalThis.__spulProbe = {
 - `navigation.ended` tells the top-level document that its navigation to
   `url` is over and brought no new page (see "Leaving the page").
 
+- `import.started` tells a document that the browser reported a request of
+  its own for `url`, code that it asked for after its HTML: a script, a
+  style sheet or a preload. `called` says that the browser reported a call to
+  `import()`. Chrome does. Firefox cannot tell one from what a module needs,
+  so there it is true only for the first module asked for since the page was
+  last idle. The probe reports the page busy with
+  `import GET <url>` before it replies. The daemon takes no `idle` for the
+  page's last word while one is unanswered.
+- `import.ended` tells it that this request is over. `loaded` says that it
+  brought the code. The page then stays busy until that code has run (see
+  "Code on demand").
+
 - A missing hook, a missing handler, a thrown error or a rejected promise
   is a tool error, never a pass or a fail.
 
 ## Busy reasons
 
 A `busy` message lists why the page is not settled. Most reasons are free
-text for people to read, such as `fetch GET /api/cart`. Five have a fixed
+text for people to read, such as `fetch GET /api/cart`. Six have a fixed
 meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 
 - `load`: the probe is fresh and its page has not fired `load`. The first
@@ -123,6 +137,74 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   the page's own handlers run. The daemon settles on the idle after it,
   as it does after an input's mark. A push runs in a service worker,
   which has no probe; platforms.md says how Spul settles after one.
+- `hydration`: the document came from a server, and the framework that will
+  take over its markup has not done so yet (see "Hydration").
+
+### Code on demand
+
+Code a page loads on demand is work too, from when it is asked for until it
+has run or failed, with the reason `import GET <url>`, so a screen is not
+taken for settled while the code that draws it is on its way. An `import()`
+is syntax that a page cannot watch, so the browser's network events say when
+each request starts and ends, and the daemon passes them on with
+`import.started` and `import.ended`: for each script, style sheet and preload
+a document asks for, but not for what its own HTML named.
+
+Then the code has to run:
+
+- A script element says so itself, with `load` or `error`.
+- For a call to `import()`, the probe imports the same URL again, which
+  resolves or rejects once the module has run, as the page's module map
+  answers it. It does so only once every such request has ended and only if
+  none failed, and never for a URL that a script or link element has had, or
+  that an import map would change. After a failure the browser would ask the server again, and
+  could run code that the page never ran. So nothing is asked for or run
+  that the page did not ask for or run itself.
+- For everything else, such as imports that overlap in Firefox, and after a failure,
+  the probe gives the page two more real frames.
+
+Code that is there and awaits something that nothing pending will bring, such
+as a timer of the virtual clock, does not hold the page for ever: once only that
+is left, the wait ends after thirty real frames, about half a second. Two
+would not do, as a large module can take longer to compile on a busy machine.
+
+An answer can wait for the clock to move (a delay in the world, a service's
+own timer), and settling does not wait for that answer. So neither
+`hydration` nor an `import` keeps the page from settling while all that is
+left are requests whose answers wait for the clock: the page may be held up
+by them, and only `clock.advance` can end it. An `import` is such a request
+itself, and its reason names it as a `fetch`'s does.
+
+## Hydration
+
+A page rendered on a server shows its controls before any script has run.
+A tap that lands before the framework has attached its handlers does
+nothing, or, worse, does what the bare HTML says, such as submitting a form.
+So the probe holds the page busy with `hydration` until what the server sent
+is live:
+
+- The probe knows a page is one a framework will hydrate from marks the
+  framework itself leaves in the document, and that it has hydrated from
+  what the framework itself sets. Neither needs a change to the app.
+- Each root in the document is waited for, and each part that streams in
+  later counts from when it arrives. Where the framework hydrates a page in
+  pieces, all the pieces it means to hydrate now are waited for.
+- A part the app puts off until something happens is not waited for once only
+  such parts are left. One put off until it is seen or touched is made live
+  by the input that reaches it, and the input's own settling covers that. One
+  put off until something an input does not bring about (a delay, a media
+  query, a condition of the app's) can lose a tap, for a person too: the
+  probe logs a warning that names it, and does not wait.
+- A page that no framework will hydrate, such as one from Rails or Django,
+  is not waited for. When a framework fails to start (its scripts have run
+  or failed, and nothing is left that could hydrate the page), the probe
+  stops waiting and logs a warning: the dead controls are the app's failure,
+  for the test to find.
+- When the probe can see that a framework will hydrate the page and cannot
+  tell when it has (a version it does not know, say), it does not guess. It
+  sends `hydration.unknown` with the framework's name and stops waiting for
+  it. The daemon logs a warning and declares `hydration: <framework>` as
+  nondeterminism.
 
 ## Leaving the page
 
@@ -253,6 +335,10 @@ loaded at start-up with no change to the application:
   `sitecustomize.py` loads the probe and then imports any `sitecustomize`
   the interpreter would otherwise have found.
 
+- Ruby (3.3 or later): Spul puts the probe's directory first on `RUBYLIB`
+  and adds `-rspul_probe` to any `RUBYOPT` the service has, so `bundle exec`
+  and binstubs load it too.
+
 Probes for different languages
 follow this one contract, and one conformance suite checks each. The
 messages are `ServiceProbeMessage` (probe to daemon) and
@@ -285,7 +371,8 @@ A service can run several processes: workers forked by gunicorn or Node.js
 connects on its own with its own `pid`, and a process forked after its
 parent connected reconnects in the child (`os.register_at_fork` in
 Python). The service is idle when every connected process is idle, and
-its clock moves when every process's clock has. A probe that cannot
+its clock moves when every process's clock has. A service's workers
+([`services.md`](services.md)) are processes of it like these. A probe that cannot
 connect, or whose variables are missing, leaves the service running
 unchanged and reports nothing: the daemon then treats the service as one
 without a probe.
@@ -300,6 +387,22 @@ without a probe.
   when `items` is empty, leaving out items marked `periodic`.
   `next_due_ms` is when the earliest timer not yet due falls due, leaving
   out periodic work, so advancing to the next timer ends.
+- A job can be queued in one process and run in another, which the first
+  cannot see. So a job that waits to run is an item with `queued` true, whose
+  `id` is the queue and the job's `id` from its `record`s with a space
+  between. The daemon stops counting such an item, whichever process reports
+  it, once the service's processes together have recorded that job `started`
+  as many times as `queued`, whatever order the messages arrive in. The
+  process that runs the job reports it as an item without `queued` before it
+  records `started`, and that one counts until it ends. A probe that only
+  ever sees jobs run where they were queued can leave `queued` out.
+- Where the queue has room for it, the probe sends the trace along with the
+  job, so the job runs in the trace it was queued in. A job scheduled for
+  later is not work until it is due: `next_due_ms` counts it instead.
+- A queue library that looks for work over and over does so on real time, a
+  different number of times in each run. The statements it runs to look for
+  jobs, to claim them and to say it is alive are not recorded as queries:
+  the `job` records tell that story.
 - Each probe offers the application one call to declare work, in its own
   language's style (such as `declare(id)`, which returns a function that
   ends it). Work declared with the name of one of `welcome`'s `periodic`
@@ -321,6 +424,11 @@ without a probe.
 - `escaped`: a time source, thread or native extension the probe could not
   take over, once per kind. The daemon records it on the clock stream and
   declares it as nondeterminism.
+- `blocked`: a connection to another machine that did not go through Spul's
+  proxy, which the probe refused, each time ([`services.md`](services.md),
+  "Requests to the outside"). `host` is the name the service asked for, or
+  the address when the probe saw no name. The daemon records it as a refused
+  request.
 - `log`: as in the page.
 
 ### What the daemon asks
@@ -336,7 +444,14 @@ without a probe.
   `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval` and
   `setImmediate`; in Python `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
-  `utcnow` and `date.today`, and the asyncio loop's clock and timers.
+  `utcnow` and `date.today`, and the asyncio loop's clock and timers; in
+  Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
+  `DateTime.now`, `Process.clock_gettime` for the real and monotonic
+  clocks, `sleep`, `Random`, `Kernel#rand` and `SecureRandom`. A wait with a
+  deadline inside Ruby's own library (`Queue#pop`, `ConditionVariable#wait`,
+  `Thread#join`, `IO.select`) keeps to real time, and so does
+  `Timeout.timeout`, so that a server's idle threads and its database's
+  timeouts still work.
   Anything else that reads time or schedules on it is reported as
   `escaped`. Under a real clock it takes nothing over and only reports.
 - A `reply` with `error` instead of `result` is a tool error, never a pass
