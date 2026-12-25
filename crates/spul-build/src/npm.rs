@@ -310,7 +310,15 @@ impl Npm {
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
         }
-        crate::timing::output(&self.commands, tool, &mut cmd, None).map_err(|e| {
+        // Windows starts a script by its path with a shell, whose failure to
+        // find it would pass for the script's own.
+        let program = Path::new(cmd.get_program());
+        let ran = if program.is_absolute() && !program.is_file() {
+            Err(std::io::ErrorKind::NotFound.into())
+        } else {
+            crate::timing::output(&self.commands, tool, &mut cmd, None)
+        };
+        ran.map_err(|e| {
             let hint = match (p.manager, e.kind()) {
                 (Manager::Npm, _) => "",
                 (_, std::io::ErrorKind::NotFound) => {
