@@ -15,11 +15,10 @@ use spul_protocol::{
     tool::{ToolError, ToolResult},
 };
 
-use crate::aliases::Aliases;
 use crate::built::{Built, Files};
 use crate::driver::Config;
 use crate::projects::{self, Manager, Package};
-use crate::world::{closure, normalize, resolve};
+use crate::world::{normalize, resolve, Modules};
 use crate::{files, junit, one_by_one, runners, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at a project's root that feed the hash of each of its packages:
@@ -200,7 +199,7 @@ struct Tree<'p> {
     packages: &'p [Package],
     /// Each package's place among them, by its directory.
     at: BTreeMap<PathBuf, usize>,
-    aliases: Aliases,
+    modules: Modules,
 }
 
 impl<'p> Tree<'p> {
@@ -210,7 +209,7 @@ impl<'p> Tree<'p> {
             root: normalize(root),
             packages,
             at: dirs.zip(0..).collect(),
-            aliases: Aliases::new(root),
+            modules: Modules::new(&normalize(root)),
         }
     }
 
@@ -278,7 +277,7 @@ impl<'p> Tree<'p> {
                 if let Some(id) = package_of(&spec).and_then(|name| names.get(name)) {
                     deps.insert(id.clone());
                 }
-                let mut paths = self.aliases.paths(dir, &spec);
+                let mut paths = self.modules.aliases.paths(dir, &spec);
                 if spec.starts_with('.') {
                     let path = normalize(&dir.join(bare(&spec)));
                     // Most are of its own files, which are inputs already.
@@ -305,7 +304,7 @@ impl<'p> Tree<'p> {
         }
         // Code it takes from elsewhere in the repository by its path.
         if !outside.is_empty() {
-            let (read, imported) = closure(&self.root, outside);
+            let (read, imported) = self.modules.closure(outside);
             files.extend(read);
             let imported = imported.iter();
             deps.extend(imported.filter_map(|name| names.get(name.as_str()).cloned()));
