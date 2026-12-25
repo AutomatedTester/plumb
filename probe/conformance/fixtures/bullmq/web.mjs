@@ -1,8 +1,9 @@
 // The shop's web server: it takes orders, and leaves the mail to the worker.
 
 import { createServer } from "node:http";
-import { Worker } from "bullmq";
-import { connection, exports_, flows, mail, orders } from "./queue.mjs";
+import { Queue, Worker } from "bullmq";
+import { Redis } from "ioredis";
+import { connection, exports_, films, flows, follow, followed, mail, orders, stock, teller } from "./queue.mjs";
 
 /** Takes exports off their queue by hand, a request at a time. */
 const exporter = new Worker("exports", null, { connection });
@@ -40,7 +41,54 @@ const routes = {
     await job.moveToCompleted("done", "web", false);
     return id(job);
   },
+  // Its copy is on disk for now, and goes to a customer who is slow to fetch it later.
+  "POST /exports/later": async () => {
+    const job = await exporter.getNextJob("web");
+    await job.moveToDelayed(Date.now() + 60_000, "web");
+    return id(job);
+  },
+  "POST /exports/take": async () => id(await exporter.getNextJob("web")),
+  "POST /exports/done": async ({ job }) => (await exports_.getJob(job)).moveToCompleted("done", "web", false).then(() => null),
   "POST /digest": async () => id(await orders.upsertJobScheduler("digest", { every: 3_600_000 }, { name: "digest" })),
+  "POST /weekly": async ({ day }) => id(await orders.upsertJobScheduler("weekly", { pattern: `0 9 * * ${day}` }, { name: "weekly" })),
+  "POST /weekly/stop": async () => orders.removeJobScheduler("weekly"),
+  "POST /reminders/clean": async () => mail.clean(-86_400_000, 0, "delayed"),
+  // The same customer can be on a list twice.
+  "POST /reminders/all": async ({ emails }) => {
+    const jobs = await mail.addBulk(emails.map((email) => ({ name: "reminder", data: { email }, opts: { jobId: `reminder-${email}` } })));
+    return { jobs: jobs.map((job) => job.id) };
+  },
+  "POST /prices/all": async ({ prices }) =>
+    void (await mail.addBulk(prices.map((price) => ({ name: "price", data: { price }, opts: { delay: 60_000, deduplication: { id: "price", replace: true } } })))),
+  // What is packed again is not picked again.
+  "POST /packages/again": async ({ order }) => {
+    const pick = { name: "pick", queueName: "orders", data: {}, opts: { jobId: `pick-${order}` } };
+    await flows.add({ name: "pack", queueName: "orders", opts: { jobId: `pack-${order}` }, children: [pick] });
+  },
+  "POST /packages/followed": async (_, request) => {
+    follow(request.headers.traceparent);
+    await followed.add({ name: "pack", queueName: "orders", opts: {}, children: [{ name: "pick", queueName: "orders", opts: {}, data: {} }] });
+  },
+  "POST /packages/cancel": async ({ job }) => (await orders.getJob(job)).remove(),
+  "POST /packages/as-is": async ({ job }) => (await orders.getJob(job)).removeUnprocessedChildren(),
+  "POST /packages/lost": async () => {
+    const [job] = await orders.addBulk([{ name: "pick", data: {}, opts: { parent: { id: "gone", queue: "bull:orders" } } }]).catch(() => []);
+    return id(job);
+  },
+  "POST /gifts": async () => id(await orders.add("gift", {})),
+  "POST /films": async () => id(await films.add("film", {})),
+  "POST /stock": async ({ changes }) => {
+    for (const change of changes) await stock.add("count", { change }, { deduplication: { id: "count", keepLastIfActive: true } });
+  },
+  "POST /tell": async () => id(await teller.add("tell", { shop: `http://127.0.0.1:${server.address().port}` })),
+  "POST /told": async () => null,
+  // The audit log is on a server that is down, which must stop nothing else.
+  "POST /audit": async () => {
+    const down = new Redis("redis://127.0.0.1:1", { maxRetriesPerRequest: null });
+    const audit = new Queue("audit", { connection: down });
+    for (const it of [down, audit]) it.on("error", () => {});
+    audit.add("audited", {}).catch(() => {});
+  },
 };
 
 const server = createServer(async (req, res) => {
@@ -48,7 +96,7 @@ const server = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk;
   res.setHeader("content-type", "application/json");
   try {
-    const answer = await routes[`${req.method} ${req.url}`](JSON.parse(body));
+    const answer = await routes[`${req.method} ${req.url}`](JSON.parse(body), req);
     res.end(JSON.stringify(answer ?? null));
   } catch (error) {
     console.error(error);

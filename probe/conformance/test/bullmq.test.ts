@@ -33,23 +33,29 @@ const test = (name: string, fn: (t: TestContext) => Promise<void>) => nodeTest(n
 interface Part {
   conn: Connection;
   post(path: string, body?: object): Promise<any>;
+  /** Welcomes the process that is the `n`th to connect, from 0. */
+  join(n: number): Promise<Connection>;
 }
 
-/** Starts the shop's web server, on a database of its own; its worker starts when asked. */
-async function shop(t: TestContext): Promise<{ web: Part; worker(): Promise<Part> }> {
+/** Starts the shop's web server (or the whole shop, `alone.mjs`), on a database of its own; its worker starts when asked. */
+async function shop(t: TestContext, file = "web.mjs"): Promise<{ web: Part; worker(): Promise<Part> }> {
   const url = redis!.url(shops++);
   const daemon = await FakeDaemon.start();
   t.after(() => daemon.stop());
   let parts = 0;
+  const join = async (n: number): Promise<Connection> => {
+    const conn = await daemon.connection(n);
+    await conn.waitFor((m) => m.type === "hello", "hello");
+    conn.welcome({ now_ms: START, seed: 7 });
+    return conn;
+  };
   const start = async (file: string): Promise<Part> => {
     const path = fileURLToPath(new URL(`../fixtures/bullmq/${file}`, import.meta.url));
     const probe: ProbeUnderTest = { ...node, start: [process.execPath, path] };
     const env = { REDIS_URL: url, SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: file, SPUL_SERVICE: "shop" };
     const starting = Service.start(probe, env);
     starting.then((s) => t.after(() => s.stop())).catch(() => {});
-    const conn = await daemon.connection(parts++);
-    await conn.waitFor((m) => m.type === "hello", "hello");
-    conn.welcome({ now_ms: START, seed: 7 });
+    const conn = await join(parts++);
     const service = await starting;
     t.after(() => {
       assert.deepEqual(conn.invalid, [], "every message matches the schema");
@@ -63,9 +69,9 @@ async function shop(t: TestContext): Promise<{ web: Part; worker(): Promise<Part
       await conn.waitFor(answered, `the answer to ${route}`, from);
       return JSON.parse(answer.body);
     };
-    return { conn, post };
+    return { conn, post, join };
   };
-  return { web: await start("web.mjs"), worker: () => start("worker.mjs") };
+  return { web: await start(file), worker: () => start("worker.mjs") };
 }
 
 const steps = (conn: Connection) => conn.records().filter((r) => r.body.kind === "job");
@@ -226,4 +232,141 @@ test("each run of a schedule queues the next", async (t) => {
   await idle(conn);
   await conn.command({ type: "clock.advance", to_ms: START + HOUR });
   await step(conn, "finished", "digest", 1);
+});
+
+test("a job that cannot be added does not hold up another", async (t) => {
+  const { web } = await shop(t, "alone.mjs");
+  await web.post("/audit");
+  await web.post("/orders", { email: "ada@example.com" });
+  await step(web.conn, "finished", "receipt");
+});
+
+test("a job that takes long keeps its worker while the clock stands still", async (t) => {
+  const { web, worker } = await shop(t);
+  const { conn } = await worker();
+  await web.post("/films");
+  await step(conn, "finished", "film");
+  assert.deepEqual(said(conn), ["started film", "finished film"]);
+});
+
+test("a schedule set again is queued once, and one changed or removed is cancelled", async (t) => {
+  const { web } = await shop(t);
+  const { job } = await web.post("/weekly", { day: 1 });
+  assert.deepEqual(await web.post("/weekly", { day: 1 }), { job });
+  const { job: changed } = await web.post("/weekly", { day: 2 });
+  await web.post("/weekly/stop");
+  assert.deepEqual(
+    steps(web.conn).map((r) => [r.body.phase, r.body.id]),
+    [["queued", job], ["cancelled", job], ["queued", changed], ["cancelled", changed]],
+  );
+});
+
+test("jobs cleaned off a queue are cancelled", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/reminders", { email: "ada@example.com", hours: 2 });
+  await web.post("/reminders/clean");
+  assert.deepEqual(said(web.conn), ["queued reminder", "cancelled reminder"]);
+});
+
+test("jobs added together with one that is there already are queued once", async (t) => {
+  const { web } = await shop(t);
+  const { jobs } = await web.post("/reminders/all", { emails: ["ada@example.com", "bo@example.com", "ada@example.com"] });
+  assert.deepEqual(jobs, ["reminder-ada@example.com", "reminder-bo@example.com", "reminder-ada@example.com"]);
+  assert.deepEqual(steps(web.conn).map((r) => [r.body.phase, r.body.id]), jobs.slice(0, 2).map((id: string) => ["queued", id]));
+});
+
+test("jobs added together take the place of those before them", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/prices/all", { prices: [1] });
+  await web.post("/prices/all", { prices: [2, 3] });
+  const [first, ...rest] = steps(web.conn);
+  assert.deepEqual(rest.map((r) => r.body.phase), ["cancelled", "queued"]);
+  assert.equal(rest[0]!.body.id, first!.body.id);
+});
+
+test("a job below one that is not there is not queued", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/packages/lost");
+  assert.deepEqual(said(web.conn), []);
+});
+
+test("a flow added again queues nothing", async (t) => {
+  const { web, worker } = await shop(t);
+  for (const _ of [1, 2]) await web.post("/packages/again", { order: 7 });
+  assert.deepEqual(said(web.conn), ["queued pick"]);
+  const { conn } = await worker();
+  await step(conn, "finished", "pack");
+  await idle(conn);
+});
+
+test("a flow that is removed takes the jobs below it along", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/packages/cancel", await web.post("/packages", { parts: ["cup", "saucer"] }));
+  assert.deepEqual(said(web.conn), ["queued pick", "queued pick", "cancelled pick", "cancelled pick"]);
+});
+
+test("a flow's last job is queued when nothing is left below it", async (t) => {
+  const { web, worker } = await shop(t);
+  await web.post("/packages/as-is", await web.post("/packages", { parts: ["cup"] }));
+  assert.deepEqual(said(web.conn), ["queued pick", "cancelled pick", "queued pack"]);
+  const { conn } = await worker();
+  await step(conn, "finished", "pack");
+});
+
+test("a job that waits for others it adds as it runs is queued once they are done", async (t) => {
+  const { web, worker } = await shop(t);
+  const { conn } = await worker();
+  await web.post("/gifts");
+  await step(conn, "finished", "gift", 1);
+  await idle(conn);
+  const gift = [...said(web.conn), ...said(conn)].filter((it) => it.endsWith(" gift"));
+  assert.deepEqual(gift, ["queued gift", "started gift", "finished gift", "queued gift", "started gift", "finished gift"]);
+});
+
+test("the last of the jobs left out while one ran is queued as it ends", async (t) => {
+  const { web, worker } = await shop(t);
+  const { conn } = await worker();
+  await web.post("/stock", { changes: [1] });
+  await step(conn, "started", "count");
+  await web.post("/stock", { changes: [2, 3] });
+  assert.deepEqual(said(web.conn), ["queued count"]);
+  const again = await step(conn, "finished", "count", 1);
+  assert.equal(again.origin.trace_id, TRACE_ID);
+  assert.deepEqual(said(conn), ["started count", "finished count", "queued count", "started count", "finished count"]);
+  await idle(conn);
+});
+
+test("a job taken by hand can be put off, or completed by another request", async (t) => {
+  const { web } = await shop(t);
+  await web.post("/exports");
+  await web.post("/exports/later");
+  assert.deepEqual(said(web.conn), ["queued export", "started export", "finished export", "queued export"]);
+  assert.equal(dueIn(steps(web.conn).at(-1)!), MINUTE);
+  await web.conn.command({ type: "clock.advance", to_ms: START + MINUTE });
+  await web.post("/exports/done", await web.post("/exports/take"));
+  assert.deepEqual(said(web.conn).slice(4), ["started export", "finished export"]);
+  await idle(web.conn);
+});
+
+test("a processor in a process of its own is in the job's trace", async (t) => {
+  const { web, worker } = await shop(t);
+  await worker();
+  await web.post("/tell");
+  const processor = await web.join(2);
+  const told = await web.conn.waitFor<RecordMessage>(
+    (m) => m.type === "record" && (m as RecordMessage).body.phase === "received" && (m as RecordMessage).body.path === "/told",
+    "the processor's request",
+  );
+  assert.equal(told.origin.trace_id, TRACE_ID);
+  assert.deepEqual(processor.invalid, []);
+});
+
+test("a flow that carries OpenTelemetry's context runs in its trace", async (t) => {
+  const { web, worker } = await shop(t);
+  await web.post("/packages/followed");
+  assert.deepEqual(said(web.conn), ["queued pick"]);
+  const { conn } = await worker();
+  const finished = await step(conn, "finished", "pack");
+  assert.equal(finished.origin.trace_id, TRACE_ID);
+  assert.ok(said(conn).includes("queued pack"));
 });
