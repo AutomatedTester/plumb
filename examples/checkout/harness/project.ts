@@ -275,12 +275,12 @@ function ownRepository(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** The environment without what the test run around this one put there: its
- * daemon, its hash, its logs, and its reporters, which would report a
- * project's tests as its own. Recording is for the suite's own tapes, not a
- * project's. */
+ * daemon, its hash, its logs, its reporters, which would report a project's
+ * tests as its own, and its share of the files, when several machines share
+ * them. Recording is for the suite's own tapes, not a project's. */
 export function environment(): NodeJS.ProcessEnv {
   const { SPUL_URL, SPUL_DAEMON_BUILD, SPUL_DEP_HASH, SPUL_LOG_DIR, SPUL_TIMINGS, SPUL_RECORD_TAPES, NODE_TEST_CONTEXT, NODE_OPTIONS, ...env } =
     ownRepository(process.env);
-  const options = NODE_OPTIONS?.replace(/"?--test-reporter(-destination)?=[^\s"]*"?/g, "").trim();
+  const options = NODE_OPTIONS?.replace(/"?--test-(reporter|reporter-destination|shard)=[^\s"]*"?/g, "").trim();
   return { ...env, ...(options ? { NODE_OPTIONS: options } : {}), SPUL_BIN: spul() };
 }

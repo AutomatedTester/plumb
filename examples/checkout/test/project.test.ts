@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { Project } from "../harness/project.ts";
+import { environment, Project } from "../harness/project.ts";
 
 const repo = resolve(import.meta.dirname, "../../..");
 const bin = process.env["SPUL_BIN"];
@@ -77,6 +77,16 @@ test("a project goes when it cannot be made, and when its process is stopped", (
   } finally {
     rmSync(tmp, { recursive: true });
   }
+});
+
+test("a project's own tests are neither reported nor shared out as the ones around it", { skip: bin ? false : "set SPUL_BIN" }, (t) => {
+  const before = process.env["NODE_OPTIONS"];
+  t.after(() => {
+    if (before === undefined) delete process.env["NODE_OPTIONS"];
+    else process.env["NODE_OPTIONS"] = before;
+  });
+  process.env["NODE_OPTIONS"] = "--test-shard=1/2 --no-warnings --test-reporter=spec --test-reporter-destination=stdout";
+  assert.equal(environment()["NODE_OPTIONS"], "--no-warnings");
 });
 
 test("runs of one second are listed in the order they started", (t) => {
