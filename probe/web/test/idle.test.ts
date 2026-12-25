@@ -7,6 +7,8 @@ import {
   installIdle,
   MOVING_MS,
   nextFrame,
+  AWAIT_FRAMES,
+  RUN_FRAMES,
   registerIdleHandlers,
   SETTING_OFF_MS,
   TASK_CHECK_MS,
@@ -1364,4 +1366,81 @@ test("the clock probe's tasks are not the page's, whichever probe came first", a
   assert.ok(!p.sent.some((m) => m.type === "busy"));
   await p.deliver();
   assert.ok(ran);
+});
+
+/** A page that has loaded, and what imports its modules again. */
+function withCode() {
+  const w = fakeWindow();
+  Object.assign(w.win.document, { readyState: "complete" });
+  const { t, sent } = tracker();
+  const imported: string[] = [];
+  const runs = new Map<string, () => void>();
+  const code = installIdle(w.win as never, t, (url) => {
+    imported.push(url);
+    return new Promise((run) => runs.set(url, () => run(null)));
+  });
+  const frames = async (n: number) => {
+    for (; n > 0; n--) {
+      w.runFrames();
+      await tick();
+    }
+  };
+  return { sent, code, imported, runs, frames };
+}
+
+const QUIET = { type: "idle", version: 1 };
+
+test("an import is busy from when the daemon tells of it, at once, until it has run", async () => {
+  const p = withCode();
+  await tick();
+  p.code.started("http://app.test/page.js", true);
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["import GET http://app.test/page.js"] });
+  p.code.ended("http://app.test/page.js", true);
+  await p.frames(RUN_FRAMES + 2);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  p.runs.get("http://app.test/page.js")!();
+  await p.frames(1);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("a module is imported again only once all that was asked for has come", async () => {
+  const p = withCode();
+  p.code.started("/page.js", true);
+  p.code.ended("/page.js", true);
+  p.code.started("/part.js", false);
+  await p.frames(10);
+  assert.deepEqual(p.imported, []);
+  p.code.ended("/part.js", true);
+  await p.frames(RUN_FRAMES);
+  assert.deepEqual(p.imported, ["/page.js"]);
+});
+
+test("nothing is imported again when something it may need has failed", async () => {
+  const p = withCode();
+  p.code.started("/page.js", true);
+  p.code.started("/part.js", false);
+  p.code.ended("/page.js", true);
+  p.code.ended("/part.js", false);
+  await p.frames(10);
+  assert.deepEqual(p.imported, []);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("one that failed does not end the wait for the others", async () => {
+  const p = withCode();
+  p.code.started("/gone.js", true);
+  p.code.started("/page.js", true);
+  p.code.ended("/gone.js", false);
+  await p.frames(AWAIT_FRAMES * 2);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+});
+
+test("code that awaits what never comes is let go", async () => {
+  const p = withCode();
+  p.code.started("/page.js", true);
+  p.code.ended("/page.js", true);
+  await p.frames(AWAIT_FRAMES - 1);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  await p.frames(RUN_FRAMES + 3);
+  assert.deepEqual(p.sent.at(-1), QUIET);
 });
