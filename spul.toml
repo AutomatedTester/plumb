@@ -64,6 +64,12 @@ inputs = ["e2e/src"]
 [build.targets."npm:@spul/shop-react"]
 inputs = ["e2e/src", "examples/shop/suite"]
 deps = ["cargo:spul", "npm:shop-react", "npm:@spul/client", "py:checkout-pricing", "npm:@spul/probe-node", "py:spul-probe"]
+
+# The Angular shop: the suite on the single-page app's production build
+# (examples/shop-angular), in front of the checkout's services.
+[build.targets."npm:@spul/shop-angular"]
+inputs = ["e2e/src", "examples/shop/suite"]
+deps = ["cargo:spul", "npm:@spul/client", "npm:shop-angular", "py:checkout-pricing", "npm:@spul/probe-node", "py:spul-probe"]
 world = true
 env = [
   "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES",
@@ -348,6 +354,16 @@ clock = { soon_ms = 300 }
 [world.overrides.fixtures.shop-next-mail]
 match = { method = "POST", url = "https://api.resend.com/emails" }
 response = { status = 200, json = { id = "receipt" } }
+
+# The Angular shop is files that a static host serves, with the cart answering
+# /api on the same origin. So here the build answers on the cart's.
+[[world.overrides]]
+tests = "@spul/shop-angular::*"
+slice = "checkout"
+
+[world.overrides.fixtures.shop-angular]
+match = { url = "http://cart/*" }
+response = { dir = "examples/shop-angular/dist/shop-angular/browser", fallback = "index.html", except = ["/api/*"] }
 
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
