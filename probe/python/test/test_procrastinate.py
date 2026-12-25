@@ -16,6 +16,9 @@ pytestmark = needs("procrastinate")
 
 MINUTES = 60_000
 
+#: psycopg's async connections do not run on the loop uvicorn picks on Windows.
+WEB = [*UVICORN, *(["--loop", "asyncio:SelectorEventLoop"] if sys.platform == "win32" else [])]
+
 APP = """
 import json, os, sys
 import psycopg
@@ -135,7 +138,7 @@ class Shop:
     async def __aenter__(self):
         os.environ["DATABASE_URL"] = self.url
         self.daemon = await Daemon().__aenter__()
-        self.web = await Server(self.daemon, self.dir, *UVICORN).__aenter__()
+        self.web = await Server(self.daemon, self.dir, *WEB).__aenter__()
         env = clean(PYTHONPATH=SRC, SPUL_PROBE_URL=self.daemon.url, SPUL_PROBE_TOKEN="t", SPUL_SERVICE="shop")
         self.log = open(self.dir / "worker.txt", "w")
         if self.user != "postgres":
