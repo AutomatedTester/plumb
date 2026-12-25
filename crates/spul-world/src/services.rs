@@ -1604,6 +1604,12 @@ fn respond(method: &str, answer: Answer) -> Response<Body> {
 /// A fixture's response.
 fn fixture_answer(root: &Path, fixture: &Fixture) -> Result<Answer, String> {
     let r = &fixture.response;
+    if let Some(problem) = r.problem() {
+        return Err(problem.into());
+    }
+    if r.dir.is_some() {
+        return Err("a fixture that serves a directory is not implemented yet".into());
+    }
     let pairs = r.headers.iter().flatten();
     let mut headers = header_map(pairs.map(|(k, v)| (k.as_str(), v.as_str())))?;
     let body = if let Some(json) = &r.json {

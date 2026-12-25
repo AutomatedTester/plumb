@@ -8,10 +8,27 @@ export interface RequestMatch {
 }
 
 /** At most one of body, json and file. file is relative to the directory of spul.toml. */
-export type FixtureResponse = {
-  status?: number;
-  headers?: Record<string, string>;
-} & ({ body?: string; json?: never; file?: never } | { json: unknown; body?: never; file?: never } | { file: string; body?: never; json?: never });
+export type FixtureResponse = { headers?: Record<string, string> } & (
+  | ({ status?: number; dir?: never; base?: never; fallback?: never; except?: never } & (
+      | { body?: string; json?: never; file?: never }
+      | { json: unknown; body?: never; file?: never }
+      | { file: string; body?: never; json?: never }
+    ))
+  | {
+      /** A directory a bundler wrote, served as a static host serves it. */
+      dir: string;
+      /** The path dir is served under; "/" when absent. */
+      base?: string;
+      /** The file in dir that answers a page load of a path that names no file. */
+      fallback?: string;
+      /** Paths that never get the fallback, where * matches any run of characters. */
+      except?: string[];
+      status?: never;
+      body?: never;
+      json?: never;
+      file?: never;
+    }
+);
 
 export interface Fixture {
   match: RequestMatch;
@@ -182,6 +199,11 @@ async function sha256(text: string): Promise<string> {
 /** A database's inputs: its migrations' and seed's dependency hashes. The same as Rust's database_inputs; see spec/world.md. */
 export function databaseInputs(migrationsHash: string, seedHash?: string): Promise<string> {
   return sha256(["spul.database-inputs.v1", `migrations=${migrationsHash}`, `seed=${seedHash ?? ""}`].join("\n"));
+}
+
+/** The inputs of a Redis database, which starts empty. The same as Rust's redis_inputs; see spec/world.md. */
+export function redisInputs(): Promise<string> {
+  return sha256("spul.database-inputs.v1\nengine=redis");
 }
 
 /** A snapshot's inputs with its databases' inputs folded in, by name. The same as Rust's fold_databases. */
