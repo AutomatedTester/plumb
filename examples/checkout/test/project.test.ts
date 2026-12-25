@@ -79,7 +79,7 @@ test("a project goes when it cannot be made, and when its process is stopped", (
   }
 });
 
-test("a project's own tests are neither reported nor shared out as the ones around it", (t) => {
+test("a project's own tests are neither reported nor shared out as the ones around it", { skip: bin ? false : "set SPUL_BIN" }, (t) => {
   const before = process.env["NODE_OPTIONS"];
   t.after(() => {
     if (before === undefined) delete process.env["NODE_OPTIONS"];
