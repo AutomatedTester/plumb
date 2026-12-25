@@ -1,6 +1,6 @@
 //! Corrupted Ruby methods, run by Ruby itself.
 
-use std::process::Command;
+use std::{io::Write, process::Command};
 
 use spul_gaps::{
     corrupt::{functions, Found, Function, Language},
@@ -28,8 +28,13 @@ fn ruby(codes: &[String]) -> Vec<String> {
         all += &format!("eval(<<'CODE', TOPLEVEL_BINDING.dup)\n{code}\nCODE\n");
     }
     let program = std::env::var("SPUL_RUBY").unwrap_or("ruby".into());
+    // From a file: given as an argument, it never ended on Windows, where
+    // Ruby itself expands the braces and stars of its arguments.
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(all.as_bytes()).unwrap();
     let out = Command::new(program)
-        .args(["-rbigdecimal", "-rset", "-e", &all])
+        .args(["-rbigdecimal", "-rset"])
+        .arg(file.path())
         .output()
         .expect("ruby");
     assert!(out.status.success(), "{out:?}\n{all}");
