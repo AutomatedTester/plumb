@@ -61,10 +61,12 @@ reads a file outside its package, or an environment variable, needs it
 declared in `spul.toml`. `spul test --filter <package>` builds it anyway.
 
 `--filter` keeps the targets whose id contains its text: several with commas
-between them, less those of a term that starts with `!`. A filter of only
-such terms, such as `!cargo:`, keeps everything else, the static checks
-included, so `spul ci --filter` can split the work between machines and
-leave nothing out.
+between them, less those of a term that starts with `!`. A target's own
+checks, such as a package's `typecheck`, go with it. A filter of only `!`
+terms, such as `!cargo:`, keeps everything else, and also runs the checks that
+are of no one target (`cargo fmt`, clippy and the doctests), so `spul ci
+--filter` can split the work between machines and leave nothing out. It builds only the targets it keeps and what they depend
+on, by the build graph. A filter that keeps no target is a tool error.
 
 A run is recorded as a timeline under `target/spul/timelines`. With
 `SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command
@@ -103,6 +105,14 @@ selects a field's text with Command+A on a Mac.
 `.github/workflows/windows.yml` runs `spul ci` on Windows too, split in much
 the same way, in Chrome for every pull request and in Firefox each night. The
 plays with a step cut out run only on Linux.
+`.github/workflows/shops.yml` gives each `examples/shop-<stack>` jobs of its
+own, on Linux in both browsers and on Windows in Chrome, with Windows in
+Firefox each night. It finds the shops by their directories, and keeps to the
+targets with `shop-<stack>` in their names, which every package of a shop needs.
+What a shop needs from the machine, such as Ruby or pnpm, it reads from the
+shop's files (`.github/actions/setup-shop`). A Postgres is running for the
+shop's own tests, with `PGHOST`, `PGUSER` and `PGPASSWORD` saying how to reach
+it.
 
 ### Speed budgets
 

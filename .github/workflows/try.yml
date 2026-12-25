@@ -1,4 +1,4 @@
-name: Try what a shop needs
+name: Try the Ruby probe on Windows
 on:
   push:
     branches: [claude/project-thread-p6ndi6-try]
@@ -9,33 +9,23 @@ concurrency:
   cancel-in-progress: true
 jobs:
   try:
-    name: What a shop and the Ruby probe need, ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu, windows]
-    runs-on: ${{ matrix.os }}-latest
+    name: The Ruby probe on Windows
+    runs-on: windows-latest
+    env:
+      SPUL_REQUIRE_POSTGRES: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - uses: ./.github/actions/setup-shop
-        with:
-          shop: t/pn
-      - shell: bash
-        working-directory: t/pn
-        run: pnpm --version
-      - shell: bash
-        working-directory: t/yn
-        run: yarn --version
-      - uses: ./.github/actions/setup-shop
-        with:
-          shop: t/rb
-      - shell: bash
-        run: ruby -v; bundle -v; uv --version
       - uses: ./.github/actions/setup-ruby-probe
       - shell: bash
         working-directory: probe/ruby
-        run: ruby -v; bundle exec rake test
+        run: SPUL_POSTGRES_BIN="$PGBIN" bundle exec rake test
+      - uses: ./.github/actions/setup-windows
+        if: always()
+        with:
+          browser: chrome
+      - if: always()
+        shell: bash
+        run: cargo test -p spul-engine --test ruby -- --nocapture
+      - if: always()
+        shell: bash
+        run: npm test -w probe/conformance
