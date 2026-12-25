@@ -37,7 +37,7 @@ use spul_protocol::{
         HttpSendResult, Outcome, ProbeAccess, ProbeClockState, ServiceWork, SessionClient,
         WorkKind,
     },
-    services::ServicesConfig,
+    services::{unbuilt, BuiltBy, ServicesConfig},
     timeline::{
         trace_context, AdvanceReason, AnsweredBy, ClockBody, ClockMode, HttpSentBody,
         HttpSentEvent, NetworkBody, NetworkPhase, Origin, RunOutcome, SpulSource, Stream,
@@ -2222,11 +2222,20 @@ async fn postgres(
         return Ok(None);
     }
     // `plan` has checked that each is declared.
-    let declared = names(planned).filter_map(|name| {
-        let database = config.databases.as_ref()?.get(name)?;
-        Some((name.clone(), root.join(&database.migrations)))
-    });
-    databases.serve(&declared.collect()).await.map(Some)
+    let mut declared = BTreeMap::new();
+    for name in names(planned) {
+        let Some(database) = config.databases.as_ref().and_then(|d| d.get(name)) else {
+            continue;
+        };
+        match database.built_by() {
+            Some(BuiltBy::Files(dir)) => declared.insert(name.clone(), root.join(dir)),
+            Some(BuiltBy::Command(_)) => {
+                return Err(ToolError::NotImplemented("a database built by a command"));
+            }
+            None => return Err(internal(unbuilt(name))),
+        };
+    }
+    databases.serve(&declared).await.map(Some)
 }
 
 /// Where the probes the slice loads are: the paths `SPUL_PROBE_NODE` and
