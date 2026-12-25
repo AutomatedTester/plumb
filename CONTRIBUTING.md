@@ -62,8 +62,9 @@ packages its workspaces list (`workspaces` in `package.json`, or `packages`
 in `pnpm-workspace.yaml`); the root of a workspace is one of them only when
 it lists `.`. Its scripts run with the package manager that `packageManager`
 names, or else the one whose lockfile it has: `build`, then `test` (or
-`test:unit`), and `typecheck` (or `type-check` or `check-types`). Two packages
-of one name are an error.
+`test:unit`), and `typecheck` (or `type-check` or `check-types`). Projects
+below the root that share a name with another are called by their place too, as
+`npm:app@examples/one`.
 
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
