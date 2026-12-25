@@ -623,6 +623,7 @@ impl Interceptor {
             bodies: JoinSet::new(),
             seen: HashMap::new(),
             sizes: HashMap::new(),
+            told_bodies: HashMap::new(),
             done: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
@@ -1364,6 +1365,37 @@ fn page_body(bytes: &Value, size: usize, content_type: &str) -> Option<Bytes> {
     }
 }
 
+/// The body that Chrome's own events carry with a request, if it is whole.
+///
+/// This gets around a bug in chromium-bidi, the WebDriver BiDi layer in
+/// chromedriver (seen on Chrome 159 and 162). It asks Chrome for a body only
+/// when `network.getData` asks for it. Chrome does not answer that while it
+/// holds a request that loads a page, a form's. And once a redirect has
+/// answered a request, its body is gone. Without the bug, `network.getData`
+/// is enough.
+///
+/// `None` when the event does not have all of it, as for a form with a file,
+/// and in other browsers.
+fn told_body(request: &Value) -> Option<Bytes> {
+    let size = request["bodySize"].as_u64()?;
+    if size > MAX_RECORDED_BODY {
+        return None;
+    }
+    match request["goog:postData"].as_str() {
+        // Bytes that are not text would be replaced, or left out.
+        Some(body) if body.len() as u64 == size && !body.contains('\u{fffd}') => {
+            Some(Bytes::from(body.to_owned()))
+        }
+        // A form with no fields. One with a file looks the same, but for its
+        // encoding: no other can hold a file.
+        None if size == 0 && request["goog:resourceType"] == "Document" => {
+            let kind = header(&request["headers"], "content-type")?;
+            (!kind.starts_with("multipart/")).then(Bytes::new)
+        }
+        _ => None,
+    }
+}
+
 /// What tells the browser a service's answer: the command and its
 /// arguments.
 fn from_service(request: &str, answer: Result<Answer, SendError>) -> (&'static str, Value) {
@@ -1439,6 +1471,9 @@ struct Task {
     /// What each request's body weighs, by its id: Chrome says so only as the
     /// request is sent.
     sizes: HashMap<String, usize>,
+    /// While recording, the request bodies Chrome told of, by request and
+    /// redirect count, until each is taped.
+    told_bodies: HashMap<(String, u64), Bytes>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
 }
@@ -1581,6 +1616,12 @@ impl Task {
         let size = params["request"]["bodySize"].as_u64().unwrap_or(0) as usize;
         if size > 0 {
             self.sizes.insert(hop.0.clone(), size);
+        }
+        if self.recording && has_request_body(params["request"]["method"].as_str().unwrap_or("")) {
+            // Told here only: not with the response of a redirect.
+            if let Some(body) = told_body(&params["request"]) {
+                self.told_bodies.insert(hop.clone(), body);
+            }
         }
         self.seen.insert(
             hop,
@@ -1903,6 +1944,9 @@ impl Task {
         if !has_request_body(method) {
             return Ok(Bytes::new());
         }
+        if let Some(body) = told_body(request) {
+            return Ok(body);
+        }
         let size = request["bodySize"].as_u64().unwrap_or(0) as usize;
         let mut data = json!({"dataType": "request", "request": request["request"]});
         if let Some(collector) = &self.collector {
@@ -2182,8 +2226,17 @@ impl Task {
         let body_size = self.sizes.get(id).copied().unwrap_or(0);
         let kind = header(&params["request"]["headers"], "content-type");
         let kind = kind.unwrap_or_default().to_owned();
-        let request_data = (self.request_bodies && has_request_body(&entry.request.method))
+        let mut request_data = (self.request_bodies && has_request_body(&entry.request.method))
             .then(|| data("request", false));
+        if let Some(body) = request_data
+            .as_ref()
+            .and_then(|_| self.told_bodies.remove(&(id.to_owned(), redirect_count)))
+        {
+            if !body.is_empty() {
+                (entry.request.body, entry.request.encoding) = services::tape_body(&body);
+            }
+            request_data = None;
+        }
         let response_data = (!redirect).then(|| data("response", true));
         let what = format!("{} {}", entry.request.method, entry.request.url);
         let owner = self.owner.clone();
@@ -2437,6 +2490,40 @@ fn answered_elsewhere(announced: &str, response: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_is_taken_from_the_event_only_when_it_is_whole() {
+        let told = |size: u64, body: Value, resource: &str, kind: &str| {
+            let mut request = json!({
+                "bodySize": size,
+                "goog:hasPostData": true,
+                "goog:resourceType": resource,
+                "headers": [{"name": "Content-Type", "value": {"type": "string", "value": kind}}],
+            });
+            if body.is_string() {
+                request["goog:postData"] = body;
+            }
+            told_body(&request)
+        };
+        let form = "application/x-www-form-urlencoded";
+        let parts = "multipart/form-data; boundary=b";
+        let whole = |body: &'static str| Some(Bytes::from(body));
+        assert_eq!(told(3, json!("q=1"), "Document", form), whole("q=1"));
+        assert_eq!(
+            told(5, json!("caf\u{e9}"), "Fetch", form),
+            whole("caf\u{e9}")
+        );
+        // Cut short, bytes that are no text, and more than a tape may hold.
+        assert_eq!(told(9, json!("q=1"), "Document", form), None);
+        assert_eq!(told(3, json!("\u{fffd}"), "Fetch", form), None);
+        assert_eq!(told(MAX_RECORDED_BODY + 1, json!("q"), "Fetch", form), None);
+        // No fields; a file; a blob that a script sends.
+        assert_eq!(told(0, json!(null), "Document", form), whole(""));
+        assert_eq!(told(0, json!(null), "Document", parts), None);
+        assert_eq!(told(0, json!(null), "Fetch", form), None);
+        // Another browser tells no body.
+        assert_eq!(told_body(&json!({"bodySize": 3})), None);
+    }
 
     #[test]
     fn every_status_gets_a_reason_phrase() {
