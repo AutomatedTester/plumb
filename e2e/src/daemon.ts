@@ -58,10 +58,14 @@ export interface DaemonOptions {
 }
 
 /** Starts the spul at `path`, adds it to `children`, which the caller
- * stops, and gives the address it listens on. */
+ * stops with `stopDaemon`, and gives the address it listens on. */
 export async function startDaemon(path: string, children: ChildProcess[], options: DaemonOptions = {}): Promise<string> {
   const { cwd, command = "up", args = [], env = process.env } = options;
-  const child = spawn(path, [command, "--listen", "127.0.0.1:0", ...args], { cwd, env, stdio: ["ignore", "pipe", "inherit"] });
+  // Windows has no signal that asks a daemon to stop. The end of its input
+  // does on every system, also when this process just goes.
+  const asked = command === "up";
+  const given = asked ? ["--until-stdin-closes", ...args] : args;
+  const child = spawn(path, [command, "--listen", "127.0.0.1:0", ...given], { cwd, env, stdio: [asked ? "pipe" : "ignore", "pipe", "inherit"] });
   children.push(child);
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (e) => reject(new Error(`cannot start ${path}: ${e.message}`)));
@@ -80,4 +84,16 @@ export async function startDaemon(path: string, children: ChildProcess[], option
     throw new Error(`spul ${command} closed its output before listening`);
   })();
   return Promise.race([listening, exited]);
+}
+
+/** Stops a daemon that `startDaemon` started, and waits until it has ended.
+ * It ends what it started first: its browsers, services and their files. */
+export function stopDaemon(child: ChildProcess): Promise<void> {
+  // One that could not be started has no process id.
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    child.once("exit", () => resolve());
+    if (child.stdin) child.stdin.end();
+    else child.kill();
+  });
 }

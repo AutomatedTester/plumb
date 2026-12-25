@@ -1,13 +1,12 @@
 // Which daemon a suite's sessions run on: the one that runs the suite, when
 // that is the spul the suite is for, or else one it starts.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { ChildProcess } from "node:child_process";
-import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { after, test } from "node:test";
-import { buildOf, onInputs, runningDaemon, suiteDaemon } from "../src/daemon.ts";
+import { buildOf, onInputs, runningDaemon, stopDaemon, suiteDaemon } from "../src/daemon.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "suite-daemon-"));
 after(() => rmSync(dir, { recursive: true }));
@@ -62,8 +61,9 @@ test("a copy of the repository that no daemon serves has none to use", () => {
 });
 
 test("a suite starts a daemon in its repository when it has none to use, and only then", async () => {
-  // It says that it listens, and where it was started.
-  const repo = fakeRepo("serves", 'console.log("spul daemon listening on ws://started.test/" + require("node:path").basename(process.cwd())); setInterval(() => {}, 1000);');
+  // It says that it listens, and where it was started. Asked to stop, it
+  // finishes what it is doing first.
+  const repo = fakeRepo("serves", 'console.log("spul daemon listening on ws://started.test/" + require("node:path").basename(process.cwd())); process.stdin.resume().once("end", () => setTimeout(() => require("node:fs").writeFileSync("finished", ""), 100));');
   const children: ChildProcess[] = [];
   try {
     const shared = { SPUL_URL: URL, SPUL_BIN: spul, SPUL_DAEMON_BUILD: buildOf(spul) };
@@ -72,9 +72,10 @@ test("a suite starts a daemon in its repository when it has none to use, and onl
     assert.equal(await suiteDaemon(repo, children, { ...process.env, SPUL_URL: undefined, SPUL_BIN: process.execPath }), `ws://started.test/${basename(repo)}`);
     assert.equal(children.length, 1);
   } finally {
-    // Windows keeps the directory a process runs in until it has ended.
-    for (const child of children) await Promise.all([once(child, "exit"), child.kill()]);
+    for (const child of children) await stopDaemon(child);
   }
+  assert.ok(existsSync(join(repo, "finished")), "the daemon was not let finish");
+  await stopDaemon(children[0]!); // It has ended, so there is nothing to wait for.
 });
 
 test("a session says which inputs its suite runs on, as a running daemon cannot know", () => {
