@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use spul_protocol::tool::{ToolError, ToolResult};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(any(windows, test))]
+use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -116,18 +118,21 @@ impl Running {
         #[cfg(windows)]
         if let Some(family) = self.family.take() {
             let _ = tokio::task::spawn_blocking(move || family.end(STOP_GRACE)).await;
-            // Windows counts a process as gone a moment before what it had
-            // open is closed. Started again within it, the service would
-            // find its own port taken.
-            until_free(self.port, PORT_CLOSES).await;
         }
-        if self.child.try_wait().ok().flatten().is_some() {
-            return Ok(());
-        }
-        self.child
-            .kill()
-            .await
-            .map_err(|e| ToolError::Internal(format!("cannot stop service {}: {e}", self.name)))
+        let stopped = if self.child.try_wait().ok().flatten().is_some() {
+            Ok(())
+        } else {
+            self.child
+                .kill()
+                .await
+                .map_err(|e| ToolError::Internal(format!("cannot stop service {}: {e}", self.name)))
+        };
+        // Windows counts a process as gone a moment before what it had open
+        // is closed. Started again within it, the service would find its own
+        // port taken.
+        #[cfg(windows)]
+        until_free(self.port, PORT_CLOSES).await;
+        stopped
     }
 
     /// Whether the group has a process left. Reaps the leader first: an
@@ -350,14 +355,30 @@ async fn until_free(port: u16, limit: Duration) {
 /// Whether nothing listens on `port`, found by taking it for a moment:
 /// Windows takes long to say that a connection is refused. It lets a port be
 /// taken on one address while something listens on another, so each is tried.
+/// Nothing listens on what is taken here: a client could connect to it, and
+/// the Windows firewall would ask the user about it.
 #[cfg(any(windows, test))]
 fn is_free(port: u16) -> bool {
     use std::io::ErrorKind::{AddrInUse, PermissionDenied};
-    ["127.0.0.1", "0.0.0.0", "::1", "::"].iter().all(|host| {
-        std::net::TcpListener::bind((*host, port)).map_or_else(
-            |e| !matches!(e.kind(), AddrInUse | PermissionDenied),
-            |_| true,
-        )
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let hosts: [IpAddr; 4] = [
+        Ipv4Addr::LOCALHOST.into(),
+        Ipv4Addr::UNSPECIFIED.into(),
+        Ipv6Addr::LOCALHOST.into(),
+        Ipv6Addr::UNSPECIFIED.into(),
+    ];
+    hosts.into_iter().all(|host| {
+        let socket = if host.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        };
+        socket
+            .and_then(|socket| socket.bind((host, port).into()))
+            .map_or_else(
+                |e| !matches!(e.kind(), AddrInUse | PermissionDenied),
+                |()| true,
+            )
     })
 }
 
@@ -401,8 +422,9 @@ mod tests {
                 drop(open);
             });
             until_free(port, Duration::from_secs(30)).await;
-            assert!(is_free(port), "{host}");
-            assert!(started.elapsed() >= Duration::from_millis(100), "{host}");
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_millis(100), "{host}");
+            assert!(waited < Duration::from_secs(30), "{host}");
             closes.await.unwrap();
         }
     }
