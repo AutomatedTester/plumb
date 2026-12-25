@@ -12,6 +12,7 @@ import http.client
 import os
 import random
 import socket
+import sys
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -178,4 +179,6 @@ async def sleep(s: float):
 if __name__ == "__main__":
     listening = socket.create_server(("127.0.0.1", int(os.environ.get("PORT", "0"))))
     print("listening %d" % listening.getsockname()[1], flush=True)
-    uvicorn.Server(uvicorn.Config(app, log_level="warning")).run(sockets=[listening])
+    # psycopg's async connections do not run on the loop uvicorn picks on Windows.
+    loop = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
+    uvicorn.Server(uvicorn.Config(app, loop=loop, log_level="warning")).run(sockets=[listening])
