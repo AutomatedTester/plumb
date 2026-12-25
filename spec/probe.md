@@ -162,7 +162,33 @@ the animations the page drives, `Math.random` and
   `setTimeout(f, 0)`, runs as an ordinary task without waiting for the
   clock to move, and the probe reports busy with `timer` until it has
   finished. `requestIdleCallback` callbacks are timers due now. A timer due
-  later waits for `clock.advance`, and does not keep the page busy.
+  later waits for the clock to move, and does not keep the page busy.
+- **Due soon.** Libraries put off work by a few milliseconds to gather it
+  up, as form validation does, and no person would see the wait. So an
+  action (a tap, a key, `app.open`, `http.send`) also runs the timers it
+  set that fall due within `clock.soon_ms` of its start, 50 by default:
+  1. The daemon notes the clock's position as the action begins, and waits
+     for the page and the services to be idle.
+  2. The page's `idle` carries `next_due_ms`: the earliest timer or
+     animation frame not due yet that was set since the document loaded or
+     last saw an input. A `clock` mark does not start this again. What was
+     already waiting before the action, such as an animation that never
+     ends, is not sought out. Frames count as the page's: the top-level
+     document's `next_due_ms` is the earliest of all its documents'. A
+     service's `work` has a `next_due_ms` of its own, with periodic work
+     left out, and it counts whenever it was set.
+  3. If the earliest of these is no later than the position noted plus
+     `soon_ms`, the daemon moves every clock of the session to it, as
+     `clock.advance` does, and goes back to waiting for idle. Otherwise the
+     action has settled. The end of the window never moves, so a timer
+     that sets itself again cannot keep the action going.
+
+  Moving the clock runs everything due by then, whoever set it. Timers
+  that a world holds a response with are not sought out: a declared delay
+  waits for `clock.advance`. `clock.advance` itself moves exactly as far as
+  it was asked to. When an action moved the clock, one `advance` event with
+  the reason `settle` on the clock stream says from where to where, with
+  the action as its cause, so a replay moves it the same way.
 - **Moving.** `clock.advance` with `to_ms` runs every timer and animation
   frame due at or before `to_ms`, in due order (ties in the order they were
   scheduled), with the clock set to each one's due time while it runs, then

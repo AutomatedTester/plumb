@@ -908,7 +908,10 @@ mod tests {
             ProbeMessage::Busy {
                 reasons: vec!["timer".into()],
             },
-            ProbeMessage::Idle { version: 1 },
+            ProbeMessage::Idle {
+                version: 1,
+                next_due_ms: None,
+            },
         ]);
         let t = FakeTimeline::default();
         let clock = VirtualClock::new(START, 0);

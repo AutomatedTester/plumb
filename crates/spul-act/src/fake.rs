@@ -297,7 +297,10 @@ fn clock_call(s: &mut PageState, command: &Value) -> Option<ToolResult<Value>> {
     }
     match stuck {
         Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
-        None => s.messages.push_back(ProbeMessage::Idle { version }),
+        None => s.messages.push_back(ProbeMessage::Idle {
+            version,
+            next_due_ms: None,
+        }),
     }
     Some(Ok(reply))
 }
@@ -362,7 +365,10 @@ impl BrowserSession for FakePage {
             Some(reasons) => s.messages.push_back(ProbeMessage::Busy { reasons }),
             None => {
                 let version = s.version;
-                s.messages.push_back(ProbeMessage::Idle { version });
+                s.messages.push_back(ProbeMessage::Idle {
+                    version,
+                    next_due_ms: None,
+                });
             }
         }
         Ok(Value::Null)
@@ -421,7 +427,10 @@ impl BrowserSession for FakePage {
                 }
                 _ => {
                     let version = s.version;
-                    s.messages.push_back(ProbeMessage::Idle { version });
+                    s.messages.push_back(ProbeMessage::Idle {
+                        version,
+                        next_due_ms: None,
+                    });
                 }
             }
         }

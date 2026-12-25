@@ -556,7 +556,14 @@ pub enum ProbeMessage {
     #[serde(rename = "tree.diff")]
     TreeDiff { diff: TreeDiff },
     #[serde(rename = "idle")]
-    Idle { version: u64 },
+    Idle {
+        version: u64,
+        /// When the earliest timer or animation frame that is not due yet,
+        /// and that was set since the document loaded or last saw an
+        /// input, falls due, as a `Date.now` value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_due_ms: Option<f64>,
+    },
     #[serde(rename = "busy")]
     Busy { reasons: Vec<String> },
     #[serde(rename = "version")]

@@ -180,7 +180,7 @@ export type ProbeBusyReason = (typeof BUSY_REASONS)[number];
 /** Sent by the in-page probe to the daemon on PROBE_CHANNEL. */
 export type ProbeMessage =
   | { type: "tree.diff"; diff: TreeDiff }
-  | { type: "idle"; version: number }
+  | { type: "idle"; version: number; next_due_ms?: number }
   | { type: "busy"; reasons: string[] }
   | { type: "version"; version: number }
   | { type: "log"; level: "debug" | "info" | "warn" | "error"; text: string }

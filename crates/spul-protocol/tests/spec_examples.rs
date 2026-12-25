@@ -534,10 +534,27 @@ fn snapshot_inputs_fold_in_the_device_clock_and_seed() {
     let clock = ClockDecl {
         mode: Some(ClockMode::Virtual),
         start: Some("2026-01-01T09:00:00Z".into()),
+        soon_ms: None,
     };
     assert_eq!(
         snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234)),
         "sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81"
+    );
+    // The default written out is the same clock; another value is not.
+    let soon = |ms| {
+        let clock = ClockDecl {
+            soon_ms: Some(ms),
+            ..clock.clone()
+        };
+        snapshot_inputs(&setup, Some(&device), Some(&clock), Some(1234))
+    };
+    assert_eq!(
+        soon(50),
+        "sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81"
+    );
+    assert_eq!(
+        soon(0),
+        "sha256:e3b7b122e67b71facf0ea912a012938dc4a5b1867269f9674e5a8a5791b0f94b"
     );
 }
 

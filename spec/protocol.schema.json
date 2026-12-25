@@ -269,7 +269,14 @@
         {
           "type": "object",
           "required": ["type", "version"],
-          "properties": { "type": { "const": "idle" }, "version": { "type": "integer", "minimum": 0 } },
+          "properties": {
+            "type": { "const": "idle" },
+            "version": { "type": "integer", "minimum": 0 },
+            "next_due_ms": {
+              "description": "When the earliest timer or animation frame that is not due yet, and that was set since the document loaded or last saw an input, falls due, as a Date.now value. Absent when there is none, and under a real clock.",
+              "type": "number"
+            }
+          },
           "additionalProperties": false
         },
         {

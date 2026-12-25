@@ -1457,7 +1457,10 @@ mod tests {
             ProbeMessage::Busy {
                 reasons: vec!["timer 10ms".into()],
             },
-            ProbeMessage::Idle { version: 1 },
+            ProbeMessage::Idle {
+                version: 1,
+                next_due_ms: None,
+            },
         ]);
         p.skip_input();
         p.on_input(|s| {

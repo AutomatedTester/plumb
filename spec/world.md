@@ -26,7 +26,8 @@ field has a default that controls its part of the world:
 | `tapes.varies` | none | Body fields that are not compared with the tape's. |
 | `pass_through` | none | Hosts that reach the real network. |
 | `polls` | none | Requests that are periodic work. |
-| `clock.mode` | `virtual` | Time moves only on `clock.advance`. |
+| `clock.mode` | `virtual` | Time moves only on `clock.advance`, and a little as an action settles. |
+| `clock.soon_ms` | `50` | How soon a timer an action sets must fall due to run before the action settles ([`probe.md`](probe.md), "Due soon"). `0` turns it off; at most `1000`. |
 | `clock.start` | `2000-01-01T00:00:00Z` | The virtual clock's first wall time. |
 | `seed` | `0` | The seed for `Math.random` and `crypto.getRandomValues`. |
 | `device` | the browser's | Locale, time zone and viewport. |
@@ -354,6 +355,7 @@ locale=<device.locale, or empty>
 timezone=<device.timezone, or empty>
 viewport=<width>x<height>@<device_pixel_ratio>   (no @ part without a ratio; empty without a viewport)
 clock=<clock.mode>@<clock.start>                (defaults applied: virtual@2000-01-01T00:00:00Z)
+                                                (then ` soon=<clock.soon_ms>`, when it is not 50)
 seed=<seed>                                     (0 by default)
 ```
 
@@ -362,7 +364,9 @@ Numbers are written in their shortest form (`2`, `1.5`). With setup hash
 `sha256:5c5a6cf47016a691d4b7656d3535bb5beb38c663f89752bade471816cb84aae5`;
 with locale `en-GB`, time zone `Europe/London`, viewport 1280 by 720 at
 ratio 1.5, clock `virtual` from `2026-01-01T09:00:00Z` and seed 1234 it is
-`sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81`.
+`sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81`, and
+with `clock.soon_ms` 0 besides,
+`sha256:e3b7b122e67b71facf0ea912a012938dc4a5b1867269f9674e5a8a5791b0f94b`.
 `world::snapshot_inputs` in Rust and `snapshotInputs` in `client/ts`
 compute it.
 

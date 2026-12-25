@@ -250,6 +250,10 @@ test("snapshot inputs fold in the device, clock and seed, as in Rust", async () 
     }),
     "sha256:0659276654013dfffe4d9abb9f7a308f54f7cf163edead4023b92f2a5cbf5b81",
   );
+  const start = "2026-01-01T09:00:00Z";
+  assert.equal(await snapshotInputs(setup, { clock: { start, soon_ms: 50 } }), await snapshotInputs(setup, { clock: { start } }));
+  const device = { locale: "en-GB", timezone: "Europe/London", viewport: { width: 1280, height: 720, device_pixel_ratio: 1.5 } };
+  assert.equal(await snapshotInputs(setup, { device, clock: { start, soon_ms: 0 }, seed: 1234 }), "sha256:e3b7b122e67b71facf0ea912a012938dc4a5b1867269f9674e5a8a5791b0f94b");
 });
 
 test("trace ids derive from the seed and the cause, as in Rust", async () => {

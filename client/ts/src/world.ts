@@ -31,11 +31,16 @@ export interface TapesDecl {
   varies?: string[];
 }
 
+/** The default of ClockDecl.soon_ms. */
+export const SOON_MS = 50;
+
 export interface ClockDecl {
   /** "virtual" by default. */
   mode?: "virtual" | "real";
   /** RFC 3339; defaults to 2000-01-01T00:00:00Z. */
   start?: string;
+  /** How soon after an action started a timer it set may fall due and still run before it settles; 50 by default. */
+  soon_ms?: number;
 }
 
 export interface Viewport {
@@ -162,13 +167,15 @@ export async function snapshotInputs(
   const device = world.device ?? {};
   const v = device.viewport;
   const viewport = v ? `${v.width}x${v.height}${v.device_pixel_ratio === undefined ? "" : `@${v.device_pixel_ratio}`}` : "";
+  const soonMs = world.clock?.soon_ms ?? SOON_MS;
+  const soon = soonMs === SOON_MS ? "" : ` soon=${soonMs}`;
   const text = [
     "spul.snapshot-inputs.v1",
     `setup=${setupHash}`,
     `locale=${device.locale ?? ""}`,
     `timezone=${device.timezone ?? ""}`,
     `viewport=${viewport}`,
-    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}`,
+    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}${soon}`,
     `seed=${world.seed ?? 0}`,
   ].join("\n");
   return sha256(text);
