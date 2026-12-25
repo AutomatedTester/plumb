@@ -11,6 +11,9 @@ import { TLSSocket } from "node:tls";
 
 const file = (name: string) => fileURLToPath(new URL(`../fixtures/outside/${name}`, import.meta.url));
 
+/** How long the answer to a URL that ends in `/large` is. One that ends in `/never` has none. */
+export const LARGE = 1_000_000;
+
 /** A certificate no host here has: the list of a client that trusts only its own. */
 export const otherCertificate = file("other.pem");
 
@@ -34,7 +37,8 @@ export class Proxy {
     server.on("request", (req: IncomingMessage, res: ServerResponse) => {
       const asked = `${req.method} ${origins.get(req.socket) ?? ""}${req.url}`;
       this.asked.push(asked);
-      res.writeHead(200, { connection: "close" }).end(asked);
+      if (req.url!.endsWith("/never")) return;
+      res.writeHead(200, { connection: "close" }).end(req.url!.endsWith("/large") ? "x".repeat(LARGE) : asked);
     });
     server.on("connect", (req: IncomingMessage, socket: Socket) => {
       const [host, port] = req.url!.split(":");
