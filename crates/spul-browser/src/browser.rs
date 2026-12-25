@@ -53,7 +53,7 @@ use tokio::{
 use crate::{
     bidi::{Awaited, BidiClient, BidiEvent},
     leaving::{self, Navigations},
-    on_demand::{self, Imports, Round, Started},
+    on_demand::{self, Imports, News, Round},
     BrowserSession,
 };
 
@@ -1185,11 +1185,15 @@ const DEFAULT_USER_CONTEXT: &str = "default";
 /// The events a session listens to: its probe's messages, what tells that a
 /// page is staying or loads code, and [`REALM_CREATED`].
 fn session_events(kind: BrowserKind) -> Vec<&'static str> {
-    [
-        &["script.message", REALM_CREATED, on_demand::REQUEST],
+    let mut events = [
+        &["script.message", REALM_CREATED],
+        &on_demand::EVENTS[..],
         leaving::events(kind),
     ]
-    .concat()
+    .concat();
+    events.sort_unstable();
+    events.dedup();
+    events
 }
 
 /// The event that says a context shows another page. It is all both browsers
@@ -1687,8 +1691,8 @@ impl Driving<'_> {
         let mut realms = self.realms.lock().await;
         let mut imports = self.imports.lock().await;
         let event = loop {
-            while let Some(started) = imports.started() {
-                self.tell(&mut imports, started);
+            while let Some(news) = imports.news() {
+                self.tell(&mut imports, news);
             }
             tokio::select! {
                 biased;
@@ -1719,8 +1723,8 @@ impl Driving<'_> {
                     };
                     imports.asking(asked);
                 }
-                started = imports.progress() => if let Some(started) = started {
-                    self.tell(&mut imports, started);
+                news = imports.progress() => if let Some(news) = news {
+                    self.tell(&mut imports, news);
                 },
                 url = navigations.stayed(self.context) => {
                     let ended = ProbeCommand::NavigationEnded { url };
@@ -1747,10 +1751,9 @@ impl Driving<'_> {
         Ok((realm.map(str::to_owned), message))
     }
 
-    /// Tells a document that a script it asked for is on its way.
-    fn tell(&self, imports: &mut Imports, Started { realm, url }: Started) {
-        let started = json!(ProbeCommand::ImportStarted { url });
-        let call = probe_call_params_to(json!({"realm": realm}), &started);
+    /// Tells a document of code it asked for.
+    fn tell(&self, imports: &mut Imports, News { realm, command }: News) {
+        let call = probe_call_params_to(json!({"realm": realm}), &command);
         imports.telling(self.bidi.send("script.callFunction", call));
     }
 
@@ -1919,7 +1922,7 @@ impl Browser {
 }
 
 /// The `type` of a probe message, as a BiDi `RemoteValue`.
-fn message_type(data: &Value) -> Option<&str> {
+pub(crate) fn message_type(data: &Value) -> Option<&str> {
     let mut entries = data["value"].as_array()?.iter();
     entries.find(|e| e[0] == "type")?[1]["value"].as_str()
 }

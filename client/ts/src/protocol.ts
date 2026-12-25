@@ -202,7 +202,10 @@ export type ProbeCommand =
   | { type: "clock.now" }
   /** The navigation to url ended and brought no new page: stop waiting for one. */
   | { type: "navigation.ended"; url: string }
-  | { type: "import.started"; url: string };
+  /** The document asked for code that its HTML did not name; called: with import(), as far as the browser can tell. */
+  | { type: "import.started"; url: string; called: boolean }
+  /** That request is over; loaded: it brought the code. */
+  | { type: "import.ended"; url: string; loaded: boolean };
 
 /** The reply to a snapshot command. */
 export interface ProbeSnapshot {
@@ -237,6 +240,7 @@ export interface ProbeReplies {
   mark: null;
   "navigation.ended": null;
   "import.started": null;
+  "import.ended": null;
   "clock.advance": ProbeClockState;
   "clock.now": ProbeClockState;
 }
