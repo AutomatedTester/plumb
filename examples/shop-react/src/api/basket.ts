@@ -102,13 +102,13 @@ export function useAddToBasket() {
 
 /** Pays for the basket. Its result is the order's number: the one this makes,
  * or the one that another tab has already made of it. */
-export function useCheckout(basketId: number) {
+export function useCheckout() {
   const queryClient = useQueryClient()
   return useMutation({
     scope: { id: 'basket' },
-    mutationFn: async (payment: { card: number; delivery: Delivery }) => {
+    mutationFn: async ({ basket, ...payment }: { basket: Basket; card: number; delivery: Delivery }) => {
       try {
-        const { order } = await api.post<{ order: Order }>(`/carts/${basketId}/checkout`, payment)
+        const { order } = await api.post<{ order: Order }>(`/carts/${basket.id}/checkout`, payment)
         queryClient.setQueryData(orderQuery(String(order.number)).queryKey, order)
         return order.number
       } catch (error) {
@@ -116,6 +116,16 @@ export function useCheckout(basketId: number) {
         throw error
       }
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ordersQuery.queryKey, refetchType: 'none' }),
+    // Here, and not where it is called: the basket is over even if the
+    // customer has left the page by now.
+    onSuccess: (_, { basket }) => {
+      forgetBasketId(basket.id)
+      return queryClient.invalidateQueries({ queryKey: ordersQuery.queryKey, exact: true, refetchType: 'none' })
+    },
+    onError: (error, { basket }) => {
+      if (isRefusal(error, 'unknown_cart')) forgetBasketId(basket.id)
+      // Another tab has emptied it.
+      if (isRefusal(error, 'cart_empty')) return queryClient.invalidateQueries(basketQuery(basket.id))
+    },
   })
 }

@@ -350,3 +350,30 @@ async fn tasks_a_page_posts_itself_are_waited_for() {
     assert_eq!(left, json!(0), "settled with tasks still to run");
     within(browser.close()).await.unwrap();
 }
+
+/// Tasks that never end, each on a channel of its own, and a port in a worker
+/// hold no page: it settles as if they were not there, well before the ceiling.
+#[tokio::test]
+async fn tasks_without_end_do_not_keep_the_page_busy() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    open(
+        &browser,
+        "<script>\
+           for (let i = 0; i < 20000; i++) new MessageChannel();\
+           const worker = new Worker(URL.createObjectURL(new Blob(['onmessage = () => {}'])));\
+           const { port1, port2 } = new MessageChannel();\
+           worker.postMessage(port1, [port1]);\
+           port2.postMessage('hello');\
+           const again = () => {\
+             const channel = new MessageChannel();\
+             channel.port1.onmessage = again;\
+             channel.port2.postMessage(null);\
+           };\
+           again();\
+         </script>",
+    )
+    .await;
+    within(browser.close()).await.unwrap();
+}

@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll } from 'vitest'
+import { goOnline } from './openShop'
 import { resetShop, server } from './server'
 
 beforeAll(() => {
@@ -14,6 +15,7 @@ afterEach(() => {
   server.resetHandlers()
   resetShop()
   localStorage.clear()
+  goOnline(true)
 })
 
 afterAll(() => server.close())

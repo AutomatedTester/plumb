@@ -69,3 +69,14 @@ test('a product that does not exist is a page that is not found', async () => {
   await user.click(screen.getByRole('link', { name: 'Go to the catalogue' }))
   expect(await screen.findByRole('heading', { name: 'Catalogue' })).toBeVisible()
 })
+
+test('a page that cannot be loaded has a title, and can be tried again', async () => {
+  let down = true
+  server.use(http.get('/api/products/:slug', () => (down ? HttpResponse.error() : undefined)))
+  const { user } = openShop('/products/enamel-mug')
+  expect(await screen.findByRole('alert')).toBeVisible()
+  expect(screen.getByRole('heading', { level: 1 })).toBeVisible()
+  down = false
+  await user.click(screen.getByRole('button', { name: 'Try again' }))
+  expect(await screen.findByRole('heading', { name: 'Enamel mug' })).toBeVisible()
+})

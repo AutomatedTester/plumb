@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import { delay, http, HttpResponse } from 'msw'
 import { expect, test } from 'vitest'
-import { openShop } from '../test/openShop'
+import { goOnline, openShop } from '../test/openShop'
 import { server } from '../test/server'
 
 test('lists the products with their prices, each linked to its page', async () => {
@@ -57,4 +57,27 @@ test('a shop that cannot be reached is asked again, by itself and then by the cu
   await user.click(screen.getByRole('button', { name: 'Try again' }))
   expect(await screen.findByRole('link', { name: 'Enamel mug' })).toBeVisible()
   expect(screen.queryByRole('alert')).toBeNull()
+})
+
+test('a search after one that found nothing does not say that it found nothing too', async () => {
+  const { user } = openShop('/?q=teapot')
+  await screen.findByText('No products match “teapot”.')
+  server.use(
+    http.get('/api/products', async () => {
+      await delay('infinite')
+    }),
+  )
+  const search = screen.getByRole('searchbox')
+  await user.clear(search)
+  await user.type(search, 'mug{Enter}')
+  expect(await screen.findByText('Loading…')).toBeVisible()
+  expect(screen.queryByText(/No products match/)).toBeNull()
+  expect(search).toHaveFocus()
+})
+
+test('a browser with no network says so instead of waiting for one', async () => {
+  goOnline(false)
+  server.use(http.get('/api/products', () => HttpResponse.error()))
+  openShop()
+  expect(await screen.findByRole('alert')).toHaveTextContent('Something went wrong. Try again in a moment.')
 })

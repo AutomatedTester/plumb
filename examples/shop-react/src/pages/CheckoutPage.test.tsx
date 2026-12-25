@@ -2,7 +2,7 @@ import { screen } from '@testing-library/react'
 import type { UserEvent } from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { beforeEach, expect, test } from 'vitest'
-import { openShop } from '../test/openShop'
+import { goOnline, inAnotherTab, openShop } from '../test/openShop'
 import { server, shop } from '../test/server'
 
 beforeEach(() => {
@@ -108,4 +108,80 @@ test('an empty basket cannot be paid for', async () => {
   openShop('/checkout')
   expect(await screen.findByText('Your basket is empty.')).toBeVisible()
   expect(screen.queryByRole('button', { name: /Pay/ })).toBeNull()
+})
+
+/** Holds the payment's answer back until it is let go. */
+function holdPayment() {
+  let letGo = () => {}
+  const held = new Promise<void>((resolve) => (letGo = resolve))
+  server.use(
+    http.post('/api/carts/:id/checkout', async () => {
+      await held
+    }),
+  )
+  return { letGo }
+}
+
+test('leaving while the payment is on its way still ends the basket', async () => {
+  const payment = holdPayment()
+  const { user, router } = openShop('/checkout')
+  await fillIn(user)
+  await user.click(await pay())
+  await user.click(screen.getByRole('link', { name: 'Basket' }))
+  await screen.findByRole('group', { name: 'House blend beans, 250 g' })
+  payment.letGo()
+  expect(await screen.findByText('Your basket is empty.')).toBeVisible()
+  expect(router.state.location.pathname).toBe('/basket')
+  expect(shop.orders).toHaveLength(1)
+})
+
+test('two tabs that pay at once both come to the order', async () => {
+  const payment = holdPayment()
+  const { user } = openShop('/checkout')
+  await fillIn(user)
+  await user.click(await pay())
+  inAnotherTab(() => localStorage.removeItem('basket'))
+  expect(await pay()).toBeVisible()
+  payment.letGo()
+  expect(await screen.findByRole('heading', { name: 'Order 1001' })).toBeVisible()
+})
+
+test('pressing Pay twice pays once', async () => {
+  const { user } = openShop('/checkout')
+  await fillIn(user)
+  await user.dblClick(await pay())
+  expect(await screen.findByRole('heading', { name: 'Order 1001' })).toBeVisible()
+  expect(shop.orders).toHaveLength(1)
+})
+
+test('going back from the order does not lead to paying again', async () => {
+  const { user, router } = openShop('/basket')
+  await user.click(await screen.findByRole('link', { name: 'Check out' }))
+  await fillIn(user)
+  await user.click(await pay())
+  await screen.findByRole('heading', { name: 'Order 1001' })
+  await router.navigate(-1)
+  expect(await screen.findByRole('heading', { name: 'Basket' })).toBeVisible()
+  expect(await screen.findByText('Your basket is empty.')).toBeVisible()
+})
+
+test('a payment without a network fails, and is not sent later by itself', async () => {
+  const { user } = openShop('/checkout')
+  await fillIn(user)
+  goOnline(false)
+  server.use(http.post('/api/carts/:id/checkout', () => HttpResponse.error(), { once: true }))
+  await user.click(await pay())
+  expect(await screen.findByRole('alert')).toBeVisible()
+  goOnline(true)
+  await user.click(screen.getByRole('link', { name: 'Orders' }))
+  expect(await screen.findByText('You have not ordered anything yet.')).toBeVisible()
+})
+
+test('a basket that another tab has emptied is shown as it is', async () => {
+  const { user } = openShop('/checkout')
+  await fillIn(user)
+  server.use(http.post('/api/carts/:id/checkout', () => HttpResponse.json({ error: 'cart_empty' }, { status: 409 })))
+  shop.baskets[0]!.lines.clear()
+  await user.click(await pay())
+  expect(await screen.findByText('Your basket is empty.')).toBeVisible()
 })

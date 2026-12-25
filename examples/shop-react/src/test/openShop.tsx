@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { StrictMode } from 'react'
 import { createMemoryRouter } from 'react-router'
 import { RouterProvider } from 'react-router/dom'
+import { vi } from 'vitest'
 import { createQueryClient } from '../api/queryClient'
 import { routes } from '../routes'
 
@@ -11,7 +12,8 @@ import { routes } from '../routes'
 export function openShop(path = '/', { state }: { state?: unknown } = {}) {
   const queryClient = createQueryClient()
   // Tried as often as in the browser, without the waits in between.
-  queryClient.setDefaultOptions({ queries: { ...queryClient.getDefaultOptions().queries, retryDelay: 0 } })
+  const defaults = queryClient.getDefaultOptions()
+  queryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retryDelay: 0 } })
   const url = new URL(path, 'http://shop')
   const router = createMemoryRouter(routes, {
     initialEntries: [{ pathname: url.pathname, search: url.search, state }],
@@ -24,4 +26,16 @@ export function openShop(path = '/', { state }: { state?: unknown } = {}) {
     </StrictMode>,
   )
   return { user: userEvent.setup(), router, close: unmount }
+}
+
+/** Takes the browser off the network, or puts it back. */
+export function goOnline(online: boolean) {
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(online)
+  window.dispatchEvent(new Event(online ? 'online' : 'offline'))
+}
+
+/** Changes which basket this browser has, as another of its tabs does. */
+export function inAnotherTab(change: () => void) {
+  change()
+  window.dispatchEvent(new StorageEvent('storage', { key: 'basket' }))
 }
