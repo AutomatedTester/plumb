@@ -2,10 +2,10 @@
 
 One small HTTP service per probe language (and per server library where a
 probe instruments more than one: `python` serves with `http.server`,
-`python-aiohttp` with aiohttp), each answering the same `GET`
-paths the same way, so the suite in `test/` checks every probe with the
-same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
-`0`) and prints `listening <port>` on its own line once it does.
+`python-aiohttp` with aiohttp, `ruby` with Puma), each answering the same `GET`
+paths the same way, so the suite in `test/` checks every probe with the same steps.
+A fixture listens on `127.0.0.1` at `PORT` (the suite passes `0`) and prints
+`listening <port>` on its own line once it does.
 
 | Path | Answer |
 | --- | --- |
@@ -21,7 +21,7 @@ same steps. A fixture listens on `127.0.0.1` at `PORT` (the suite passes
 | `/declare?id=X` | declares work `X` through the probe's API, 200 |
 | `/end?id=X` | ends the work declared as `X`, 200 |
 | `/job?id=X&ms=N` | queues job `X` of kind `send-receipt` on queue `jobs` through the probe's API, answers 202 `queued`, then after a timer of `N` ms runs it; with `fail=1` the job fails with `boom` |
-| `/query` | with the database at `DATABASE_URL`, runs `SELECT id, name FROM items WHERE id > $1` with 1, then `UPDATE items SET name = name WHERE id <= $1` with 2, both written over several lines, through the runtime's usual Postgres driver's pool (`pg` in Node.js, `asyncpg` on aiohttp), and answers JSON `{"selected": <rows>, "updated": <rows>}` |
+| `/query` | with the database at `DATABASE_URL`, runs `SELECT id, name FROM items WHERE id > $1` with 1, then `UPDATE items SET name = name WHERE id <= $1` with 2, both written over several lines, through the runtime's usual Postgres driver's pool (`pg` in Node.js, `asyncpg` on aiohttp, `pg` in Ruby), and answers JSON `{"selected": <rows>, "updated": <rows>}` |
 | `/sleep?s=N` | runs `SELECT pg_sleep($1)` with `N` the same way, then 200 `slept` |
 
 The `http.server` fixture has no Postgres driver (it uses the standard
