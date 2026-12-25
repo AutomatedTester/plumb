@@ -25,6 +25,7 @@ use spul_protocol::{
     world::{RequestMatch, Tape, TapeEntry, TapedRequests, World},
 };
 use spul_world::{
+    catcher::Catcher,
     gate::{fits, Mode},
     host::HostPattern,
     network::{Holder, Interceptor, Options, Verdict, Verdicts},
@@ -324,6 +325,12 @@ impl SessionGate {
         })
     }
 
+    /// Answers the requests the browser does not hold, too: see
+    /// [`Interceptor::catch`].
+    pub(crate) fn catch(&self, catcher: &Catcher) {
+        self.interceptor.catch(catcher);
+    }
+
     /// What annotates the run's network events with the gate's decisions.
     pub(crate) fn annotator(&self) -> Annotator {
         Annotator {
@@ -371,6 +378,13 @@ impl SessionGate {
             .into_iter()
             .map(|(method, url)| format!("{method} {url}"))
             .collect()
+    }
+
+    /// The first request that reached the network without passing the gate,
+    /// as the tool error it is.
+    pub(crate) fn escaped(&self) -> Option<ToolError> {
+        let first = self.interceptor.escaped().into_iter().next();
+        first.map(ToolError::Internal)
     }
 
     /// The requests so far that fail the test because its tape did not

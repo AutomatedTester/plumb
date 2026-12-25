@@ -40,11 +40,13 @@ use futures_util::FutureExt as _;
 use hyper::{
     body::Bytes,
     header::{HeaderMap, HeaderName, HeaderValue as HttpValue},
+    Response,
 };
 use serde_json::{json, Value};
 use spul_browser::{
-    bidi::{is_browser_favicon, BidiClient, BidiError, BidiEvent},
+    bidi::{is_browser_favicon, BidiClient, BidiError, BidiEvent, Correct},
     browser::Browser,
+    counts,
 };
 use spul_protocol::{
     timeline::AnsweredBy,
@@ -60,6 +62,10 @@ use tokio::{
 };
 
 use crate::{
+    catcher::{
+        self, leads_to, next_method, redirects, Catcher, Caught, Delivered, Hop, Missed, Reply,
+        Told,
+    },
     gate::{Decision, Gate, Mode},
     services::{self, Answer, PageRequest, SendError, ServiceGate, BROWSER},
     tape,
@@ -79,6 +85,10 @@ const UNTAPED_HEADERS: [&str; 6] = [
 
 /// The largest response body record mode keeps, in bytes.
 pub const MAX_RECORDED_BODY: u64 = 16 * 1024 * 1024;
+
+/// How long the browser has to say that it refuses the page an answer it did
+/// not hold the request of. It takes a few milliseconds.
+const REFUSAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long [`Interceptor::stop`] waits for redirect hops still due.
 /// Chrome can follow a redirect without announcing the next hop, and the
@@ -252,6 +262,61 @@ struct State {
     /// panicked): nothing is sent or delivered any more.
     ended: bool,
     tool_errors: Vec<String>,
+    /// Those of them that name a request the gate never held, though it
+    /// reached the network: see [`Interceptor::escaped`].
+    escaped: Vec<String>,
+    /// Whether a catcher sees the requests the browser does not hold.
+    catching: bool,
+    /// Those of them that it stopped, each `METHOD url`: nothing said what
+    /// led to them.
+    stopped: HashSet<String>,
+    /// The requests the browser never held, caught and answered all the same,
+    /// each `METHOD url`.
+    caught: Vec<String>,
+}
+
+impl State {
+    /// `hop`, a request's `METHOD url`, reached the network and not the gate.
+    fn escaped(&mut self, hop: &str) {
+        let error = escape(hop);
+        self.escaped.push(error.clone());
+        self.tool_errors.push(error);
+    }
+
+    /// The browser says that a redirect led it to `hop`, and the gate never
+    /// held it.
+    fn hidden(&mut self, hop: &str) {
+        if let Some(error) = self.of_hidden(hop) {
+            self.escaped.push(error.clone());
+            self.tool_errors.push(error);
+        }
+    }
+
+    /// What is wrong about such a request, if anything. A catcher sees each
+    /// that the browser sends, so one it has not seen went nowhere.
+    fn of_hidden(&self, hop: &str) -> Option<String> {
+        let url = hop.split_once(' ').map_or(hop, |(_, url)| url);
+        if !self.catching || !catcher::is_catchable(url) {
+            return Some(escape(hop));
+        }
+        let stopped = self.stopped.contains(hop);
+        stopped.then(|| format!("{hop} did not pass the gate, so Spul stopped it (a browser gap)"))
+    }
+
+    /// The gate cannot answer `hop`, a request's `METHOD url`, and nor can
+    /// anything else.
+    fn lost(&mut self, hop: &str) {
+        let error = format!(
+            "{hop} waits for an answer the browser does not take, after a redirect it did not \
+             report (a browser gap)"
+        );
+        self.escaped.push(error.clone());
+        self.tool_errors.push(error);
+    }
+}
+
+fn escape(hop: &str) -> String {
+    format!("{hop} reached the network without passing the gate (a browser gap)")
 }
 
 /// What the gate decided for each request, for a recorder that writes the
@@ -452,6 +517,10 @@ pub struct Interceptor {
     progress: Arc<Notify>,
     /// Wakes the task when releasing may resume.
     resume: Arc<Notify>,
+    /// What a catcher tells the task, from [`Interceptor::catch`] on.
+    caught: Option<mpsc::UnboundedSender<Caught>>,
+    told: Arc<Told>,
+    correct: Mutex<Option<Arc<Correct>>>,
     intercept: Option<String>,
     collector: Option<String>,
     subscription: Option<String>,
@@ -507,6 +576,9 @@ impl Interceptor {
             state: state.clone(),
             progress: Arc::new(Notify::new()),
             resume: Arc::new(Notify::new()),
+            caught: None,
+            told: Arc::default(),
+            correct: Mutex::new(None),
             intercept: None,
             collector: None,
             subscription: None,
@@ -602,6 +674,8 @@ impl Interceptor {
                 .to_owned(),
         );
         let (answers, answered) = mpsc::unbounded_channel();
+        let (caught, catches) = mpsc::unbounded_channel();
+        me.caught = Some(caught.clone());
         let task = Task {
             owner,
             services: services.clone(),
@@ -627,6 +701,11 @@ impl Interceptor {
             done: HashSet::new(),
             tape: options.tape,
             tape_path: options.tape_path,
+            told: me.told.clone(),
+            asked_by: HashMap::new(),
+            redirected: HashMap::new(),
+            caught: HashMap::new(),
+            catches: caught,
         };
         lock(&me.state).failed = Some(HashSet::new());
         let (stop, stopped) = oneshot::channel();
@@ -637,9 +716,26 @@ impl Interceptor {
         };
         me.task = Some(tokio::spawn(async move {
             let _ended = ended;
-            task.run(events, answered, stopped).await;
+            task.run(events, answered, catches, stopped).await;
         }));
         Ok(me)
+    }
+
+    /// Answers the requests that the browser does not hold, too: `catcher` is
+    /// the proxy of its page. Call it before the page opens.
+    pub fn catch(&self, catcher: &Catcher) {
+        // An open world lets everything by.
+        let Some(caught) = &self.caught else { return };
+        let correct = self.told.correct(self.owner.bidi());
+        *self.correct.lock().unwrap_or_else(|e| e.into_inner()) = Some(correct);
+        lock(&self.state).catching = true;
+        catcher.ask(caught.clone());
+    }
+
+    /// The requests that the browser did not hold and that were answered all
+    /// the same, each `METHOD url`: see [`Interceptor::catch`].
+    pub fn caught(&self) -> Vec<String> {
+        lock(&self.state).caught.clone()
     }
 
     /// Sets the app's origin from `url`, the URL the session opens the app
@@ -745,6 +841,19 @@ impl Interceptor {
             .collect()
     }
 
+    /// The requests so far that reached the network without passing the
+    /// gate, each a tool error naming it. What the page has shown since the
+    /// first of them says nothing about the app.
+    pub fn escaped(&self) -> Vec<String> {
+        let state = lock(&self.state);
+        // Record mode can still tape such a hop, once its response completes.
+        let hidden = state.next_hops.values().flatten();
+        let hidden = hidden
+            .filter(|_| !self.recording)
+            .filter_map(|hop| state.of_hidden(hop));
+        state.escaped.iter().cloned().chain(hidden).collect()
+    }
+
     /// Every request handled so far.
     pub fn handled(&self) -> Vec<Handled> {
         lock(&self.state).handled.clone()
@@ -793,9 +902,7 @@ impl Interceptor {
         let mut skipped: Vec<_> = state.next_hops.drain().filter_map(|(_, hop)| hop).collect();
         skipped.sort();
         for hop in skipped {
-            state.tool_errors.push(format!(
-                "{hop} reached the network without passing the gate (a browser gap)"
-            ));
+            state.hidden(&hop);
         }
         let mut waiting = BTreeMap::new();
         for (slot, request) in state.waiting.values() {
@@ -1321,9 +1428,83 @@ struct Answered {
     index: usize,
 }
 
-/// `network.continueRequest`'s headers, as an HTTP request to a service
-/// carries them.
-fn page_headers(headers: &Value, url: &str, traceparent: Option<&str>) -> HeaderMap {
+/// The redirect that `args`, for `network.provideResponse`, gives the request
+/// in `asked`, if a caught request can come of it.
+fn redirect(asked: Value, args: &Value) -> Option<Redirect> {
+    let status = args["statusCode"].as_u64().filter(|s| redirects(*s))?;
+    let request = &asked["request"];
+    let location = header(&args["headers"], "location")?;
+    let url = leads_to(request["url"].as_str()?, location)?;
+    let method = next_method(status, request["method"].as_str()?).to_owned();
+    Some(Redirect {
+        status: status as u16,
+        headers: args["headers"].clone(),
+        next: (method, url),
+        asked,
+    })
+}
+
+/// The answer in `args`, for `network.provideResponse`, as HTTP.
+fn response(args: &Value) -> Option<Response<Bytes>> {
+    let body = args["body"]["value"].as_str().unwrap_or_default();
+    let body = match args["body"]["type"].as_str() {
+        Some("base64") => {
+            let engine = base64::engine::general_purpose::STANDARD;
+            engine.decode(body).ok()?.into()
+        }
+        _ => Bytes::copy_from_slice(body.as_bytes()),
+    };
+    let status = u16::try_from(args["statusCode"].as_u64()?).ok()?;
+    let mut response = Response::builder().status(status).body(body).ok()?;
+    *response.headers_mut() = http_headers(&args["headers"]);
+    for name in UNTAPED_HEADERS {
+        response.headers_mut().remove(name);
+    }
+    // The browser keeps no answer that the gate gives it: a kept one would
+    // answer the next request that nobody sees.
+    let no_store = HttpValue::from_static("no-store");
+    response.headers_mut().append("cache-control", no_store);
+    Some(response)
+}
+
+/// Whether the browser lets the page that asked for `asked` read an answer
+/// with these headers. When it does not, it says itself that the request
+/// failed.
+fn readable(asked: &Value, headers: &HeaderMap) -> bool {
+    let request = &asked["request"];
+    let Some(origin) = header(&request["headers"], "origin") else {
+        return true;
+    };
+    let url = request["url"].as_str().unwrap_or_default();
+    let own = url.strip_prefix(origin);
+    if asked["navigation"].is_string() || own.is_some_and(|rest| rest.starts_with('/')) {
+        return true;
+    }
+    let allowed = headers.get("access-control-allow-origin");
+    allowed.is_some_and(|a| a == "*" || a.as_bytes() == origin.as_bytes())
+}
+
+/// The headers of a caught request that a browser tells of one it holds: the
+/// others it adds on the way to the network.
+fn announced_headers(headers: &HeaderMap) -> Value {
+    let on_the_way = [
+        "host",
+        "accept-encoding",
+        "accept-language",
+        "content-length",
+    ];
+    let told = headers
+        .iter()
+        .filter(|(name, _)| !on_the_way.contains(&name.as_str()));
+    told.map(|(name, value)| {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        json!({"name": name.as_str(), "value": {"type": "string", "value": value}})
+    })
+    .collect()
+}
+
+/// BiDi headers as HTTP has them.
+fn http_headers(headers: &Value) -> HeaderMap {
     let mut out = HeaderMap::new();
     for header in headers.as_array().into_iter().flatten() {
         let name = header["name"].as_str().map(str::to_ascii_lowercase);
@@ -1333,6 +1514,13 @@ fn page_headers(headers: &Value, url: &str, traceparent: Option<&str>) -> Header
             out.append(name, value);
         }
     }
+    out
+}
+
+/// `network.continueRequest`'s headers, as an HTTP request to a service
+/// carries them.
+fn page_headers(headers: &Value, url: &str, traceparent: Option<&str>) -> HeaderMap {
+    let mut out = http_headers(headers);
     let mut set = |name: &'static str, value: Option<&str>| {
         if let Some(value) = value.and_then(|v| HttpValue::from_str(v).ok()) {
             out.insert(name, value);
@@ -1454,6 +1642,40 @@ struct Task {
     sizes: HashMap<String, usize>,
     /// Every request and redirect hop whose response completed.
     done: HashSet<(String, u64)>,
+    told: Arc<Told>,
+    /// The `network.beforeRequestSent` of each request the gate has yet to
+    /// answer.
+    asked_by: HashMap<Hop, Value>,
+    /// The redirects given to the browser whose next request has not come.
+    redirected: HashMap<Hop, Redirect>,
+    /// The requests caught, until the browser is done with them.
+    caught: HashMap<Hop, CaughtHop>,
+    catches: mpsc::UnboundedSender<Caught>,
+}
+
+/// A redirect the gate gave.
+struct Redirect {
+    /// The `network.beforeRequestSent` of the request it answered.
+    asked: Value,
+    /// As `network.provideResponse` has them.
+    status: u16,
+    headers: Value,
+    /// The method and URL of the request it leads to.
+    next: (String, String),
+}
+
+/// A request the catcher holds.
+struct CaughtHop {
+    /// The `network.beforeRequestSent` announced for it.
+    asked: Value,
+    body: Bytes,
+    /// Gone once the gate has answered.
+    reply: Option<oneshot::Sender<Reply>>,
+    /// The answer's status and headers.
+    answer: Option<(u16, Value)>,
+    /// Whether the browser may refuse the page the answer. It then says that
+    /// the request failed.
+    refusable: bool,
 }
 
 /// Marks the task ended when dropped, even by a panic, and wakes whoever
@@ -1485,6 +1707,7 @@ impl Task {
         mut self,
         mut events: mpsc::UnboundedReceiver<BidiEvent>,
         mut answered: mpsc::UnboundedReceiver<Answered>,
+        mut catches: mpsc::UnboundedReceiver<Caught>,
         mut stop: oneshot::Receiver<()>,
     ) {
         loop {
@@ -1497,6 +1720,10 @@ impl Task {
                 Some(answer) = answered.recv() => {
                     self.answered(answer).await;
                     self.progress.notify_waiters();
+                    continue;
+                }
+                Some(caught) = catches.recv() => {
+                    self.catch(caught);
                     continue;
                 }
                 Some(_) = self.asking.join_next() => continue,
@@ -1520,6 +1747,13 @@ impl Task {
                     continue;
                 }
                 _ = &mut stop => {
+                    while let Ok(caught) = catches.try_recv() {
+                        self.catch(caught);
+                    }
+                    let answered: Vec<Hop> = self.caught.keys().cloned().collect();
+                    for hop in &answered {
+                        self.settled(hop);
+                    }
                     while let Ok(event) = events.try_recv() {
                         self.handle(event).await;
                     }
@@ -1552,6 +1786,9 @@ impl Task {
                 "network.responseStarted" => self.started(&event.params).await,
                 "network.fetchError" => {
                     self.failed(&event.params);
+                    let hop = catcher::hop(&event.params);
+                    self.redirected.retain(|(id, _), _| *id != hop.0);
+                    self.caught.remove(&hop);
                     self.delivered(&event.params).await;
                     Ok(())
                 }
@@ -1591,6 +1828,9 @@ impl Task {
             params["redirectCount"].as_u64().unwrap_or(0),
         );
         lock(&self.state).next_hops.remove(&hop);
+        if hop.1 > 0 {
+            self.redirected.remove(&(hop.0.clone(), hop.1 - 1));
+        }
         let size = params["request"]["bodySize"].as_u64().unwrap_or(0) as usize;
         if size > 0 {
             self.sizes.insert(hop.0.clone(), size);
@@ -1610,8 +1850,8 @@ impl Task {
         );
         if escaped(params) {
             let request = &params["request"];
-            lock(&self.state).tool_errors.push(format!(
-                "{} {} reached the network without passing the gate (a browser gap)",
+            lock(&self.state).escaped(&format!(
+                "{} {}",
                 request["method"].as_str().unwrap_or_default(),
                 request["url"].as_str().unwrap_or_default(),
             ));
@@ -1659,7 +1899,7 @@ impl Task {
             None if self.gate.asks_tape(&method, &url, navigation) => {
                 let key = (id.clone(), redirect_count);
                 lock(&self.state).reading.insert(key);
-                let sent = self.sent(request, &method, &url).await;
+                let sent = self.sent(params, &method, &url).await;
                 unread = sent.is_none();
                 self.gate
                     .decide_sent(&method, &url, navigation, sent.as_ref())
@@ -1750,6 +1990,8 @@ impl Task {
                 json!({"request": id}),
             ),
         };
+        self.asked_by
+            .insert((id.clone(), redirect_count), params.clone());
         let what = format!("{method} {url}");
         let asked = (method.clone(), url.clone());
         let handled = Handled {
@@ -1813,7 +2055,7 @@ impl Task {
                 taped_as: taped.then(|| tape::to_taped(&asked.1, app.as_deref())),
                 method: asked.0,
             };
-            self.pass_on(services, asked, request, key.clone(), index)
+            self.pass_on(services, asked, params, key.clone(), index)
                 .await;
             if navigation {
                 if continues {
@@ -1853,18 +2095,18 @@ impl Task {
         &mut self,
         services: Arc<ServiceGate>,
         mut asked: PageRequest,
-        request: &Value,
+        params: &Value,
         key: (String, u64),
         index: usize,
     ) {
         let kind = asked.headers.get("content-type");
         let kind = kind.and_then(|k| k.to_str().ok()).unwrap_or_default();
-        let body = self.request_body(request, &asked.method, kind);
+        let body = self.request_body(params, &asked.method, kind);
         match body.await {
             Ok(body) => asked.body = body,
             Err(why) => {
                 let method = &asked.method;
-                let url = request["url"].as_str().unwrap_or_default();
+                let url = params["request"]["url"].as_str().unwrap_or_default();
                 let e = format!("{method} {url}: {why}");
                 {
                     let mut state = lock(&self.state);
@@ -1894,12 +2136,14 @@ impl Task {
 
     /// A request the browser holds as a tape would keep it, for the gate to
     /// compare: `None` when its body cannot be read.
-    async fn sent(&self, request: &Value, method: &str, url: &str) -> Option<TapeRequest> {
-        if has_request_body(method) && !self.request_bodies {
+    async fn sent(&self, params: &Value, method: &str, url: &str) -> Option<TapeRequest> {
+        let caught = self.caught.contains_key(&catcher::hop(params));
+        if has_request_body(method) && !self.request_bodies && !caught {
             return None;
         }
+        let request = &params["request"];
         let kind = header(&request["headers"], "content-type");
-        let body = self.request_body(request, method, kind.unwrap_or_default());
+        let body = self.request_body(params, method, kind.unwrap_or_default());
         let (body, encoding) = services::tape_body(&body.await.ok()?);
         Some(TapeRequest {
             method: method.to_owned(),
@@ -1913,13 +2157,17 @@ impl Task {
     /// The body of a request the browser holds, or why it cannot be had.
     async fn request_body(
         &self,
-        request: &Value,
+        params: &Value,
         method: &str,
         content_type: &str,
     ) -> Result<Bytes, String> {
         if !has_request_body(method) {
             return Ok(Bytes::new());
         }
+        if let Some(caught) = self.caught.get(&catcher::hop(params)) {
+            return Ok(caught.body.clone());
+        }
+        let request = &params["request"];
         let size = request["bodySize"].as_u64().unwrap_or(0) as usize;
         let mut data = json!({"dataType": "request", "request": request["request"]});
         if let Some(collector) = &self.collector {
@@ -1962,6 +2210,7 @@ impl Task {
     /// The browser gave up on a request: so does its service's caller.
     fn give_up(&mut self, key: &(String, u64)) {
         self.documents.remove(key);
+        self.asked_by.remove(key);
         if let Some(asking) = self.asked.remove(key) {
             asking.abort();
         }
@@ -2071,11 +2320,27 @@ impl Task {
         index: usize,
         (id, redirect_count): (String, u64),
     ) -> bool {
+        let hop = (id.clone(), redirect_count);
+        let asked = self.asked_by.remove(&hop);
+        let redirect = asked.and_then(|asked| redirect(asked, &args));
+        if self.caught.contains_key(&hop) {
+            return self.answer_caught(hop, command, &args, redirect);
+        }
         let bidi = self.owner.bidi();
         match bidi.command(command, args).await {
-            Ok(_) => true,
+            Ok(_) => {
+                self.redirected.extend(redirect.map(|r| (hop.clone(), r)));
+                true
+            }
             // The page went away while we decided: nothing waits for it.
-            Err(BidiError::Command { error, .. }) if error == "no such request" => false,
+            Err(BidiError::Command { error, .. }) if error == "no such request" => {
+                // Or Chrome mixes it up with the request before, which it
+                // did not tell of: it holds this one and takes no answer.
+                if self.told.is_mixed_up(&hop) {
+                    lock(&self.state).lost(what);
+                }
+                false
+            }
             // Chrome's word for a request whose page has gone (held while
             // the page navigated away).
             Err(BidiError::Command { message, .. })
@@ -2099,6 +2364,147 @@ impl Task {
                 false
             }
         }
+    }
+
+    /// A request has reached the catcher, or its answer the browser.
+    fn catch(&mut self, caught: Caught) {
+        let missed = match caught {
+            Caught::Request(missed) => missed,
+            Caught::Delivered(hop) => {
+                let refusable = self.caught.get(&hop).is_some_and(|c| c.refusable);
+                if refusable {
+                    let catches = self.catches.clone();
+                    self.asking.spawn(async move {
+                        tokio::time::sleep(REFUSAL_GRACE).await;
+                        let _ = catches.send(Caught::Settled(hop));
+                    });
+                } else {
+                    self.settled(&hop);
+                }
+                return;
+            }
+            Caught::Settled(hop) => {
+                self.settled(&hop);
+                return;
+            }
+        };
+        let Missed {
+            method,
+            url,
+            headers,
+            body,
+            reply,
+        } = missed;
+        // Nothing says whether it loads a page, so it is stopped if it would
+        // be as one: a directory may answer it.
+        let asked = json!({"request": {"method": method, "url": url}, "navigation": ""});
+        if self.held_back(&method, &url, true).is_none() || self.to_record(&asked) {
+            let _ = reply.send(Reply::Forward);
+            return;
+        }
+        let from = self.redirected.iter();
+        let mut from = from.filter(|(_, r)| r.next.0 == method && r.next.1 == url);
+        // Of two that lead to one address, nothing says which this is. It
+        // fails then, and the gate hears of a request it never held.
+        let (Some((hop, _)), None) = (from.next(), from.next()) else {
+            lock(&self.state).stopped.insert(format!("{method} {url}"));
+            let _ = reply.send(Reply::Drop);
+            return;
+        };
+        let hop = hop.clone();
+        let Some(redirect) = self.redirected.remove(&hop) else {
+            return;
+        };
+        {
+            let mut state = lock(&self.state);
+            state.caught.push(format!("{method} {url}"));
+        }
+        counts::caught_redirect();
+        let bidi = self.owner.bidi();
+        self.told
+            .completed(bidi, &redirect.asked, redirect.status, &redirect.headers);
+        let mut asked = redirect.asked;
+        asked["redirectCount"] = json!(hop.1 + 1);
+        asked["isBlocked"] = json!(true);
+        asked["intercepts"] = json!([self.intercept]);
+        asked["initiator"] = json!({"type": "other"});
+        asked["request"]["method"] = json!(method);
+        asked["request"]["url"] = json!(url);
+        asked["request"]["headers"] = announced_headers(&headers);
+        asked["request"]["bodySize"] = json!(body.len());
+        let caught = CaughtHop {
+            asked: asked.clone(),
+            body,
+            reply: Some(reply),
+            answer: None,
+            refusable: false,
+        };
+        self.caught.insert((hop.0, hop.1 + 1), caught);
+        // The gate hears it as everyone does, and answers it.
+        self.told.sent(bidi, asked);
+    }
+
+    /// The browser is done with a caught request, and does not say so.
+    fn settled(&mut self, hop: &Hop) {
+        let Some(caught) = self.caught.remove(hop) else {
+            return;
+        };
+        if let Some((status, headers)) = caught.answer {
+            let bidi = self.owner.bidi();
+            self.told.completed(bidi, &caught.asked, status, &headers);
+        }
+    }
+
+    /// Gives the browser the answer to a caught request. Gives whether it is
+    /// still there to take it.
+    fn answer_caught(
+        &mut self,
+        hop: Hop,
+        command: &str,
+        args: &Value,
+        redirect: Option<Redirect>,
+    ) -> bool {
+        let Some(caught) = self.caught.get_mut(&hop) else {
+            return false;
+        };
+        let Some(reply) = caught.reply.take() else {
+            return false;
+        };
+        let answer = match command {
+            "network.provideResponse" => match response(args) {
+                Some(response) => {
+                    let delivered = Delivered {
+                        hop: hop.clone(),
+                        tell: self.catches.clone(),
+                    };
+                    Reply::Answer(response, delivered)
+                }
+                None => Reply::Drop,
+            },
+            "network.continueRequest" => Reply::Forward,
+            _ => Reply::Drop,
+        };
+        if let Reply::Answer(response, _) = &answer {
+            let status = response.status().as_u16();
+            if let Some(redirect) = redirect {
+                // Told first: the browser may ask for the next at once.
+                let bidi = self.owner.bidi();
+                self.told
+                    .completed(bidi, &redirect.asked, status, &redirect.headers);
+                self.redirected.insert(hop.clone(), redirect);
+            } else {
+                caught.refusable = !readable(&caught.asked, response.headers());
+                caught.answer = Some((status, args["headers"].clone()));
+            }
+        } else if matches!(answer, Reply::Drop) {
+            self.told.refused(hop.clone());
+        }
+        let taken = reply.send(answer).is_ok();
+        if !taken {
+            // The browser gave up on it, and says so.
+            self.caught.remove(&hop);
+        }
+        taken
     }
 
     async fn completed(&mut self, params: &Value) -> ToolResult<()> {
@@ -2145,8 +2551,8 @@ impl Task {
             if announced.is_some_and(|url| answered_elsewhere(url, &params["response"])) {
                 let mut state = lock(&self.state);
                 state.slots[*slot] = None;
-                state.tool_errors.push(format!(
-                    "{} {} reached the network without passing the gate (a browser gap)",
+                state.escaped(&format!(
+                    "{} {}",
                     request.method,
                     params["response"]["url"].as_str().unwrap_or_default(),
                 ));
@@ -2259,30 +2665,61 @@ impl Task {
     /// "manual"`), whose URL stays the one the browser announced.
     fn hidden_hop(&self, id: &str, redirect_count: u64, params: &Value) -> Option<String> {
         let (method, announced) = self.seen.get(&(id.to_owned(), redirect_count))?;
-        let target = params["request"]["url"].as_str()?;
-        if target == announced || !on_the_network(target) {
-            return None;
-        }
+        let bare = |url: &str| url.split('#').next().unwrap_or(url).to_owned();
+        // Put right where a catcher is (see `Told`), the request has its own
+        // URL, and the response still has the target's.
+        let named = [&params["request"]["url"], &params["response"]["url"]];
+        let mut named = named.into_iter().filter_map(|url| url.as_str());
+        let target = named.find(|url| !url.is_empty() && bare(url) != bare(announced))?;
         let status = params["response"]["status"].as_u64()?;
-        // The Fetch standard's method for the next hop.
-        let method = match (status, method.as_str()) {
-            (301 | 302, "POST") => "GET",
-            (303, m) if m != "GET" && m != "HEAD" => "GET",
-            (_, m) => m,
-        };
-        match self
-            .gate
-            .clone()
-            .decide_sent(method, target, loads_page(params), None)
-        {
-            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
-            _ => Some(format!("{method} {target}")),
-        }
+        self.held_back(next_method(status, method), target, loads_page(params))
     }
 
-    /// The name of a redirect hop whose response started but which the
+    /// `METHOD url`, unless the gate would have let that request go to the
+    /// network too. `page` says whether it loads a page.
+    fn held_back(&self, method: &str, url: &str, page: bool) -> Option<String> {
+        if !on_the_network(url) {
+            return None;
+        }
+        let service = self.services.as_ref().and_then(|s| s.names(url));
+        // A copy, so asking uses up no tape entry.
+        let decision = self.gate.clone().decide_sent(method, url, page, None);
+        let open = matches!(decision, Ok(Decision::Open | Decision::PassThrough { .. }));
+        (service.is_some() || !open).then(|| format!("{method} {url}"))
+    }
+
+    /// Whether the gate records the request of an event, from the network.
+    fn to_record(&self, params: &Value) -> bool {
+        let request = &params["request"];
+        let (Some(method), Some(url)) = (request["method"].as_str(), request["url"].as_str())
+        else {
+            return false;
+        };
+        let service = self.services.as_ref().and_then(|s| s.names(url));
+        let mut gate = self.gate.clone();
+        let decision = gate.decide_sent(method, url, loads_page(params), None);
+        service.is_none() && matches!(decision, Ok(Decision::Record))
+    }
+
+    /// The name of a redirect's next hop that the browser never announced
+    /// and that failed, when the gate would have held it.
+    ///
+    /// Chrome names the next hop in an error too when the page did not follow
+    /// the redirect (`fetch` with `redirect: "manual"`). It is aborted then,
+    /// so an abort alone does not say that the hop was ever sent.
+    fn hidden_failure(&self, key: &(String, u64), params: &Value) -> Option<String> {
+        let aborted = params["errorText"]
+            .as_str()
+            .is_some_and(|why| why.contains("ABORT"));
+        if aborted {
+            return None;
+        }
+        self.unannounced(key, params)
+    }
+
+    /// The name of a redirect hop that an event tells of but which the
     /// browser never announced, when the gate would have held it.
-    fn hidden_started(&self, key: &(String, u64), params: &Value) -> Option<String> {
+    fn unannounced(&self, key: &(String, u64), params: &Value) -> Option<String> {
         let (id, redirect_count) = key;
         let follows_announced =
             *redirect_count > 0 && self.seen.contains_key(&(id.clone(), redirect_count - 1));
@@ -2290,19 +2727,11 @@ impl Task {
             return None;
         }
         let request = &params["request"];
-        let method = request["method"].as_str()?;
-        let url = request["url"].as_str()?;
-        if !on_the_network(url) {
-            return None;
-        }
-        match self
-            .gate
-            .clone()
-            .decide_sent(method, url, loads_page(params), None)
-        {
-            Ok(Decision::Open | Decision::PassThrough { .. }) => None,
-            _ => Some(format!("{method} {url}")),
-        }
+        self.held_back(
+            request["method"].as_str()?,
+            request["url"].as_str()?,
+            loads_page(params),
+        )
     }
 
     /// A response to a request the gate never saw. Chrome sometimes
@@ -2363,9 +2792,7 @@ impl Task {
                 ))
             }
             _ => {
-                state.tool_errors.push(format!(
-                    "{method} {url} reached the network without passing the gate (a browser gap)"
-                ));
+                state.escaped(&format!("{method} {url}"));
                 None
             }
         }
@@ -2381,7 +2808,7 @@ impl Task {
         let key = (id.to_owned(), redirect_count);
         // A redirect hop the browser never announced, held here: unless its
         // response completes, it reached the network without the gate.
-        let hidden = self.hidden_started(&key, params);
+        let hidden = self.unannounced(&key, params);
         {
             let mut state = lock(&self.state);
             if let Some(hop) = hidden {
@@ -2427,11 +2854,25 @@ impl Task {
         // A request that failed on the real network has nothing to tape,
         // and no next hop.
         let key = (id.to_owned(), redirect_count);
+        let hidden = self.hidden_failure(&key, params);
+        let to_record = self.to_record(params);
         let decided = {
             let mut state = lock(&self.state);
             state.waiting.remove(&key);
             state.started.remove(&key);
-            state.next_hops.retain(|(request, _), _| request != id);
+            // Unless the browser followed a redirect to one unannounced: that
+            // hop reached the network, however it ended. While recording,
+            // that is where the gate would have sent it.
+            let mut followed = None;
+            state.next_hops.retain(|(request, _), hop| {
+                if request == id {
+                    followed = followed.take().or(hop.take());
+                }
+                request != id
+            });
+            if let Some(hop) = followed.or(hidden).filter(|_| !to_record) {
+                state.hidden(&hop);
+            }
             if let Some(failed) = &mut state.failed {
                 failed.insert(key);
             }
