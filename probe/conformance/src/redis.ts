@@ -5,6 +5,7 @@
 // no build of its own for Windows; one that works alike will do.
 
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 
@@ -18,7 +19,8 @@ export function findRedis(): { program: string } | { missing: string } {
 export interface Redis {
   /** The URL of one of its 256 databases. */
   url(database: number): string;
-  stop(): void;
+  /** Ends it, and waits until it is gone. */
+  stop(): Promise<void>;
 }
 
 /** Whether a server answers at `port`. */
@@ -33,7 +35,19 @@ function answers(port: number): Promise<boolean> {
   });
 }
 
-export async function startRedis(program: string): Promise<Redis> {
+/** What the server at `port` answers to a command. */
+export function command(port: number, text: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1", () => socket.write(`${text}\r\n`));
+    socket.once("data", (data) => {
+      resolve(data.toString());
+      socket.destroy();
+    });
+    socket.once("error", reject);
+  });
+}
+
+export async function startRedis(program: string, ...more: string[]): Promise<Redis> {
   const port = await new Promise<number>((resolve, reject) => {
     const server = createServer().once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -41,7 +55,7 @@ export async function startRedis(program: string): Promise<Redis> {
       server.close(() => (typeof address === "object" && address ? resolve(address.port) : reject(new Error("no port"))));
     });
   });
-  const child = spawn(program, ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--databases", "256"], { cwd: tmpdir() });
+  const child = spawn(program, ["--port", String(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--databases", "256", ...more], { cwd: tmpdir() });
   let said = "";
   child.stdout.on("data", (chunk) => (said += chunk));
   child.stderr.on("data", (chunk) => (said += chunk));
@@ -52,5 +66,11 @@ export async function startRedis(program: string): Promise<Redis> {
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  return { url: (database) => `redis://127.0.0.1:${port}/${database}`, stop: () => void child.kill() };
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+  };
+  return { url: (database) => `redis://127.0.0.1:${port}/${database}`, stop };
 }
