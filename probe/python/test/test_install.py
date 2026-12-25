@@ -203,6 +203,151 @@ class TestInstall:
             "[]",
         ]
 
+    def test_sleep_and_thread_timers_wait_for_the_clock(self):
+        out = run(
+            """
+            install()
+            import threading, time
+            ran = []
+            def note(name):
+                ran.append((name, int(clock.now - START)))
+            def nap():
+                time.sleep(2)
+                note("slept")
+            threading.Thread(target=nap, daemon=True).start()
+            while clock.state()["pending"] != 1:
+                time.sleep(0)
+            threading.Timer(1, note, ["timer"]).start()
+            # It waits from when it was started, not once its thread runs.
+            print(clock.state())
+            gone = threading.Timer(0.5, note, ["cancelled"])
+            gone.start()
+            gone.cancel()
+            print(clock.state()["pending"])
+
+            class Every(threading.Timer):
+                def run(self):
+                    while not self.finished.wait(self.interval):
+                        self.function(*self.args, **self.kwargs)
+            every = Every(3, note, ["every"])
+            every.start()
+            print(clock.advance(START + 9500))
+            every.cancel()
+            every.join()
+            print(ran, clock.state()["pending"], escaped)
+            """
+        )
+        assert out.split("\n") == [
+            "{'now_ms': 946684800000, 'fired': 0, 'pending': 2, 'next_due_ms': 946684801000.0}",
+            "2",
+            "{'now_ms': 946684809500.0, 'fired': 5, 'pending': 1, 'next_due_ms': 946684812000.0}",
+            "[('timer', 1000), ('slept', 2000), ('every', 3000), ('every', 6000), ('every', 9000)] 0 []",
+        ]
+
+    def test_a_thread_timer_due_now_is_work_until_it_has_run(self):
+        out = run(
+            """
+            import threading
+            work = []
+            def due(id):
+                work.append(id.split("#")[0])
+                return work.pop
+            Hooks.due = staticmethod(due)
+            install()
+            gate = threading.Event()
+            for seconds in (0, 1):
+                timer = threading.Timer(seconds, gate.wait)
+                timer.start()
+                print(work, clock.state()["pending"])
+                clock.advance(clock.now + seconds * 1000)
+                print(work, clock.state()["pending"])
+                gate.set()
+                timer.join()
+                gate.clear()
+                print(work, clock.state()["pending"])
+            """
+        )
+        assert out.split("\n") == [
+            "['threading.Timer'] 1",
+            "['threading.Timer'] 1",
+            "[] 0",
+            "[] 1",
+            "['threading.Timer'] 1",
+            "[] 0",
+        ]
+
+    def test_sleep_checks_what_it_is_given(self):
+        out = run(
+            """
+            install()
+            import time
+            time.sleep(0)
+            for bad in (-1, "1", None, float("nan"), float("inf")):
+                try:
+                    time.sleep(bad)
+                except Exception as e:
+                    print(type(e).__name__)
+            """
+        )
+        assert out.split() == ["ValueError", "TypeError", "TypeError", "ValueError", "OverflowError"]
+
+    def test_the_standard_library_and_servers_sleep_in_real_time(self):
+        out = run(
+            """
+            install()
+            import subprocess, sys, time
+            child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+            try:
+                child.wait(0.2)
+            except subprocess.TimeoutExpired:
+                print("timed out")
+            child.communicate(b"\\n")
+            for name in ("gunicorn.sock", "psycopg_pool.pool", "waitress.wasyncore"):
+                exec("from time import sleep; sleep(0.001)", {"__name__": name})
+            print(clock.state()["pending"], escaped)
+            """
+        )
+        assert out.split("\n") == ["timed out", "0 []"]
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs signals that interrupt a wait")
+    def test_a_signal_can_end_a_sleep(self):
+        out = run(
+            """
+            import signal, time
+            def stop(*_):
+                raise SystemExit
+            signal.signal(signal.SIGALRM, stop)
+            install()
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            try:
+                time.sleep(60)
+            except SystemExit:
+                print(clock.state()["pending"])
+            """
+        )
+        assert out == "0"
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+    def test_a_forked_child_sleeps_on_the_clock(self):
+        out = run(
+            """
+            import os, threading, time
+            install()
+            threading.Thread(target=lambda: time.sleep(5), daemon=True).start()
+            while clock.state()["pending"] != 1:
+                time.sleep(0)
+            if os.fork() == 0:
+                clock.after_fork()
+                print(clock.state()["pending"], flush=True)
+                threading.Timer(1, lambda: print("ran", clock.now - START, flush=True)).start()
+                clock.advance(START + 1000)
+                os._exit(0)
+            os.wait()
+            print(clock.state()["pending"])
+            """
+        )
+        assert out.split("\n") == ["0", "ran 1000.0", "1"]
+
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
     def test_a_forked_child_draws_its_own_random_numbers(self):
         out = run(
