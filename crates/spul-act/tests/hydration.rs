@@ -114,9 +114,9 @@ async fn a_page_react_hydrates_has_settled_once_every_part_is_live() {
     let Some(shop) = Shop::start().await else {
         return;
     };
-    for _ in 0..3 {
-        let settled = shop.open("").await;
-        assert_eq!(settled.logs, []);
+    for path in ["", "", "long"] {
+        let settled = shop.open(path).await;
+        assert_eq!(settled.logs, [], "{path}");
         assert_eq!(
             shop.click_all().await,
             ["Basket 1", "Reviews 4.5 1", "Related 1", "Last 1"]
@@ -130,7 +130,7 @@ async fn a_page_has_settled_once_what_its_framework_sets_says_so() {
     let Some(shop) = Shop::start().await else {
         return;
     };
-    for framework in ["nuxt", "sveltekit", "angular", "astro"] {
+    for framework in ["nuxt", "sveltekit", "angular", "widget", "astro"] {
         let settled = shop.open(framework).await;
         assert_eq!(shop.click_all().await, ["Basket 1"], "{framework}");
         let logs: Vec<&str> = settled.logs.iter().map(|(_, text)| &**text).collect();

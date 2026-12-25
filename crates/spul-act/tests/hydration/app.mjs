@@ -26,16 +26,17 @@ const waiting = (label, child) =>
 
 /**
  * `reviews` is what the server waits for, and the page has with the answer.
- * `never` is a part that waits for what never comes, in the page only.
+ * `never` is a part that waits for what never comes, in the page only, and
+ * `rows` how much there is to do.
  */
-export function App({ reviews, never, Part }) {
+export function App({ reviews, never, rows = 60, Part }) {
   return h(
     "html",
     { lang: "en" },
     h("head", null, h("title", null, "Shop")),
     h(
       "body",
-      null,
+      { "data-rows": rows },
       h(Counter, { label: "Basket" }),
       waiting("Reviews", h(Arriving, { data: reviews, label: "Reviews" })),
       waiting("Related", h(Part ?? lazyPart)),
@@ -44,7 +45,7 @@ export function App({ reviews, never, Part }) {
         h(
           "ul",
           null,
-          Array.from({ length: 60 }, (_, key) => h(Slow, { key })),
+          Array.from({ length: rows }, (_, key) => h(Slow, { key })),
         ),
       ),
       waiting("Last", h(Counter, { label: "Last" })),
