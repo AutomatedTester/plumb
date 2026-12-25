@@ -28,6 +28,7 @@ export class PostgresReturns implements Returns {
 
   async create({ order, email, reason, items }: NewReturn): Promise<Return> {
     const client = await this.#pool.connect();
+    let broken: Error | undefined;
     try {
       await client.query("BEGIN");
       const inserted = await client.query<{ id: number }>(
@@ -44,18 +45,19 @@ export class PostgresReturns implements Returns {
       await client.query("COMMIT");
       return created.rows[0]!;
     } catch (error) {
-      await client.query("ROLLBACK");
+      // When the connection is what failed, there is nothing to roll back.
+      broken = await client.query("ROLLBACK").then(() => undefined, (failure: Error) => failure);
       if (error instanceof DatabaseError && error.code === UNIQUE_VIOLATION) {
         throw new HttpError(409, "already_open", `Order ${order} already has a return under way.`);
       }
       throw error;
     } finally {
-      client.release();
+      client.release(broken);
     }
   }
 
   async find(id: number): Promise<Return | undefined> {
-    const { rows } = await this.#pool.query<Return>(`${SELECT} WHERE r.id = $1 GROUP BY r.id`, [id]);
+    const { rows } = await this.#pool.query<Return>(`${SELECT} WHERE r.id = $1::bigint GROUP BY r.id`, [id]);
     return rows[0];
   }
 

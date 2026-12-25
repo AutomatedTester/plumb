@@ -15,10 +15,13 @@ export class CarrierService {
     const pieces = booked.items.reduce((sum, item) => sum + item.quantity, 0);
     const label = this.http
       // Asked again with the same key, the carrier gives the same label.
-      .post<{ label_url: string }>('/v1/labels', { reference, email: booked.email, pieces }, { headers: { 'idempotency-key': reference } })
+      .post<{ label_url?: string }>('/v1/labels', { reference, email: booked.email, pieces }, { headers: { 'idempotency-key': reference } })
       .pipe(
         retry({ count: 2, delay: (error, attempt) => (mayPass(error) ? timer(500 * 2 ** (attempt - 1)) : throwError(() => error)) }),
-        map(({ data }) => data.label_url),
+        map(({ data }) => {
+          if (!data.label_url) throw new Error('the carrier answered without a label');
+          return data.label_url;
+        }),
       );
     return firstValueFrom(label);
   }

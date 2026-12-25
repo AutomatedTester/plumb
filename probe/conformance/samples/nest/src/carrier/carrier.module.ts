@@ -8,8 +8,8 @@ import { CarrierService } from './carrier.service.js';
     HttpModule.registerAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
-        baseURL: config.get('CARRIER_URL', 'https://api.parcels.example'),
-        headers: { authorization: `Bearer ${config.get('CARRIER_KEY', 'test-key')}` },
+        baseURL: config.getOrThrow<string>('CARRIER_URL'),
+        headers: { authorization: `Bearer ${config.getOrThrow<string>('CARRIER_KEY')}` },
         timeout: 5_000,
       }),
     }),

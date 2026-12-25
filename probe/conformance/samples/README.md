@@ -18,7 +18,7 @@ parcel booked with a carrier, whose API is another company's.
 
 | Request | Answer |
 | --- | --- |
-| `POST /returns` with `order`, `email`, `reason` (`damaged`, `unwanted` or `wrong_item`) and `items` (`sku`, `quantity`) | 201 and the return; 409 while the order has another under way; 400 when it is not valid |
+| `POST /returns` with `order`, `email`, `reason` (`damaged`, `unwanted` or `wrong_item`) and `items` (`sku`, `quantity`) | 201 and the return; 409 while the order has another under way; 400 when it is not valid or has a field the API does not know |
 | `GET /returns?order=N` | `{"returns": [...]}`, the newest first |
 | `GET /returns/N` | the return, or 404 |
 | `POST /returns/N/label` | the return, its label booked again; 502 while the carrier is down |
@@ -34,8 +34,8 @@ stays down the return stands, as `label_pending`.
   @spul/sample-express`.
 - `suite` is one suite that runs unchanged against each of them through Spul,
   with the services, databases and slices in `spul.toml`. The carrier is a
-  fixture there. Run it with `SPUL_BIN=<spul> npm test -w @spul/samples`; it
-  needs Postgres's programs.
+  fixture there. `spul test run --selection all --filter npm:@spul/samples`
+  builds what it needs and runs it; it needs Postgres's programs.
 - The conformance suite runs on each too (`../src/probes.ts`). `conformance/`
   in a sample is the app itself with the paths of `../fixtures/README.md`
   added, so every request passes through the app's own middleware.

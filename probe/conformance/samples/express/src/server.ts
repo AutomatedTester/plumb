@@ -1,12 +1,12 @@
 import { Pool } from "pg";
-import { pino } from "pino";
 import { createApp } from "./app.ts";
 import { ParcelsApi } from "./carrier.ts";
 import { loadConfig } from "./config.ts";
+import { createLogger } from "./logger.ts";
 import { PostgresReturns } from "./returns/repository.ts";
 
 const config = loadConfig();
-const logger = pino({ level: config.LOG_LEVEL, redact: ["req.headers.authorization", "err.config"] });
+const logger = createLogger(config.LOG_LEVEL);
 const pool = new Pool({ connectionString: config.DATABASE_URL });
 pool.on("error", (error) => logger.error(error, "a database connection failed"));
 

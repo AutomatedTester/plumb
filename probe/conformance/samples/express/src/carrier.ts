@@ -1,6 +1,9 @@
 import axios, { isAxiosError, type AxiosInstance } from "axios";
 import pRetry from "p-retry";
+import { z } from "zod";
 import type { Return } from "./returns/schema.ts";
+
+const Label = z.object({ label_url: z.url() });
 
 /** Books parcels with the carrier. */
 export interface Carrier {
@@ -18,14 +21,14 @@ export class ParcelsApi implements Carrier {
   async bookLabel(booked: Return): Promise<string> {
     const reference = `return-${booked.id}`;
     const book = () =>
-      this.#http.post<{ label_url: string }>(
+      this.#http.post<unknown>(
         "/v1/labels",
         { reference, email: booked.email, pieces: booked.items.reduce((sum, item) => sum + item.quantity, 0) },
         // Asked again with the same key, the carrier gives the same label.
         { headers: { "idempotency-key": reference } },
       );
     const { data } = await pRetry(book, { retries: 2, minTimeout: 500, shouldRetry: ({ error }) => mayPass(error) });
-    return data.label_url;
+    return Label.parse(data).label_url;
   }
 }
 

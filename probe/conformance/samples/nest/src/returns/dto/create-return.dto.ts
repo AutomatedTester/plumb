@@ -1,10 +1,10 @@
 import { Type } from 'class-transformer';
-import { ArrayMinSize, ArrayUnique, IsArray, IsEmail, IsEnum, IsInt, IsNotEmpty, IsPositive, IsString, Max, Min, ValidateNested } from 'class-validator';
-import { Reason } from '../entities/return.entity.js';
+import { ArrayMinSize, ArrayUnique, IsArray, IsEmail, IsEnum, IsInt, IsPositive, Matches, Max, Min, ValidateNested } from 'class-validator';
+import { MAX_INT, Reason } from '../entities/return.entity.js';
 
 export class ReturnItemDto {
-  @IsString()
-  @IsNotEmpty()
+  // Postgres keeps no NUL in a text.
+  @Matches(/^[^\0]+$/)
   sku: string;
 
   @IsInt()
@@ -16,6 +16,7 @@ export class ReturnItemDto {
 export class CreateReturnDto {
   @IsInt()
   @IsPositive()
+  @Max(MAX_INT)
   order: number;
 
   @IsEmail()

@@ -7,9 +7,10 @@ import { NewReturn, ReturnId, ReturnQuery, type Return } from "./schema.ts";
 export function returnsRouter(returns: Returns, carrier: Carrier): Router {
   const router = Router();
 
-  async function existing(id: unknown): Promise<Return> {
-    const found = await returns.find(ReturnId.parse(id));
-    if (!found) throw new HttpError(404, "unknown_return", `There is no return ${id as string}.`);
+  async function existing(given: unknown): Promise<Return> {
+    const id = ReturnId.parse(given);
+    const found = await returns.find(id);
+    if (!found) throw new HttpError(404, "unknown_return", `There is no return ${id}.`);
     return found;
   }
 

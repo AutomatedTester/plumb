@@ -3,7 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { QueryFailedError, Repository } from 'typeorm';
 import { CarrierService } from '../carrier/carrier.service.js';
 import type { CreateReturnDto } from './dto/create-return.dto.js';
-import { Return, Status } from './entities/return.entity.js';
+import { MAX_INT, Return, Status } from './entities/return.entity.js';
 
 const UNIQUE_VIOLATION = '23505';
 
@@ -33,11 +33,12 @@ export class ReturnsService {
   }
 
   find(order?: number): Promise<Return[]> {
-    return this.returns.find({ where: { order }, relations: { items: true }, order: { id: 'DESC', items: { sku: 'ASC' } }, take: 100 });
+    return this.returns.find({ where: order === undefined ? {} : { order }, relations: { items: true }, order: { id: 'DESC', items: { sku: 'ASC' } }, take: 100 });
   }
 
   async findOne(id: number): Promise<Return> {
-    const found = await this.returns.findOne({ where: { id }, relations: { items: true }, order: { items: { sku: 'ASC' } } });
+    // No return has an id past what its column holds, and Postgres refuses to look for one.
+    const found = id <= MAX_INT ? await this.returns.findOne({ where: { id }, relations: { items: true }, order: { items: { sku: 'ASC' } } }) : null;
     if (!found) throw new NotFoundException(`There is no return ${id}.`);
     return found;
   }

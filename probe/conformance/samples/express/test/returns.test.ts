@@ -53,6 +53,15 @@ describe("the returns API", () => {
     await service.post("/returns/1/received").expect(409);
   });
 
+  test("a label is booked once the carrier is back", async () => {
+    let up = false;
+    const service = api({ bookLabel: (booked) => (up ? working : down).bookLabel(booked) });
+    await service.post("/returns").send(asked).expect(201);
+    up = true;
+    const answer = await service.post("/returns/1/label").expect(200);
+    assert.equal(answer.body.status, "awaiting_parcel");
+  });
+
   test("each field that is wrong is named", async () => {
     const wrong = { order: 0, email: "sam", reason: "bored", items: [asked.items[0], asked.items[0]] };
     const answer = await api().post("/returns").send(wrong).expect(400);

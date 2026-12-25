@@ -5,4 +5,4 @@ import { configure } from './configure.js';
 
 const app = configure(await NestFactory.create(AppModule));
 app.enableShutdownHooks();
-await app.listen(app.get(ConfigService).get<number>('PORT', 4021));
+await app.listen(app.get(ConfigService).getOrThrow<number>('PORT'));

@@ -1,6 +1,9 @@
 import { Column, CreateDateColumn, Entity, Index, OneToMany, PrimaryGeneratedColumn, type Relation } from 'typeorm';
 import { ReturnItem } from './return-item.entity.js';
 
+/** The largest number a Postgres integer holds. */
+export const MAX_INT = 2_147_483_647;
+
 export enum Reason {
   Damaged = 'damaged',
   Unwanted = 'unwanted',

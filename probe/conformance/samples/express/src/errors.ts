@@ -26,6 +26,7 @@ export const errorHandler: ErrorRequestHandler = (error, req, res, next) => {
   // Express and its body parser say what went wrong with `status`.
   const status: number = error.status ?? 500;
   if (status >= 500) req.log.error(error);
+  const code = error instanceof HttpError ? error.code : status >= 500 ? "internal" : "bad_request";
   const message: string = status >= 500 && !(error instanceof HttpError) ? "Something went wrong." : error.message;
-  res.status(status).json({ error: { code: error.code ?? "error", message } });
+  res.status(status).json({ error: { code, message } });
 };
