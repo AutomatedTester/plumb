@@ -605,7 +605,9 @@ impl Interceptor {
         );
         // What the browser kept from an earlier page it gives the next one
         // without asking the gate, and for only as long as its memory allows:
-        // the same test would ask for a stylesheet twice on some runs. In
+        // the same test would ask for a stylesheet twice on some runs. Chrome
+        // then also asks for permission (OPTIONS) before each request that
+        // needs it, which it kept for a few seconds of real time before. In
         // place before any page asked for after this, so no answer is awaited:
         // a browser that refuses still has each such file reported.
         bidi.send_and_forget(
