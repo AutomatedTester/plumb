@@ -126,10 +126,20 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
 - `hydration`: the document came from a server, and the framework that will
   take over its markup has not done so yet (see "Hydration").
 
-Code a page loads on demand is work too: from an `import()` or a module
-script added to the page until the module has run or failed, the probe is
-busy with `import <path>`, so a screen is not taken for settled while the
-code that draws it is on its way.
+Code a page loads on demand is work too, from when it is asked for until the
+module has run or failed, with the reason `import GET <url>`, so a screen is
+not taken for settled while the code that draws it is on its way. A script
+element shows both ends in the page. An `import()` is syntax that a page
+cannot watch, so its start is the request, which the world sees; its end is
+when importing the same URL again resolves or rejects, since the page's
+module map answers that once the module has run.
+
+An answer can wait for the clock to move (a delay in the world, a service's
+own timer), and settling does not wait for that answer. So neither
+`hydration` nor an `import` keeps the page from settling while all that is
+left are requests whose answers wait for the clock: the page may be held up
+by them, and only `clock.advance` can end it. An `import` is such a request
+itself, and its reason names it as a `fetch`'s does.
 
 ## Hydration
 
@@ -145,10 +155,12 @@ is live:
 - Each root in the document is waited for, and each part that streams in
   later counts from when it arrives. Where the framework hydrates a page in
   pieces, all the pieces it means to hydrate now are waited for.
-- A part the app puts off until something happens (until it is seen or
-  touched, say) is not waited for once only such parts are left. The
-  framework makes it live when an input reaches it, and the input's own
-  settling covers that.
+- A part the app puts off until something happens is not waited for once only
+  such parts are left. One put off until it is seen or touched is made live
+  by the input that reaches it, and the input's own settling covers that. One
+  put off until something an input does not bring about (a delay, a media
+  query, a condition of the app's) can lose a tap, for a person too: the
+  probe logs a warning that names it, and does not wait.
 - A page that no framework will hydrate, such as one from Rails or Django,
   is not waited for. When a framework fails to start (its scripts have run
   or failed, and nothing is left that could hydrate the page), the probe
