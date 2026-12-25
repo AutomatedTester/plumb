@@ -125,6 +125,9 @@ impl Environment {
                     };
                     vars.insert("PYTHONPATH".into(), path);
                 }
+                Runtime::Ruby => {
+                    return Err(ToolError::NotImplemented("the Ruby probe"));
+                }
                 Runtime::Other => {}
             }
         }

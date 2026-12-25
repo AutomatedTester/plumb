@@ -399,7 +399,8 @@ it declares all the same, in both modes. Its setup
 function then runs in a session whose slice's services are up, on
 databases fresh from their migrations and seed, so it can build server
 state through the app as a user would. A database's inputs are the hashes
-the build graph gives its migrations directory and its seed module:
+the build graph gives what builds it (its migrations directory, or its
+`migrate` table and the inputs that names) and its seed module:
 `sha256:` and the hex SHA-256 of
 
 ```
