@@ -1738,6 +1738,9 @@ var __spulTree = (() => {
     }
     return [...n.childNodes];
   }
+  function isDrawnByPage(el) {
+    return tag(el) === "input" && /^(checkbox|radio)$/.test(el.type);
+  }
   function flatParent(n) {
     const slot = n.assignedSlot;
     if (slot) return slot;
@@ -1834,9 +1837,6 @@ var __spulTree = (() => {
       e = inner;
     }
     return e;
-  }
-  function isDrawnByPage(el) {
-    return tag(el) === "input" && /^(checkbox|radio)$/.test(el.type);
   }
   var Builder = class {
     ids;

@@ -318,6 +318,15 @@ function flatChildren(n: Node): Node[] {
   return [...n.childNodes];
 }
 
+/**
+ * Whether a page may draw this control itself. A checkbox or radio cannot be
+ * styled much, so a page draws its own and lays the real one over it, fully
+ * transparent, to take the clicks. What a person sees there is that control.
+ */
+function isDrawnByPage(el: Element): boolean {
+  return tag(el) === "input" && /^(checkbox|radio)$/.test((el as HTMLInputElement).type);
+}
+
 /** The parent in the flat tree. */
 function flatParent(n: Node): Node | null {
   const slot = (n as Element | Text).assignedSlot;
@@ -447,15 +456,6 @@ function deepElementFromPoint(doc: Document, x: number, y: number): Element | nu
     e = inner;
   }
   return e;
-}
-
-/**
- * Whether a page may draw this control itself. A checkbox or radio cannot be
- * styled much, so a page draws its own and lays the real one over it, fully
- * transparent, to take the clicks. What a person sees there is that control.
- */
-function isDrawnByPage(el: Element): boolean {
-  return tag(el) === "input" && /^(checkbox|radio)$/.test((el as HTMLInputElement).type);
 }
 
 class Builder {
