@@ -2024,9 +2024,17 @@ mod tests {
         fs::write(t.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
         assert_eq!(
             Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "components"]
+        );
+        // One with a lockfile is a project wherever it is.
+        fs::remove_file(t.path().join("package.json")).unwrap();
+        fs::create_dir_all(t.path().join("web")).unwrap();
+        fs::write(t.path().join("web/package.json"), r#"{"name":"x"}"#).unwrap();
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
             ["cargo", "components"]
         );
-        fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
+        fs::write(t.path().join("web/yarn.lock"), "").unwrap();
         assert_eq!(
             Driver::for_repo(t.path()).adapters(),
             ["cargo", "npm", "components"]
