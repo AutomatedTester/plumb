@@ -8,6 +8,7 @@ import {
   MOVING_MS,
   nextFrame,
   AWAIT_FRAMES,
+  PRELOAD_FRAMES,
   RUN_FRAMES,
   registerIdleHandlers,
   SETTING_OFF_MS,
@@ -1656,7 +1657,7 @@ function withCode(...fetched: string[]) {
       await tick();
     }
   };
-  return { win: w.win, add, remove, say, fetched, sent, code, imported, runs, frames };
+  return { win: w.win, fire: w.fire, add, remove, say, fetched, sent, code, imported, runs, frames };
 }
 
 const QUIET = { type: "idle", version: 1 };
@@ -1779,6 +1780,41 @@ test("such a chunk waits for the style sheets added with it, as Vite does", asyn
     await p.frames(RUN_FRAMES + 2);
     if (ends !== "load") assert.deepEqual(p.sent.at(-1), QUIET, ends);
   }
+});
+
+test("what the HTML preloads is waited for once the page has loaded", async () => {
+  const link = (more: object = {}) => ({
+    localName: "link",
+    rel: "modulepreload",
+    href: "/page.js",
+    ...more,
+  });
+  const page = async (links: object[]) => {
+    const p = withCode();
+    const document = p.win.document as object;
+    Object.assign(document, { querySelectorAll: () => links });
+    Object.assign(p.win, { matchMedia: (query: string) => ({ matches: query !== "print" }) });
+    await p.frames(2);
+    return { ...p, load: () => p.fire("load", { target: document }) };
+  };
+  for (const ends of ["load", "error", "removed", undefined]) {
+    const [late, there] = [link(), link()];
+    const p = await page([late, there, link({ media: "print" }), link({ type: "text/x" })]);
+    p.say("load", there);
+    p.load();
+    await p.frames(AWAIT_FRAMES);
+    const busy = { type: "busy", reasons: ["preload GET /page.js"] };
+    assert.deepEqual(p.sent.at(-1), busy);
+    if (ends === "removed") p.remove(late);
+    else if (ends) p.say(ends, late);
+    else await p.frames(PRELOAD_FRAMES);
+    await p.frames(2);
+    assert.deepEqual(p.sent.at(-1), QUIET, ends);
+  }
+  const p = await page([]);
+  p.load();
+  await p.frames(2);
+  assert.notEqual(p.sent.at(-1)?.type, "busy");
 });
 
 test("a module that a page only preloads is not imported", async () => {
