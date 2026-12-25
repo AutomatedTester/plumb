@@ -1160,6 +1160,21 @@ fn a_page_loads_from_its_own_host() {
     }
 }
 
+/// A plugin can add an entry of its own, a service worker say.
+#[test]
+fn a_page_loads_its_own_entry_beside_a_plugins() {
+    let config = format!(
+        "const worker = {{ name: \"worker\", buildStart() {{\n\
+           this.emitFile({{ type: \"chunk\", id: import.meta.dirname + \"/src/money.ts\", name: \"aaa\" }});\n\
+         }} }};\nexport default {{ plugins: [worker], {ALIAS} }};\n"
+    );
+    let t = card_with(&config, &[]);
+    let r = t.path();
+    assert_eq!(build_card(r), (ItemOutcome::Pass, String::new()));
+    let html = fs::read_to_string(page_dir(r, "card").join("index.html")).unwrap();
+    assert!(html.contains("/page-") && !html.contains("/aaa-"), "{html}");
+}
+
 /// `@vitejs/plugin-legacy` builds all twice, for browsers without modules
 /// first.
 #[test]

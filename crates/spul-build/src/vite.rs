@@ -879,6 +879,41 @@ mod tests {
                 "{alias}"
             );
         }
+        for alias in [
+            "`${__dirname}/../shared/ui`",
+            "__dirname + '/../shared/ui'",
+            "path.join(repo, 'shared/ui')",
+        ] {
+            let config = format!("import './build/alias';\nconst ui = {alias};");
+            let config = ("shop/vite.config.ts", &*config);
+            assert!(is_read(&[file, config], file.0), "{alias}");
+            // With what its files import in turn.
+            let uses = (file.0, "import '../../theme/teal';");
+            let teal = ("theme/teal.ts", "");
+            assert!(is_read(&[uses, teal, config], teal.0), "{alias}");
+        }
+        for (config, file) in [
+            ("export default { envDir: '..' };", ".env"),
+            (
+                "export default { envDir: './env' };",
+                "shop/env/.env.production",
+            ),
+            (
+                "const root = resolve(__dirname, 'web'); export default { root };",
+                "shop/web/public/a.txt",
+            ),
+            (
+                "const publicDir = 'static'; export default { publicDir };",
+                "shop/static/a.txt",
+            ),
+            ("const version = readFileSync('VERSION');", "shop/VERSION"),
+        ] {
+            let text = format!("import './build/alias';\n{config}");
+            assert!(
+                is_read(&[("shop/vite.config.ts", &text), (file, "")], file),
+                "{config}"
+            );
+        }
         let config =
             "import './build/alias';\nexport default { root: 'web', publicDir: '../static' };";
         let config = ("shop/vite.config.ts", config);
@@ -924,6 +959,55 @@ mod tests {
         ]);
         let found = ["shop/src/A.vue", "shop/src/dot.png", "shop/src/mixins.less"];
         assert_eq!(read(&t).0, found);
+    }
+
+    #[test]
+    fn code_reads_what_it_names_in_any_way() {
+        let t = project(&[
+            (
+                "shop/src/A.vue",
+                "<script>import './a';</script><template><img src=\"./my mug.png\"></template>\n\
+                 <style lang=\"scss\">@import 'one', 'two';</style>",
+            ),
+            (
+                "shop/src/a.ts",
+                "new URL('b.png', import.meta.url); import './c.sass';",
+            ),
+            ("shop/src/c.sass", "@import three\n"),
+            ("shop/src/b.png", ""),
+            ("shop/src/my mug.png", ""),
+            ("shop/src/_one.scss", ""),
+            ("shop/src/_two.scss", ""),
+            ("shop/src/_three.sass", ""),
+        ]);
+        let found = [
+            "A.vue",
+            "_one.scss",
+            "_three.sass",
+            "_two.scss",
+            "a.ts",
+            "b.png",
+            "c.sass",
+            "my mug.png",
+        ];
+        assert_eq!(read(&t).0, found.map(|name| format!("shop/src/{name}")));
+    }
+
+    #[test]
+    fn with_the_whole_package_comes_what_its_files_import() {
+        let t = project(&[
+            (
+                "shop/src/A.vue",
+                "<script>import B from '$lib/B.vue';</script>",
+            ),
+            (
+                "shop/lib/B.vue",
+                "<script>import '../../shared/money';</script>",
+            ),
+            ("shared/money.ts", ""),
+        ]);
+        let (files, _) = read(&t);
+        assert!(files.iter().any(|f| f == "shared/money.ts"), "{files:?}");
     }
 
     #[cfg(unix)]
@@ -973,6 +1057,8 @@ mod tests {
             "import x from './gone';",
             "const all = import.meta.glob('./parts/*.vue');",
             "const one = (n) => import(`./parts/${n}.vue`);",
+            "const one = (n) => import(\n  /* @vite-ignore */ './parts/' + n);",
+            "const url = new URL(`./img/${n}.png`, import.meta.url);",
         ] {
             let t = project(&[("shop/src/A.vue", &format!("<script>{code}</script>"))]);
             let (files, _) = read(&t);
