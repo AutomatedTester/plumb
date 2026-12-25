@@ -27,6 +27,7 @@ percent-encoding = "2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }
+tokio-tungstenite.workspace = true
 
 [lints]
 workspace = true
