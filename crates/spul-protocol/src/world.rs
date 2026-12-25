@@ -164,7 +164,7 @@ pub struct Fixture {
     pub response: FixtureResponse,
 }
 
-/// At most one of `body`, `json` and `file`.
+/// At most one of `body`, `json`, `file` and `dir`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureResponse {
@@ -184,6 +184,18 @@ pub struct FixtureResponse {
     /// A path relative to the directory of `spul.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// A directory a bundler wrote, relative to the directory of
+    /// `spul.toml`, served as a static host serves it. A fixture with `dir`
+    /// does not match a request it has no file for (see `spec/world.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// The path `dir` is served under; `/` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The file in `dir` that answers a page load of a path that names no
+    /// file, such as a single-page app's `index.html`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 /// Keeps a present `null` as `Some(Value::Null)`.

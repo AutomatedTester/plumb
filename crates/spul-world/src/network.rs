@@ -1005,6 +1005,9 @@ impl Fixtures {
     /// A fixture's response as `network.provideResponse` params.
     fn response(&self, request: &str, fixture: &Fixture) -> Result<Value, String> {
         let r = &fixture.response;
+        if r.dir.is_some() {
+            return Err("a fixture that serves a directory is not implemented yet".into());
+        }
         let mut headers: Vec<(String, String)> = r
             .headers
             .iter()
