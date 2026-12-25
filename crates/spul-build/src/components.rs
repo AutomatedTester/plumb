@@ -456,7 +456,7 @@ impl Components {
             .map_err(|e| internal(format!("cannot create {}: {e}", site.display())))?;
         let assets = page_url(name);
         let order = vite::Order {
-            report: &dir.join("vite.json"),
+            scratch: dir,
             root,
             package: &package,
             config: config.as_deref(),
@@ -470,12 +470,11 @@ impl Components {
             Ok(built) => built,
             Err(why) => return Ok(Err(why)),
         };
-        // Code finds what it loads under the project's own base, which can
-        // be on another host, or relative to the code.
-        let base = built.base.split_once("://").map_or(&*built.base, |(_, r)| {
-            r.find('/').map_or("/", |at| &r[at..])
-        });
-        let base = Some(base).filter(|b| b.starts_with('/')).unwrap_or("/");
+        // Code finds what it loads under the project's own base, or, where
+        // that is relative, beside itself.
+        let base = Some(&*built.base)
+            .filter(|b| b.starts_with('/'))
+            .unwrap_or("/");
         let url_of = |file: &str| format!("{}/{}", base.trim_end_matches('/'), encode(file));
         let mut files = BTreeMap::new();
         for file in files::walk_all(&site)? {
@@ -1289,7 +1288,7 @@ pub(crate) fn css_references(text: &str) -> Vec<(String, bool)> {
 
 /// What a `tsconfig.json` extends: a string, or a list of them. tsconfig
 /// allows comments and trailing commas, so this reads only that one key.
-fn extends(text: &str) -> Vec<String> {
+pub(crate) fn extends(text: &str) -> Vec<String> {
     let Some(at) = text.find("\"extends\"") else {
         return Vec::new();
     };

@@ -6,7 +6,7 @@
 // Spul's.
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const { root, out, report, assets, entry, modules, sources, config } = JSON.parse(readFileSync(0, "utf8"));
@@ -17,20 +17,48 @@ const end = (code, why) => {
 
 let vite;
 try {
-  const found = createRequire(join(process.cwd(), "package.json")).resolve("vite");
-  vite = await import(pathToFileURL(found).href);
+  // Its entry for modules, which `require` would not find: up to Vite 5 the
+  // other one cannot build.
+  const found = createRequire(join(process.cwd(), "package.json")).resolve("vite/package.json");
+  let entry = JSON.parse(readFileSync(found, "utf8")).exports["."];
+  while (typeof entry === "object") entry = entry.import ?? entry.default;
+  vite = await import(pathToFileURL(join(dirname(found), entry)).href);
 } catch (e) {
   end(1, `the project's Vite does not load; are its packages installed? ${e.message}`);
 }
 
 const ENTRY = "spul:entry";
 let base = "/";
+/** The entry as it was written for browsers with modules, whatever other builds a plugin adds. */
+let chunk;
+const unsupported = {
+  name: "spul:unsupported",
+  enforce: "pre",
+  config: {
+    order: "pre",
+    async handler(config) {
+      let plugins = [config.plugins];
+      while (plugins.some((p) => Array.isArray(p) || p instanceof Promise)) {
+        plugins = (await Promise.all(plugins)).flat(Infinity);
+      }
+      if (plugins.some((p) => p?.name?.startsWith("vite-plugin-sveltekit"))) {
+        throw new Error(
+          "SvelteKit's plugin builds only whole apps. Give the component a `config` in spul.toml: " +
+            "a Vite configuration with `svelte()` from @sveltejs/vite-plugin-svelte and the aliases the component needs",
+        );
+      }
+    },
+  },
+};
 const page = {
   name: "spul:harness-page",
   enforce: "pre",
   config: {
     order: "post",
     handler(config) {
+      // The page has the app's files on its own host.
+      if (/^([a-z]+:)?\/\//i.test(config.base ?? "")) config.base = new URL(config.base, "http://localhost").pathname;
+      delete config.experimental?.renderBuiltUrl;
       const builds = [(config.build ??= {}), config.environments?.client?.build].filter(Boolean);
       for (const build of builds) {
         // A library's entry, or the app's index.html, gives way to the page.
@@ -67,6 +95,9 @@ const page = {
   configResolved(config) {
     base = config.base;
   },
+  writeBundle({ format }, bundle) {
+    if (format === "es") chunk = Object.values(bundle).find((o) => o.type === "chunk" && o.isEntry);
+  },
   resolveId(id, importer) {
     if (id === ENTRY) return `\0${ENTRY}`;
     if (id in modules) return this.resolve(modules[id], importer, { skipSelf: true });
@@ -83,12 +114,11 @@ const page = {
 
 const plain = (text) => String(text).replace(/\x1b\[[0-9;]*m/g, "");
 const real = realpathSync(root);
-let built;
 try {
-  built = await vite.build({
+  await vite.build({
     configFile: config ?? undefined,
     logLevel: "silent",
-    plugins: [page],
+    plugins: [unsupported, page],
   });
 } catch (e) {
   const [first] = e.errors ?? [e];
@@ -97,7 +127,6 @@ try {
   const file = at && existsSync(at) ? `${relative(real, at).replaceAll("\\", "/")}${line}: ` : "";
   end(2, plain(file + (first.message ?? first)));
 }
-const chunk = [built].flat()[0].output.find((o) => o.type === "chunk" && o.isEntry);
 const css = [...(chunk.viteMetadata?.importedCss ?? [])];
 writeFileSync(report, JSON.stringify({ base, entry: chunk.fileName, css }));
 // A plugin may have left something open.
