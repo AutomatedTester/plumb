@@ -130,8 +130,10 @@ module SpulProbe
     def read_frame
       first, second = read(2).unpack("CC")
       length = second & 0x7F
-      length = read(2).unpack1("n") if length == 126
-      length = read(8).unpack1("Q>") if length == 127
+      case length
+      when 126 then length = read(2).unpack1("n")
+      when 127 then length = read(8).unpack1("Q>")
+      end
       key = read(4) if second.anybits?(0x80)
       payload = read(length)
       [first.anybits?(0x80), first & 0x0F, key ? mask(payload, key) : payload]
