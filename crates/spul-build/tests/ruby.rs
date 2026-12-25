@@ -160,6 +160,7 @@ end
 fn a_build_installs_what_is_missing_and_leaves_the_hash_alone() {
     let t = tempfile::tempdir().unwrap();
     project(t.path(), "cart", "gem \"rake\"\n");
+    write(t.path(), "cart/lib/cart.rb", "");
     let ruby = Ruby::new(t.path());
     let targets = ["rb:cart".to_string()];
     let built = ruby.build(&targets).unwrap();
@@ -281,6 +282,78 @@ fn a_framework_spul_cannot_read_says_how_it_went() {
 }
 
 #[test]
+fn tests_that_stop_half_way_fail() {
+    let t = tempfile::tempdir().unwrap();
+    project(t.path(), "a", "gem \"minitest\"\ngem \"rspec\"\n");
+    let test = "require \"minitest/autorun\"\nclass T < Minitest::Test\n  \
+                def test_a = exit!(0)\nend\n";
+    write(t.path(), "a/test/a_test.rb", test);
+    let ruby = Ruby::new(t.path());
+    let ended = "its tests ended before all of them had run, as `exit` in one does";
+    let target = ("rb:a", ItemOutcome::Fail, ended);
+    assert_eq!(read(&ruby.test(&["rb:a".into()]).unwrap()), [target]);
+
+    fs::remove_dir_all(t.path().join("a/test")).unwrap();
+    let spec = "RSpec.describe(\"T\") { it(\"a\") { exit!(0) } }\n";
+    write(t.path(), "a/spec/a_spec.rb", spec);
+    assert_eq!(read(&ruby.test(&["rb:a".into()]).unwrap()), [target]);
+    // RSpec ends its run after the example, and answers with 0.
+    write(t.path(), "a/spec/a_spec.rb", &spec.replace("exit!", "exit"));
+    let items = ruby.test(&["rb:a".into()]).unwrap();
+    assert!(
+        items.iter().any(|i| i.outcome == ItemOutcome::Fail),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn a_test_command_that_runs_no_tests_is_no_pass() {
+    let t = tempfile::tempdir().unwrap();
+    project(t.path(), "a", "gem \"minitest\"\ngem \"rake\"\n");
+    write(t.path(), "a/Rakefile", "task(:test) { }\n");
+    write(t.path(), "a/test/a_test.rb", CART_TEST);
+    let items = Ruby::new(t.path()).test(&["rb:a".into()]).unwrap();
+    let why = "its test command ran no tests that Spul could see";
+    assert_eq!(read(&items), [("rb:a", ItemOutcome::ToolError, why)]);
+}
+
+#[test]
+fn what_a_test_starts_is_not_taken_for_a_test() {
+    let t = tempfile::tempdir().unwrap();
+    project(t.path(), "a", "gem \"minitest\"\n");
+    write(
+        t.path(),
+        "a/test/a_test.rb",
+        r#"
+require "minitest/autorun"
+class OuterTest < Minitest::Test
+  def test_a_runner
+    inner = 'require "minitest/autorun"; class Inner < Minitest::Test; def test_x = flunk; end'
+    refute system("ruby", "-e", inner, out: File::NULL)
+  end
+
+  def test_another_library_path
+    seen = IO.popen({ "RUBYLIB" => "lib" }, ["ruby", "-e", "print ENV.keys.grep(/SPUL.*REPORT/)"], err: [:child, :out], &:read)
+    assert_equal "[]", seen
+  end
+end
+"#,
+    );
+    let items = Ruby::new(t.path()).test(&["rb:a".into()]).unwrap();
+    assert_eq!(
+        read(&items),
+        [
+            ("a::OuterTest#test_a_runner", ItemOutcome::Pass, ""),
+            (
+                "a::OuterTest#test_another_library_path",
+                ItemOutcome::Pass,
+                ""
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_syntax_error_fails_the_check() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "a/Gemfile", "");
@@ -310,6 +383,7 @@ fn a_syntax_error_fails_the_check() {
 fn an_unknown_project_is_a_tool_error() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "a/Gemfile", "");
+    write(t.path(), "a/x.rb", "");
     let ruby = Ruby::new(t.path());
     assert!(ruby.test(&["rb:ghost".into()]).is_err());
     assert!(ruby.build(&["npm:a".into()]).is_err());

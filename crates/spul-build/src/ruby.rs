@@ -1,9 +1,11 @@
-//! The Ruby adapter: every directory with a `Gemfile`, built and tested the
-//! way a Ruby project is.
+//! The Ruby adapter: every directory with a `Gemfile` and Ruby code, built
+//! and tested the way a Ruby project is.
 //!
-//! - A project is named after its gemspec, or else its directory. Edges
-//!   come from the gems its `Gemfile.lock` takes from directories of the
-//!   repository (`gem "core", path: "../core"`).
+//! - A project is named after its gemspec, or else its directory; the one at
+//!   the root, whose directory anyone may name, after its Rails application.
+//!   Edges come from the gems its `Gemfile.lock`, or without one its
+//!   `Gemfile`, takes from directories of the repository (`gem "core", path:
+//!   "../core"`).
 //! - Building a project is `bundle install`, where and how the project's own
 //!   Bundler settings say, and only when `bundle check` finds a gem missing.
 //! - Its tests run with the project's own command: `bin/rails test:all` or
@@ -11,7 +13,8 @@
 //!   `Rakefile` has a test task, else `rspec`, or each test file with
 //!   Minitest. A project can have both Minitest tests and RSpec examples.
 //!   Each case is one item, which Spul reads from a reporter of its own that
-//!   the project knows nothing of.
+//!   the project knows nothing of. Another framework's tests are one item
+//!   together.
 //! - A Rails application whose test database is not there yet has it made,
 //!   with `bin/rails db:create`.
 
@@ -34,21 +37,23 @@ const PREFIX: &str = "rb:";
 /// What makes a directory a project.
 pub const GEMFILE: &str = "Gemfile";
 
-/// Directories skipped at the top of a project: what Rails, Bundler and
-/// coverage tools write there, gems that `rake build` made and dependencies.
-pub const SKIP_DIRS: &[&str] = &[
-    "coverage",
+/// Directories skipped at the top of a project: what coverage tools and
+/// others write there, and dependencies.
+const SKIP_DIRS: &[&str] = &["coverage", "node_modules", "target", "tmp"];
+
+/// What an application writes beside its `config.ru`, wherever that is: an
+/// engine has one to test with in `test/dummy`.
+const APPLICATION_WRITES: &[&str] = &[
+    "app/assets/builds",
     "log",
-    "node_modules",
-    "pkg",
+    "public/assets",
     "storage",
-    "target",
     "tmp",
 ];
 
-/// Paths in a project that are written and not read: installed gems, and
-/// the assets a Rails application compiles.
-pub const SKIP_PATHS: &[&str] = &["vendor/bundle", "public/assets", "app/assets/builds"];
+/// Files that running tests writes: which failed last, a debugger's history
+/// and a gem's packages.
+const SKIP_FILES: &[&str] = &[".rspec_status", "spec/examples.txt", ".byebug_history"];
 
 /// What a Ruby process loads to tell Spul of each test, by file name.
 const REPORTER: [(&str, &str); 2] = [
@@ -103,7 +108,7 @@ impl BuildAdapter for Ruby {
         projects
             .iter()
             .map(|p| {
-                let mut found = inputs(&p.dir, &p.nested)?;
+                let mut found = p.files.clone();
                 let mut deps = BTreeSet::new();
                 for gem in p.local_gems() {
                     let mut known = false;
@@ -142,9 +147,11 @@ impl BuildAdapter for Ruby {
         targets
             .iter()
             .map(|t| {
-                Ok(match self.install(find(&projects, t)?)? {
-                    None => item(t, ItemOutcome::Pass, None),
-                    Some(why) => item(t, ItemOutcome::Fail, Some(why)),
+                // One project may ask for a Ruby this machine lacks.
+                Ok(match self.install(find(&projects, t)?) {
+                    Ok(None) => item(t, ItemOutcome::Pass, None),
+                    Ok(Some(why)) => item(t, ItemOutcome::Fail, Some(why)),
+                    Err(e) => item(t, ItemOutcome::ToolError, Some(e.to_string())),
                 })
             })
             .collect()
@@ -177,18 +184,25 @@ impl BuildAdapter for Ruby {
         let mut items = Vec::new();
         for p in self.projects()? {
             let name = format!("check: ruby syntax {}", p.name);
-            let sources: Vec<String> = inputs(&p.dir, &p.nested)?
+            let sources: Vec<String> = p
+                .files
                 .iter()
-                .filter(|f| is_source(f))
+                .filter(|f| is_source(f.strip_prefix(&p.dir).unwrap_or(f)))
                 .map(|f| f.to_string_lossy().into_owned())
                 .collect();
             if sources.is_empty() {
                 items.push(item(&name, ItemOutcome::Pass, None));
                 continue;
             }
-            let mut cmd = self.ruby(&p, None);
+            let mut cmd = self.ruby(&p);
             cmd.args(["-W0", "-Eutf-8", "-e", PARSE]);
-            let out = self.run(&mut cmd, Some(sources.join("\n").as_bytes()))?;
+            let out = match self.run(&mut cmd, Some(sources.join("\n").as_bytes())) {
+                Ok(out) => out,
+                Err(e) => {
+                    items.push(item(&name, ItemOutcome::ToolError, Some(e.to_string())));
+                    continue;
+                }
+            };
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
@@ -225,9 +239,9 @@ struct Project {
     dir: PathBuf,
     /// Whether it is a gem: it has a gemspec.
     gem: bool,
-    /// The directories of the projects inside this one, which are not its
-    /// own sources or tests.
-    nested: Vec<PathBuf>,
+    /// Its sources, tests and manifests, without those of the projects
+    /// inside it.
+    files: Vec<PathBuf>,
 }
 
 /// A gem that a `Gemfile.lock` takes from a directory.
@@ -249,7 +263,7 @@ impl Project {
     }
 
     fn is_application(&self) -> bool {
-        self.dir.join("config.ru").is_file() || self.is_rails()
+        is_application(&self.dir)
     }
 
     fn lockfile(&self) -> String {
@@ -263,8 +277,13 @@ impl Project {
     }
 
     fn local_gems(&self) -> Vec<LocalGem> {
-        local_gems(&self.lockfile())
-            .into_iter()
+        let mut gems = local_gems(&self.lockfile());
+        if !self.dir.join("Gemfile.lock").is_file() {
+            // A gem's is often not committed.
+            let gemfile = std::fs::read_to_string(self.dir.join(GEMFILE)).unwrap_or_default();
+            gems = named_gems(&gemfile);
+        }
+        gems.into_iter()
             .map(|(remote, names)| LocalGem {
                 dir: plain(&self.dir.join(remote)),
                 names,
@@ -273,25 +292,49 @@ impl Project {
     }
 
     /// The project's files under `dir` whose name `is` a test's.
-    fn tests(&self, dir: &str, is: impl Fn(&str) -> bool) -> ToolResult<Vec<PathBuf>> {
+    fn tests(&self, dir: &str, is: impl Fn(&str) -> bool) -> Vec<PathBuf> {
         let dir = self.dir.join(dir);
-        let mut found = inputs(&self.dir, &self.nested)?;
-        found.retain(|f| {
+        let is_test = |f: &&PathBuf| {
             let name = f.file_name().map(|n| n.to_string_lossy());
             f.starts_with(&dir) && name.is_some_and(|n| is(&n))
-        });
-        Ok(found)
+        };
+        self.files.iter().filter(is_test).cloned().collect()
     }
 
-    /// Whether `rake test` runs its tests.
+    /// Whether its `Rakefile` has a task called `test`. Without one, Rake
+    /// takes the directory of that name for a task that is done.
     fn has_test_task(&self) -> bool {
         ["Rakefile", "rakefile", "Rakefile.rb"].iter().any(|name| {
-            std::fs::read_to_string(self.dir.join(name)).is_ok_and(|text| {
-                let mut code = text.lines().filter(|l| !l.trim_start().starts_with('#'));
-                code.any(|l| l.contains("TestTask"))
-            })
+            std::fs::read_to_string(self.dir.join(name))
+                .is_ok_and(|text| text.lines().any(defines_test_task))
         })
     }
+}
+
+/// Whether a line of a `Rakefile` makes the task `test`: `task test: :unit`,
+/// or a `TestTask` that has no other name.
+fn defines_test_task(line: &str) -> bool {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return false;
+    }
+    let named = |rest: &str| {
+        let name = rest.trim_start_matches([' ', '(', ':', '"', '\'']);
+        let end = name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        name[..end.unwrap_or(name.len())].to_owned()
+    };
+    if let Some(rest) = line
+        .strip_prefix("task")
+        .filter(|r| r.starts_with([' ', '(']))
+    {
+        return named(rest) == "test";
+    }
+    let made = ["TestTask.new", "TestTask.create"];
+    made.iter().any(|m| {
+        line.split_once(m).is_some_and(|(_, rest)| {
+            matches!(named(rest).as_str(), "" | "test" | "do" | "if" | "unless")
+        })
+    })
 }
 
 /// How a project's tests are run.
@@ -306,31 +349,30 @@ enum Suite {
 }
 
 impl Suite {
-    /// The suites of `p`, whose gems are installed: which are there decides.
-    fn of(p: &Project) -> ToolResult<Vec<Suite>> {
+    /// The suites of `p`: its files and what is installed decide.
+    fn of(p: &Project) -> Vec<Suite> {
         let mut suites = Vec::new();
         let tests = p.tests("test", |n| {
             n.ends_with("_test.rb") || (n.starts_with("test_") && n.ends_with(".rb"))
-        })?;
-        let specs = p.tests("spec", |n| n.ends_with("_spec.rb"))?;
+        });
+        let specs = p.tests("spec", |n| n.ends_with("_spec.rb"));
         let rspec = !specs.is_empty() && p.locks("rspec-core");
         // A Minitest project can keep its tests in spec/.
-        if !tests.is_empty() || (!specs.is_empty() && !rspec) {
-            suites.push(if p.is_rails() && !tests.is_empty() {
-                Suite::RailsTest
-            } else if p.has_test_task() {
-                Suite::RakeTest
-            } else {
-                // Its helper is loaded by the tests that need it.
-                let helper = |f: &PathBuf| f.file_name().is_some_and(|n| n == "test_helper.rb");
-                let mut files = if rspec {
-                    tests
-                } else {
-                    [tests, specs].concat()
-                };
-                files.retain(|f| !helper(f));
-                Suite::Files(files)
-            });
+        let others = if rspec { Vec::new() } else { specs };
+        if p.is_rails() && !tests.is_empty() {
+            suites.push(Suite::RailsTest);
+        } else if p.has_test_task() && !p.is_rails() {
+            // The task knows which files are tests, whatever their names.
+            if !others.is_empty() || !p.tests("test", |n| n.ends_with(".rb")).is_empty() {
+                suites.push(Suite::RakeTest);
+            }
+        } else {
+            let mut files = [tests, others].concat();
+            // The tests that need it load it.
+            files.retain(|f| !f.ends_with("test_helper.rb"));
+            if !files.is_empty() {
+                suites.push(Suite::Files(files));
+            }
         }
         if rspec {
             suites.push(if p.is_rails() && p.locks("rspec-rails") {
@@ -339,8 +381,24 @@ impl Suite {
                 Suite::Rspec
             });
         }
-        Ok(suites)
+        suites
     }
+}
+
+impl Suite {
+    /// Whether its tests are of a framework that Spul reads case by case.
+    fn is_read_by_spul(&self, p: &Project) -> bool {
+        !matches!(self, Suite::RakeTest | Suite::Files(_)) || p.locks("minitest")
+    }
+}
+
+/// What a run of a suite reported.
+#[derive(Default)]
+struct Report {
+    items: Vec<RunItem>,
+    /// How many runs of a framework Spul reads began, and got to their end.
+    ran: usize,
+    finished: usize,
 }
 
 /// One line of what the reporter wrote.
@@ -356,6 +414,10 @@ enum Reported {
         #[serde(rename = "ran")]
         _framework: String,
     },
+    Finished {
+        #[serde(rename = "finished")]
+        _framework: String,
+    },
 }
 
 impl Ruby {
@@ -365,37 +427,50 @@ impl Ruby {
         dirs.sort();
         let mut projects = Vec::new();
         for dir in &dirs {
+            let nested: Vec<PathBuf> = dirs
+                .iter()
+                .filter(|d| *d != dir && d.starts_with(dir))
+                .cloned()
+                .collect();
+            let files = inputs(dir, &nested)?;
+            // Many projects in other languages have a Gemfile for one tool.
+            if !files.iter().any(|f| is_ruby(f)) {
+                continue;
+            }
             let gemspec = gemspec(dir)?;
-            // `.` has no name until it is looked up.
-            let named = || {
-                dir.canonicalize()
-                    .ok()?
-                    .file_name()?
-                    .to_str()
-                    .map(str::to_owned)
+            let gem = gemspec.is_some();
+            let named = || match *dir == self.root {
+                true => rails_name(dir),
+                false => dir.file_name()?.to_str().map(str::to_owned),
             };
             projects.push(Project {
-                gem: gemspec.is_some(),
                 name: gemspec.or_else(named).unwrap_or_else(|| "app".into()),
+                gem,
                 dir: dir.clone(),
-                nested: dirs
-                    .iter()
-                    .filter(|d| *d != dir && d.starts_with(dir))
-                    .cloned()
-                    .collect(),
+                files,
             });
         }
-        let mut times: BTreeMap<String, usize> = BTreeMap::new();
-        for p in &projects {
-            *times.entry(p.name.clone()).or_default() += 1;
-        }
-        for p in projects.iter_mut().filter(|p| times[&p.name] > 1) {
-            let path = p.dir.strip_prefix(&self.root).unwrap_or(&p.dir);
-            if !path.as_os_str().is_empty() {
-                p.name = path.to_string_lossy().replace('\\', "/");
+        // A path can be the name of another, so look again.
+        loop {
+            let mut times: BTreeMap<String, usize> = BTreeMap::new();
+            for p in &projects {
+                *times.entry(p.name.clone()).or_default() += 1;
+            }
+            let mut renamed = false;
+            for p in projects.iter_mut().filter(|p| times[&p.name] > 1) {
+                let path = p.dir.strip_prefix(&self.root).unwrap_or(&p.dir);
+                let unique = if path.as_os_str().is_empty() {
+                    format!("./{}", p.name.trim_start_matches("./"))
+                } else {
+                    path.to_string_lossy().replace('\\', "/")
+                };
+                renamed |= unique != p.name;
+                p.name = unique;
+            }
+            if !renamed {
+                return Ok(projects);
             }
         }
-        Ok(projects)
     }
 
     /// The version of the Ruby that runs the project, such as `ruby 3.3.6
@@ -431,7 +506,7 @@ impl Ruby {
         for t in targets {
             let p = find(&projects, t)?;
             // Nothing to run, so nothing to install for it.
-            if Suite::of(p)?.is_empty() {
+            if Suite::of(p).is_empty() {
                 continue;
             }
             if let Some(why) = self.install(p)? {
@@ -441,7 +516,7 @@ impl Ruby {
             }
             let mut found = Vec::new();
             // Again: installing may have written the lockfile.
-            for suite in Suite::of(p)? {
+            for suite in Suite::of(p) {
                 found.extend(self.run_suite(p, &suite, dep_hash)?);
             }
             found.sort_by(|a, b| a.name.cmp(&b.name));
@@ -458,37 +533,36 @@ impl Ruby {
     ) -> ToolResult<Vec<RunItem>> {
         let (mut out, mut reported) = self.run_tests(p, suite, dep_hash)?;
         // No test ran, so this is no second try at one.
-        let none_ran = !reported.iter().any(|r| matches!(r, Reported::Case { .. }));
-        if p.is_rails() && !out.status.success() && none_ran && no_database(&out) {
-            let made = self.run(self.ruby(p, None).args(["bin/rails", "db:create"]), None)?;
+        if p.is_rails() && !out.status.success() && reported.items.is_empty() && no_database(&out) {
+            let made = self.run(self.ruby(p).args(["bin/rails", "db:create"]), None)?;
             if !made.status.success() {
                 let why = format!("bin/rails db:create failed: {}", failure(&made));
                 return Ok(vec![item(&p.target(), ItemOutcome::Fail, Some(why))]);
             }
             (out, reported) = self.run_tests(p, suite, dep_hash)?;
         }
-        // A framework Spul cannot read says only how it went.
-        let unread = reported.is_empty();
-        let mut found: Vec<RunItem> = reported
-            .into_iter()
-            .filter_map(|r| match r {
-                Reported::Case {
-                    name,
-                    outcome,
-                    reason,
-                } => {
-                    let name = format!("{}::{name}", p.name);
-                    Some(item(&name, outcome, reason.map(|r| clip(&r))))
-                }
-                Reported::Ran { .. } => None,
-            })
-            .collect();
-        if !out.status.success() && found.iter().all(|i| i.outcome != ItemOutcome::Fail) {
-            found.push(item(&p.target(), ItemOutcome::Fail, Some(failure(&out))));
-        } else if out.status.success() && unread {
-            found.push(item(&p.target(), ItemOutcome::Pass, None));
-        }
-        Ok(found)
+        let failed = reported
+            .items
+            .iter()
+            .any(|i| i.outcome == ItemOutcome::Fail);
+        // What the command says of its tests as a whole, where their items
+        // do not say it.
+        let whole = if !out.status.success() {
+            (!failed).then(|| (ItemOutcome::Fail, Some(failure(&out))))
+        } else if reported.finished < reported.ran {
+            let why = "its tests ended before all of them had run, as `exit` in one does";
+            Some((ItemOutcome::Fail, Some(why.to_owned())))
+        } else if reported.ran > 0 {
+            None
+        } else if suite.is_read_by_spul(p) {
+            let why = "its test command ran no tests that Spul could see";
+            Some((ItemOutcome::ToolError, Some(why.to_owned())))
+        } else {
+            Some((ItemOutcome::Pass, None))
+        };
+        let mut items = reported.items;
+        items.extend(whole.map(|(outcome, why)| item(&p.target(), outcome, why)));
+        Ok(items)
     }
 
     /// Runs one of the project's suites, and reads what was reported.
@@ -497,7 +571,7 @@ impl Ruby {
         p: &Project,
         suite: &Suite,
         dep_hash: Option<&str>,
-    ) -> ToolResult<(Output, Vec<Reported>)> {
+    ) -> ToolResult<(Output, Report)> {
         let scratch = Scratch::new()?;
         for (name, text) in REPORTER {
             let at = scratch.0.join(name);
@@ -505,7 +579,7 @@ impl Ruby {
                 .map_err(|e| internal(format!("cannot write {}: {e}", at.display())))?;
         }
         let mut cmd = match suite {
-            Suite::RailsTest | Suite::RailsSpec => self.ruby(p, dep_hash),
+            Suite::RailsTest | Suite::RailsSpec => self.ruby(p),
             _ => self.bundle(p),
         };
         match suite {
@@ -522,21 +596,28 @@ impl Ruby {
         if let Some(hash) = dep_hash {
             cmd.env("SPUL_DEP_HASH", hash);
         }
-        let opt = std::env::var("RUBYOPT").unwrap_or_default();
+        let dir = scratch.0.to_string_lossy().replace('\\', "/");
+        let opt = unbundled(&std::env::var("RUBYOPT").unwrap_or_default());
+        // RUBYOPT cannot hold a path with a space in it. A path is better, as
+        // a program can set RUBYLIB for another that it starts.
+        let load = if dir.contains(char::is_whitespace) {
+            cmd.env("RUBYLIB", first_on("RUBYLIB", &scratch.0));
+            "-rspul_report".to_owned()
+        } else {
+            format!("-r{dir}/spul_report.rb")
+        };
+        // As Ruby spells it, so that it can tell it from the others.
         cmd.env("SPUL_RUBY_REPORT", &scratch.0)
-            // By name, as RUBYOPT cannot hold a path with a space in it.
-            .env("RUBYLIB", first_on("RUBYLIB", &scratch.0))
-            .env(
-                "RUBYOPT",
-                format!("{} -rspul_report", unbundled(&opt)).trim(),
-            );
+            .env("RUBYOPT", format!("{opt} {load}").trim());
         if matches!(suite, Suite::Rspec | Suite::RailsSpec) {
             let opts = std::env::var("SPEC_OPTS").unwrap_or_default();
-            let ours = "--require spul_rspec --format progress --format SpulRspec";
-            cmd.env("SPEC_OPTS", format!("{opts} {ours}").trim());
+            let ours =
+                format!("--require '{dir}/spul_rspec.rb' --format progress --format SpulRspec");
+            cmd.env("SPEC_OPTS", format!("{opts} {ours}").trim())
+                .env("SPUL_SPEC_OPTS", opts);
         }
         let out = self.run(&mut cmd, None)?;
-        let mut reported = Vec::new();
+        let mut report = Report::default();
         for file in files::walk(&scratch.0, &[])? {
             if !file.extension().is_some_and(|e| e == "jsonl") {
                 continue;
@@ -544,16 +625,28 @@ impl Ruby {
             let text = std::fs::read_to_string(&file).map_err(|e| files::io(&file, e))?;
             for line in text.lines() {
                 let read = serde_json::from_str(line);
-                reported.push(read.map_err(|e| {
+                match read.map_err(|e| {
                     internal(format!("cannot read what a test reported, {line:?}: {e}"))
-                })?);
+                })? {
+                    Reported::Case {
+                        name,
+                        outcome,
+                        reason,
+                    } => report.items.push(item(
+                        &format!("{}::{name}", p.name),
+                        outcome,
+                        reason.map(|r| clip(&r)),
+                    )),
+                    Reported::Ran { .. } => report.ran += 1,
+                    Reported::Finished { .. } => report.finished += 1,
+                }
             }
         }
-        Ok((out, reported))
+        Ok((out, report))
     }
 
     /// `ruby`, run in the project as nothing but Spul had started it.
-    fn ruby(&self, p: &Project, dep_hash: Option<&str>) -> Command {
+    fn ruby(&self, p: &Project) -> Command {
         let mut cmd = Command::new(&self.ruby);
         cmd.current_dir(&p.dir)
             .stdin(Stdio::null())
@@ -576,16 +669,13 @@ impl Ruby {
         if let Ok(opt) = std::env::var("RUBYOPT") {
             cmd.env("RUBYOPT", unbundled(&opt));
         }
-        if let Some(hash) = dep_hash {
-            cmd.env("SPUL_DEP_HASH", hash);
-        }
         cmd
     }
 
     /// `bundle`, found by the project's own `ruby`: on Windows it is a batch
     /// file, which cannot be started by its name.
     fn bundle(&self, p: &Project) -> Command {
-        let mut cmd = self.ruby(p, None);
+        let mut cmd = self.ruby(p);
         cmd.args(["-S", "bundle"]);
         cmd
     }
@@ -670,6 +760,48 @@ fn local_gems(lockfile: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The gems a `Gemfile` takes from directories, as far as its lines say it
+/// outright: `gem "core", path: "../core"`.
+fn named_gems(gemfile: &str) -> Vec<(String, Vec<String>)> {
+    let quoted = |text: &str| {
+        let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        Some(text[1..].split_once(quote)?.0.to_owned())
+    };
+    let named = |line: &str| {
+        let (gem, options) = line.trim().strip_prefix("gem ")?.split_once("path:")?;
+        Some((quoted(options.trim())?, vec![quoted(gem.trim())?]))
+    };
+    gemfile.lines().filter_map(named).collect()
+}
+
+/// The name of the Rails application in `dir`, as its files would be called:
+/// `coffee_shop` for `module CoffeeShop`.
+fn rails_name(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("config/application.rb")).ok()?;
+    let module = text.lines().find_map(|l| l.strip_prefix("module "))?.trim();
+    let mut name = String::new();
+    for c in module.chars() {
+        if c.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(c.to_ascii_lowercase());
+    }
+    Some(name)
+}
+
+/// Whether an application starts in `dir`, and so writes its logs there.
+pub(crate) fn is_application(dir: &Path) -> bool {
+    dir.join("config.ru").is_file() || dir.join("config/application.rb").is_file()
+}
+
+/// Whether `path`, below the project or application at `at`, is what its
+/// tools write there and not its code.
+pub(crate) fn is_written(at: &Path, path: &Path) -> bool {
+    let is = |p: &str| path == at.join(p);
+    path == at.join("vendor/bundle")
+        || (is_application(at) && APPLICATION_WRITES.iter().any(|p| is(p)))
+}
+
 /// The name of the one gemspec in `dir`.
 fn gemspec(dir: &Path) -> ToolResult<Option<String>> {
     let mut found = Vec::new();
@@ -706,17 +838,39 @@ fn discover(dir: &Path, around: &Path, out: &mut Vec<PathBuf>) -> ToolResult<()>
 fn written(project: &Path, path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy());
     let name = name.unwrap_or_default();
-    let is_project = project.join(GEMFILE).is_file();
-    let at_top = match is_project {
+    let at_top = match project.join(GEMFILE).is_file() {
         true => SKIP_DIRS,
         false => files::SKIP_DIRS,
     };
+    // Those of an application are up to three directories down in it.
+    let mut around = path.ancestors().skip(1);
     name.starts_with('.')
         || name == "node_modules"
         || files::SKIP_ALWAYS.contains(&name.as_ref())
         || path.join("pyvenv.cfg").is_file()
         || (path.parent() == Some(project) && at_top.contains(&name.as_ref()))
-        || (is_project && SKIP_PATHS.iter().any(|p| path == project.join(p)))
+        || around
+            .by_ref()
+            .take(3)
+            .take_while(|at| at.starts_with(project))
+            .any(|at| is_written(at, path))
+}
+
+/// Whether running the tests writes the file `path` of `project`.
+fn is_left_over(project: &Path, path: &Path) -> bool {
+    let end = |e: &str| path.to_string_lossy().ends_with(e);
+    // A gem that `rake build` made, and a database of SQLite's.
+    (end(".gem") && path.parent() == Some(&project.join("pkg")))
+        || SKIP_FILES.iter().any(|f| path == project.join(f))
+        || (path.parent().is_some_and(|d| d.ends_with("db"))
+            && [
+                ".sqlite3",
+                ".sqlite3-shm",
+                ".sqlite3-wal",
+                ".sqlite3-journal",
+            ]
+            .iter()
+            .any(|e| end(e)))
 }
 
 /// Every file of the project under `dir`, sorted: its sources, tests,
@@ -737,13 +891,22 @@ fn inputs(dir: &Path, nested: &[PathBuf]) -> ToolResult<Vec<PathBuf>> {
                 } else if !written(dir, &path) && !nested.contains(&path) {
                     todo.push(path);
                 }
-            } else if kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            } else if !is_left_over(dir, &path)
+                && (kind.is_file() || std::fs::metadata(&path).is_ok_and(|m| m.is_file()))
+            {
                 out.push(path);
             }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// Whether a file is Ruby, or needs it.
+fn is_ruby(path: &Path) -> bool {
+    let ruby = ["rb", "rake", "gemspec", "ru"];
+    path.extension()
+        .is_some_and(|e| ruby.iter().any(|r| e == *r))
 }
 
 /// Whether a file is Ruby as it stands: what generators fill in is not.
@@ -809,7 +972,7 @@ fn failure(out: &Output) -> String {
         .lines()
         .chain(stdout.lines())
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !is_banner(l))
         .collect();
     // RSpec shows the code that raised, and then the error's class on a line
     // of its own.
@@ -825,6 +988,13 @@ fn failure(out: &Output) -> String {
         Some(l) => format!("exited with {code}: {}", clip(l)),
         None => format!("exited with {code}"),
     }
+}
+
+/// What a test framework says before anything has happened.
+fn is_banner(line: &str) -> bool {
+    ["Run options:", "# Running", "Loaded suite ", "Started"]
+        .iter()
+        .any(|b| line.starts_with(b))
 }
 
 fn internal(msg: impl Into<String>) -> ToolError {
@@ -849,7 +1019,7 @@ mod tests {
 
     fn suites(root: &Path) -> Vec<Suite> {
         let ruby = Ruby::new(root);
-        Suite::of(&ruby.projects().unwrap()[0]).unwrap()
+        Suite::of(&ruby.projects().unwrap()[0])
     }
 
     /// `core`, a gem; `shop`, a Rails application that takes it from its
@@ -863,6 +1033,11 @@ mod tests {
             "libs/core-gem/lib/core.rb",
             "libs/core-gem/lib/core/tmp/kept.rb",
             "libs/core-gem/pkg/core-0.1.0.gem",
+            "libs/core-gem/.rspec_status",
+            "libs/core-gem/test/dummy/config.ru",
+            "libs/core-gem/test/dummy/log/test.log",
+            "libs/core-gem/test/dummy/public/assets/x.css",
+            "libs/core-gem/test/dummy/db/test.sqlite3",
             "libs/core-gem/.bundle/config",
             "libs/loose/lib/loose.rb",
             "shop/Gemfile",
@@ -915,6 +1090,7 @@ mod tests {
                 "libs/core-gem/core.gemspec",
                 "libs/core-gem/lib/core/tmp/kept.rb",
                 "libs/core-gem/lib/core.rb",
+                "libs/core-gem/test/dummy/config.ru",
             ]
         );
         // A gem with no Gemfile is no target: whoever uses it hashes it.
@@ -956,6 +1132,7 @@ mod tests {
             write(t.path(), &format!("engines/{gem}/{gem}.gemspec"), "");
         }
         write(t.path(), "app/Gemfile", "");
+        write(t.path(), "app/config.ru", "");
         write(
             t.path(),
             "app/Gemfile.lock",
@@ -972,10 +1149,82 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         for dir in ["a/web", "b/web", "c/api"] {
             write(t.path(), &format!("{dir}/Gemfile"), "");
+            write(t.path(), &format!("{dir}/x.rb"), "");
         }
+        let ids = || {
+            let targets = Ruby::new(t.path()).targets().unwrap();
+            targets.into_iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(), ["rb:a/web", "rb:b/web", "rb:api"]);
+        // The one at the root has no path, and a path can be another's name.
+        write(t.path(), "Gemfile", "");
+        write(t.path(), "x.rb", "");
+        write(t.path(), "app/Gemfile", "");
+        write(t.path(), "app/x.rb", "");
+        assert_eq!(
+            ids(),
+            ["rb:./app", "rb:a/web", "rb:app", "rb:b/web", "rb:api"]
+        );
+    }
+
+    #[test]
+    fn a_rails_application_at_the_root_goes_by_its_own_name() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "Gemfile", "");
+        let application = "require_relative \"boot\"\n\nmodule CoffeeShop\n  class Application\n";
+        write(t.path(), "config/application.rb", application);
+        let targets = Ruby::new(t.path()).targets().unwrap();
+        assert_eq!(targets[0].id, "rb:coffee_shop");
+    }
+
+    #[test]
+    fn a_gemfile_without_ruby_code_is_no_project() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "Gemfile", "gem \"fastlane\"\n");
+        write(t.path(), "fastlane/Fastfile", "");
+        write(t.path(), "storage/api/Gemfile", "");
+        write(t.path(), "storage/api/api.rb", "");
         let targets = Ruby::new(t.path()).targets().unwrap();
         let ids: Vec<_> = targets.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, ["rb:a/web", "rb:b/web", "rb:api"]);
+        assert_eq!(ids, ["rb:api"], "and it hides no other project");
+    }
+
+    #[test]
+    fn without_a_lockfile_the_gemfile_says_which_gems_are_local() {
+        let t = tempfile::tempdir().unwrap();
+        for dir in ["core", "app"] {
+            write(t.path(), &format!("{dir}/Gemfile"), "");
+            write(t.path(), &format!("{dir}/{dir}.gemspec"), "");
+        }
+        let gems = "gem \"rake\"\n  gem 'core', '~> 1', path: '../core', require: false\n";
+        write(t.path(), "app/Gemfile", gems);
+        let targets = Ruby::new(t.path()).targets().unwrap();
+        assert_eq!(targets[0].deps, ["rb:core"]);
+    }
+
+    #[test]
+    fn only_a_task_called_test_is_a_test_task() {
+        for line in [
+            "Minitest::TestTask.create",
+            "Minitest::TestTask.create(:test) do |t|",
+            "  Rake::TestTask.new do |t|",
+            "Rake::TestTask.new(\"test\") { |t| t.warning = false }",
+            "Rake::TestTask.new(test: :compile) do |t|",
+            "task test: [:unit, :integration]",
+            "task :test => :unit",
+            "task(\"test\") { }",
+        ] {
+            assert!(defines_test_task(line), "{line}");
+        }
+        for line in [
+            "Rake::TestTask.new(:unit) do |t|",
+            "# Rake::TestTask.new",
+            "task default: :test",
+            "task :test_all",
+            "tasks.test",
+        ] {
+            assert!(!defines_test_task(line), "{line}");
+        }
     }
 
     #[test]
@@ -992,11 +1241,15 @@ mod tests {
     fn a_machine_without_ruby_still_has_a_graph() {
         let t = tempfile::tempdir().unwrap();
         write(t.path(), "ios/Gemfile", "");
+        write(t.path(), "ios/x.rb", "");
         let mut ruby = Ruby::new(t.path());
         ruby.ruby = "spul-no-such-ruby".into();
         assert_eq!(ruby.targets().unwrap()[0].stamps, ["no ruby"]);
-        let e = ruby.build(&["rb:ios".into()]).unwrap_err();
-        assert!(e.to_string().contains("spul-no-such-ruby"), "{e}");
+        let built = ruby.build(&["rb:ios".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::ToolError);
+        let why = built[0].reason.as_deref().unwrap();
+        assert!(why.contains("spul-no-such-ruby"), "{why}");
+        assert_eq!(ruby.check().unwrap()[0].outcome, ItemOutcome::ToolError);
         // It has no tests, so it needs nothing installed to run them.
         assert_eq!(ruby.test(&["rb:ios".into()]).unwrap(), []);
     }
@@ -1009,7 +1262,7 @@ mod tests {
         };
         /// What it is, its files, its gems and its suites.
         type Case<'a> = (&'a str, &'a [&'a str], &'a [&'a str], Vec<Suite>);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             ("nothing", &[], &[], vec![]),
             (
                 "rails",
@@ -1057,6 +1310,12 @@ mod tests {
                 vec![Suite::RakeTest],
             ),
             (
+                "rake, which knows what a test is",
+                &["Rakefile", "test/cart_spec.rb"],
+                &["minitest"],
+                vec![Suite::RakeTest],
+            ),
+            (
                 "files",
                 &["test/test_helper.rb", "test/x_test.rb"],
                 &[],
@@ -1067,6 +1326,7 @@ mod tests {
         for (what, files, gems, expected) in cases {
             let t = tempfile::tempdir().unwrap();
             write(t.path(), "Gemfile", "");
+            write(t.path(), "x.rb", "");
             write(t.path(), "Gemfile.lock", &locked(gems));
             for file in files {
                 write(t.path(), file, "Minitest::TestTask.create\n");
