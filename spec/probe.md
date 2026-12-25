@@ -324,13 +324,14 @@ without a probe.
   `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval` and
   `setImmediate`; in Python `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
-  `utcnow` and `date.today`, and the asyncio loop's clock and timers; in
-  Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
+  `utcnow` and `date.today`, `time.sleep`, `threading.Timer`, and the
+  asyncio loop's clock and timers; in Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
   `DateTime.now`, `Process.clock_gettime` for the real and monotonic
   clocks, `sleep`, `Random`, `Kernel#rand` and `SecureRandom`. A wait with a
-  deadline inside Ruby's own library (`Queue#pop`, `ConditionVariable#wait`,
-  `Thread#join`, `IO.select`) keeps to real time, and so does
-  `Timeout.timeout`, so that a server's idle threads and its database's
+  deadline inside the language's own library (in Ruby `Queue#pop`,
+  `ConditionVariable#wait`, `Thread#join`, `IO.select` and
+  `Timeout.timeout`; in Python `queue`, `threading.Event`, `subprocess`,
+  `selectors` and `concurrent.futures`) keeps to real time, so that a server's idle threads and its database's
   timeouts still work.
   Anything else that reads time or schedules on it is reported as
   `escaped`. Under a real clock it takes nothing over and only reports.
