@@ -1377,16 +1377,39 @@ mod tests {
             if Command::new("uv").arg("--version").output().is_ok() {
                 return "uv".into();
             }
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/uv-for-tests");
-            let bin = dir.join(if cfg!(windows) { "Scripts" } else { "bin" });
+            let version = "0.11.32";
+            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+            let program = format!("uv-{version}-for-tests{}", std::env::consts::EXE_SUFFIX);
+            let uv = target.join(program);
+            if uv.is_file() {
+                return uv.into();
+            }
+            // Spul runs each test in a process of its own, some at once: each
+            // installs into a directory of its own, and the first to finish
+            // leaves the program, which needs nothing beside it, for the rest.
+            fs::create_dir_all(&target).unwrap();
+            let own = tempfile::tempdir_in(&target).unwrap();
+            let bin = own
+                .path()
+                .join(if cfg!(windows) { "Scripts" } else { "bin" });
             let python = std::env::var_os("SPUL_PYTHON")
                 .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-            let made = Command::new(python).args(["-m", "venv"]).arg(&dir).status();
+            let made = Command::new(python)
+                .args(["-m", "venv"])
+                .arg(own.path())
+                .status();
             assert!(made.unwrap().success());
-            let install = ["-m", "pip", "install", "--quiet", "uv==0.11.32"];
-            let done = Command::new(bin.join("python")).args(install).status();
+            let done = Command::new(bin.join("python"))
+                .args(["-m", "pip", "install", "--quiet"])
+                .arg(format!("uv=={version}"))
+                .status();
             assert!(done.unwrap().success());
-            bin.join("uv").into()
+            let installed = bin.join(format!("uv{}", std::env::consts::EXE_SUFFIX));
+            // Windows does not replace a program that runs.
+            if let Err(e) = fs::rename(installed, &uv) {
+                assert!(uv.is_file(), "{e}");
+            }
+            uv.into()
         })
     }
 
