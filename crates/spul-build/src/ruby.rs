@@ -179,10 +179,12 @@ impl BuildAdapter for Ruby {
         })
     }
 
-    /// Every project's Ruby files parse.
-    fn check(&self) -> ToolResult<Vec<RunItem>> {
+    /// Each project's Ruby files parse.
+    fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let projects = self.projects()?;
         let mut items = Vec::new();
-        for p in self.projects()? {
+        for target in targets {
+            let p = find(&projects, target)?;
             let name = format!("check: ruby syntax {}", p.name);
             let sources: Vec<String> = p
                 .files
@@ -194,7 +196,7 @@ impl BuildAdapter for Ruby {
                 items.push(item(&name, ItemOutcome::Pass, None));
                 continue;
             }
-            let mut cmd = self.ruby(&p);
+            let mut cmd = self.ruby(p);
             cmd.args(["-W0", "-Eutf-8", "-e", PARSE]);
             let out = match self.run(&mut cmd, Some(sources.join("\n").as_bytes())) {
                 Ok(out) => out,
