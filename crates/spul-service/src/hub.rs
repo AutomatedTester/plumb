@@ -11,7 +11,8 @@
 //! service's environment only. Each of a service's workers has a token of its
 //! own, and its processes are the service's. A service is idle when every
 //! one of its connected processes is idle, leaving out periodic work; its
-//! clock has moved when every process's has.
+//! clock has moved when every process's has. A job that waits to run is work
+//! until some process of its service has started it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -25,7 +26,7 @@ use spul_protocol::protocol::{
     LogLevel, ProbeClockState, ServiceProbeCommand, ServiceProbeMessage, ServiceWork, WorkKind,
 };
 use spul_protocol::services::PeriodicWork;
-use spul_protocol::timeline::{ClockMode, Origin, ServiceBody};
+use spul_protocol::timeline::{ClockMode, JobPhase, Origin, ServiceBody};
 use spul_protocol::tool::{ToolError, ToolResult};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -130,6 +131,28 @@ struct Session {
     /// Each service the session runs.
     services: BTreeMap<String, Admits>,
     processes: BTreeMap<(String, u64), Process>,
+    /// The steps recorded of each job, by its service and the id it has as
+    /// work.
+    jobs: BTreeMap<(String, String), Steps>,
+}
+
+/// How often a job was recorded as queued and as started, in any process.
+#[derive(Default)]
+struct Steps {
+    queued: u64,
+    started: u64,
+}
+
+impl Session {
+    /// Whether `work` is a job said to wait that has started since, as far
+    /// as the records so far tell. The process that queued it may not know.
+    fn has_started(&self, service: &str, work: &ServiceWork) -> bool {
+        if work.kind != WorkKind::Job || work.queued != Some(true) {
+            return false;
+        }
+        let steps = self.jobs.get(&(service.to_owned(), work.id.clone()));
+        steps.is_some_and(|s| s.started > 0 && s.started >= s.queued)
+    }
 }
 
 struct State {
@@ -209,6 +232,7 @@ impl Hub {
                 clock,
                 services,
                 processes: BTreeMap::new(),
+                jobs: BTreeMap::new(),
             },
         );
         self.notify();
@@ -251,8 +275,8 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    /// The pending work, leaving out periodic work, of every process in
-    /// `session`, by service. A process that has not yet reported its work
+    /// The pending work, leaving out periodic work and jobs that wait no
+    /// more, of every process in `session`, by service. A process that has not yet reported its work
     /// shows as one item, `other` `first work report`.
     pub fn busy(&self, session: &str) -> Vec<(String, ServiceWork)> {
         let state = self.lock();
@@ -275,7 +299,7 @@ impl Hub {
                 )),
                 Some(work) => busy.extend(
                     work.iter()
-                        .filter(|w| w.periodic != Some(true))
+                        .filter(|w| w.periodic != Some(true) && !s.has_started(service, w))
                         .map(|w| (service.clone(), w.clone())),
                 ),
             }
@@ -296,6 +320,18 @@ impl Hub {
             .values()
             .filter_map(|p| p.next_due_ms)
             .reduce(f64::min)
+    }
+
+    /// Whether a worker of `service` has set a timer, which may be what
+    /// starts the jobs that wait. A library's worker looks for them on real
+    /// time and sets none.
+    pub fn worker_has_timer(&self, session: &str, service: &str) -> bool {
+        let state = self.lock();
+        let Some(s) = state.sessions.get(session) else {
+            return false;
+        };
+        let mut its = s.processes.iter().filter(|((of, _), _)| of == service);
+        its.any(|(_, p)| p.worker.is_some() && p.next_due_ms.is_some())
     }
 
     /// Moves the clock of every process in `session` to `to_ms`, together,
@@ -598,6 +634,30 @@ impl Hub {
         ))
     }
 
+    /// Counts a job's step, if it is one that decides whether it waits.
+    fn count(&self, session: &str, service: &str, body: &ServiceBody) {
+        let ServiceBody::Job {
+            phase, queue, id, ..
+        } = body
+        else {
+            return;
+        };
+        {
+            let mut state = self.lock();
+            let Some(s) = state.sessions.get_mut(session) else {
+                return;
+            };
+            let job = (service.to_owned(), format!("{queue} {id}"));
+            let steps = s.jobs.entry(job).or_default();
+            match phase {
+                JobPhase::Queued => steps.queued += 1,
+                JobPhase::Started => steps.started += 1,
+                JobPhase::Finished | JobPhase::Failed => return,
+            }
+        }
+        self.notify();
+    }
+
     /// Takes one message from a probe. `Err` ends the connection, with a
     /// reason to send when there is one.
     fn receive(
@@ -652,6 +712,7 @@ impl Hub {
             }
             ServiceProbeMessage::Record { origin, body } => {
                 if origin.process == format!("service:{service}") {
+                    self.count(session, service, &body);
                     event(HubEvent::Record {
                         session: session.into(),
                         service: service.into(),

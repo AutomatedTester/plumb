@@ -623,6 +623,11 @@ impl Live {
         // left the gate's sight, or one to a service that has no probe or
         // has not yet said it received it.
         let real = busy.iter().any(|(service, w)| match w.kind {
+            // A worker takes it on real time, unless one of its own timers
+            // looks for jobs.
+            WorkKind::Job if w.queued == Some(true) && self.has_workers(service) => {
+                !self.hub.worker_has_timer(&self.session, service)
+            }
             WorkKind::Timer => true,
             WorkKind::Message => {
                 let through_the_gate = calls.iter().filter(|c| c.from == *service).count();
@@ -646,6 +651,38 @@ impl Live {
         } else {
             Standing::Busy(names())
         }
+    }
+
+    /// Whether a service with a probe runs workers beside it.
+    fn has_workers(&self, service: &str) -> bool {
+        let mut members = self.probes.iter();
+        members.any(|m| m.service == service && m.worker.is_some())
+    }
+
+    /// A service with a job that waits, when all its workers have exited.
+    fn abandoned(&self, turn: bool) -> Option<String> {
+        let (busy, _) = self.under_way(turn);
+        let waiting = |w: &ServiceWork| w.kind == WorkKind::Job && w.queued == Some(true);
+        let mut waiting = busy.into_iter().filter(|(_, w)| waiting(w));
+        let mut running = self.running.lock().expect("running lock");
+        let mut gone = |service: &str| {
+            let mut its = running
+                .iter_mut()
+                .filter(|r| r.member.service == service && r.member.worker.is_some());
+            its.all(|r| r.exited().is_some())
+        };
+        let found = waiting.find(|(service, _)| self.has_workers(service) && gone(service));
+        found.map(|(service, _)| service)
+    }
+
+    /// How each of a service's workers that has exited did.
+    fn why_workers_exited(&self, service: &str) -> String {
+        let mut running = self.running.lock().expect("running lock");
+        let its = running
+            .iter_mut()
+            .filter(|r| r.member.service == service && r.member.worker.is_some());
+        let whys = its.filter_map(|r| r.how_exited().map(|e| e.to_string()));
+        whys.collect::<Vec<_>>().join("\n")
     }
 
     /// The calls whose answers a `reorder` holds.
@@ -688,7 +725,22 @@ impl Live {
             let was_still = *self.still_at.lock().expect("still lock") == Some(seen);
             let standing = self.standing_for(turn);
             if let Standing::Busy(what) = &standing {
-                if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if let Some(service) = self.abandoned(turn) {
+                    // What it wrote last may still be on its way.
+                    tokio::time::sleep(RUNS_EVERY).await;
+                    return Err(Error::new(
+                        ErrorKind::NotIdle,
+                        format!(
+                            "nothing is left to run what waits ({}): {}",
+                            what.join(", "),
+                            self.why_workers_exited(&service)
+                        ),
+                    ));
+                }
+                let look = left.min(RUNS_EVERY);
+                let changed = tokio::time::timeout(look, changed).await;
+                if changed.is_err() && look == left {
                     return Err(Error::new(
                         ErrorKind::NotIdle,
                         format!(
