@@ -52,12 +52,22 @@ async fn unopened(clock: &str, pages: &[(&str, &str)]) -> Option<App> {
     let mut toml = format!("[world]\nclock = {{ start = \"2026-01-01T00:00:00Z\"{clock} }}\n");
     for (i, (path, html)) in pages.iter().enumerate() {
         let html = format!("{SAY}{html}");
+        let url = match path.starts_with('/') {
+            true => format!("http://app.test{path}"),
+            false => (*path).to_owned(),
+        };
         toml.push_str(&format!(
-            "[world.fixtures.page{i}]\nmatch = {{ url = \"http://app.test{path}\" }}\n\
+            "[world.fixtures.page{i}]\nmatch = {{ url = \"{url}\" }}\n\
              response = {{ headers = {{ content-type = \"text/html\" }}, body = {html:?} }}\n"
         ));
     }
-    std::fs::write(dir.path().join("spul.toml"), toml).unwrap();
+    std::fs::write(dir.path().join("spul.toml"), &toml).unwrap();
+    toml.push_str(
+        "[world.fixtures.none]\nmatch = { url = \"http://app.test/none\" }\nresponse = { status = 204 }\n\
+         [world.fixtures.file]\nmatch = { url = \"http://app.test/file\" }\n\
+         response = { headers = { content-type = \"text/csv\", content-disposition = \"attachment\" }, body = \"a\" }\n",
+    );
+    std::fs::write(dir.path().join("spul.toml"), &toml).unwrap();
     let engine = Wired::new(Driver::new(dir.path()), dir.path().join("timelines"))
         .unwrap()
         .with_browser(Some(options));
@@ -289,4 +299,54 @@ async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
     );
     assert_eq!(app.at().await, 40.0);
     app.end().await;
+}
+
+#[tokio::test]
+async fn a_tap_waits_for_the_frame_it_adds_and_runs_its_soon_timers() {
+    let framed = "<script>setTimeout(() => {}, 20)</script>";
+    let page = r#"<script>
+      const add = (of) => document.body.append(Object.assign(document.createElement('iframe'), of));
+      const code = "<script>setTimeout(() => parent.say('Written ' + Date.now() % 1000), 20)<" + "/script>";
+      </script>
+      <button onclick="add({ srcdoc: code })">Write</button>
+      <button onclick="add({ src: '/framed' })">Same</button>
+      <button onclick="add({ src: 'http://other.test/framed' })">Other</button>
+      <button onclick="add({})">Empty</button>
+      <button onclick="add({ src: '/framed', sandbox: '' })">Still</button>
+      <button onclick="add({ src: '/framed' }); document.querySelector('iframe').remove()">Gone</button>
+      <button onclick="add({ src: 'http://nowhere.test/' })">Broken</button>
+      <button onclick="add({ src: '/none' })">None</button>
+      <button onclick="add({ src: '/file' })">File</button>
+      <button onclick="add({ src: 'http://other.test/within' })">Within</button>"#;
+    let pages = [
+        ("/", page),
+        ("/framed", framed),
+        ("http://other.test/framed", framed),
+        (
+            "http://other.test/within",
+            "<iframe src='http://app.test/none'></iframe>",
+        ),
+    ];
+    for (button, at) in [
+        ("Write", 20.0),
+        ("Same", 20.0),
+        ("Other", 20.0),
+        // A frame that says nothing, or never loads, holds nothing up.
+        ("Empty", 0.0),
+        ("Still", 0.0),
+        ("Gone", 0.0),
+        ("Broken", 0.0),
+        ("None", 0.0),
+        ("File", 0.0),
+        ("Within", 0.0),
+    ] {
+        let Some(app) = app("", &pages).await else {
+            return;
+        };
+        let done = app.tap(button).await;
+        assert_eq!(done["outcome"], "pass", "{button}: {done}");
+        assert_eq!(app.at().await, at, "{button}");
+        assert_eq!(app.says().await.len(), usize::from(button == "Write"));
+        app.end().await;
+    }
 }

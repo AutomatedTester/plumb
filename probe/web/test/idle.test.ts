@@ -1027,16 +1027,16 @@ test("a frame posts when its next soon timer is due with its reasons, and the to
 test("a frame's load and navigation end when its iframe element has loaded", async () => {
   // A frame whose own scripts cannot run (sandbox without allow-scripts), or
   // that navigated to a page the probe never reaches, says nothing more.
-  const top = installed();
+  const top = withFrames([]);
   const source = { closed: false };
   top.fire("message", { data: { spulFrame: ["load", "timer 5ms"] }, source });
   await tick();
   assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame load", "frame timer 5ms"] });
-  top.fire("load", { target: { contentWindow: source } });
+  top.loaded({ contentWindow: source });
   await tick();
   assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame timer 5ms"] });
   top.fire("message", { data: { spulFrame: ["navigation"] }, source });
-  top.fire("load", { target: { contentWindow: source } });
+  top.loaded({ contentWindow: source });
   await tick();
   assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
 });
@@ -1044,10 +1044,131 @@ test("a frame's load and navigation end when its iframe element has loaded", asy
 test("a frame that left its page for one the probe never reaches holds nothing of the old page", async () => {
   // Leaving the page reports what the old page still had pending; an error
   // page or a PDF never reports again.
-  const top = installed();
+  const top = withFrames([]);
   const source = { closed: false };
   top.fire("message", { data: { spulFrame: ["timer 1000ms", "navigation"] }, source });
-  top.fire("load", { target: { contentWindow: source } });
+  top.loaded({ contentWindow: source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+interface FakeFrame {
+  contentWindow: { closed: boolean } | null;
+  src?: string;
+  loading?: string;
+}
+
+/** A top window whose document holds these iframe elements. */
+function withFrames(iframes: FakeFrame[], readyState?: string) {
+  const w = fakeWindow();
+  const loads: Array<(e?: unknown) => void> = [];
+  Object.assign(w.win.document, {
+    readyState,
+    getElementsByTagName: () => iframes.map((f) => ({ src: "", ...f })),
+    addEventListener: (type: string, cb: (e?: unknown) => void) => {
+      if (type === "load") loads.push(cb);
+    },
+  });
+  const { t, sent } = tracker();
+  installIdle(w.win as never, t);
+  return { ...w, t, sent, loaded: (target: unknown) => loads.forEach((cb) => cb({ target })) };
+}
+
+test("a frame that was just added is busy until it has loaded, named by its URL", async () => {
+  const frame = { contentWindow: { closed: false }, src: "http://app.test/pay" };
+  const iframes: FakeFrame[] = [];
+  const top = withFrames(iframes);
+  iframes.push(frame);
+  top.t.input();
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe http://app.test/pay"] });
+  // Firefox shows a blank page in it first, which has nothing to wait for.
+  top.fire("message", { data: { spulFrame: [] }, source: frame.contentWindow });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe http://app.test/pay"] });
+  top.loaded(frame);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("what a frame reports as it loads is heard before the page is idle", async () => {
+  const frame = { contentWindow: { closed: false } };
+  const top = withFrames([frame]);
+  top.fire("message", { data: { spulFrame: ["load"] }, source: frame.contentWindow });
+  await tick();
+  const before = top.sent.length;
+  top.loaded(frame);
+  // The frame looks a task later, and its post is a task of its own.
+  queueMicrotask(() =>
+    top.fire("message", {
+      data: { spulFrame: [], soon_due_ms: 20 },
+      source: frame.contentWindow,
+    }),
+  );
+  await tick();
+  const idle = top.sent.slice(before).filter((m) => m.type === "idle");
+  assert.deepEqual(idle, [{ type: "idle", version: 1, soon_due_ms: 20 }]);
+});
+
+test("a frame that no page is coming for is not waited for", async () => {
+  const file = { contentWindow: { closed: false }, src: "http://app.test/receipt.csv" };
+  const page = { contentWindow: { closed: false }, src: "http://app.test/pay" };
+  const top = withFrames([file, page]);
+  top.t.staying("http://app.test/receipt.csv");
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe http://app.test/pay"] });
+});
+
+test("a frame that never loads is waited for only so long, and one for another program not at all", async () => {
+  const stopped = { contentWindow: { closed: false }, src: "http://app.test/pay" };
+  const launch = { contentWindow: { closed: false }, src: "myapp://open" };
+  const top = withFrames([stopped, launch]);
+  top.t.recheck();
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe http://app.test/pay"] });
+  const says = (reasons: string[]) =>
+    top.fire("message", { data: { spulFrame: reasons }, source: stopped.contentWindow });
+  says(["load"]);
+  top.runTimer(1);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+  // Its work still counts, and so does its next page once one has loaded.
+  says(["load", "fetch GET /a"]);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame fetch GET /a"] });
+  top.loaded(stopped);
+  says(["load"]);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame load"] });
+});
+
+test("a frame that left its page for one that never speaks up is waited for only so long", async () => {
+  const top = withFrames([]);
+  const source = { closed: false };
+  top.fire("message", { data: { spulFrame: ["navigation"] }, source });
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["frame navigation"] });
+  top.runTimer(1);
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("a frame that is removed before it loads, or that may never load, is not waited for", async () => {
+  const lazy = { contentWindow: { closed: false }, loading: "lazy" };
+  const removed = { contentWindow: { closed: false } };
+  const iframes = [lazy, removed];
+  const top = withFrames(iframes);
+  top.t.recheck();
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "busy", reasons: ["iframe about:blank"] });
+  iframes.pop();
+  top.runFrames();
+  await tick();
+  assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
+});
+
+test("the frames of a page that had loaded before the probe came are not waited for", async () => {
+  const top = withFrames([{ contentWindow: { closed: false } }], "complete");
   await tick();
   assert.deepEqual(top.sent.at(-1), { type: "idle", version: 1 });
 });

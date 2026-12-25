@@ -22,10 +22,13 @@ var __spulIdle = (() => {
   // src/idle.ts
   var idle_exports = {};
   __export(idle_exports, {
+    AWAIT_FRAMES: () => AWAIT_FRAMES,
+    FRAME_LOAD_MS: () => FRAME_LOAD_MS,
     INPUT: () => INPUT,
     IdleTracker: () => IdleTracker,
     LOAD: () => LOAD,
     MOVING_MS: () => MOVING_MS,
+    RUN_FRAMES: () => RUN_FRAMES,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
     TASK_CHECKS: () => TASK_CHECKS,
@@ -40,6 +43,220 @@ var __spulIdle = (() => {
     registerIdleHandlers: () => registerIdleHandlers,
     startIdle: () => startIdle
   });
+
+  // src/hydration.ts
+  var HYDRATION = "hydration";
+  var STALLED_FRAMES = 60;
+  var field = (of, ...names) => names.reduce((at, name) => at?.[name], of);
+  function places(win) {
+    const doc = win.document;
+    const body = doc.body ? [doc.body, ...Array.from(doc.body.children)] : [];
+    return [doc, ...body, ...Array.from(doc.querySelectorAll("astro-island"))];
+  }
+  var BOUNDARIES = [13, 31];
+  function dehydrated(root) {
+    let count = 0;
+    const todo = [root];
+    while (todo.length > 0) {
+      const at = todo.pop();
+      if (!at) continue;
+      if (BOUNDARIES.includes(at.tag) && at.memoizedState?.dehydrated) count++;
+      todo.push(at.sibling, at.child);
+    }
+    return count;
+  }
+  function isUnstarted(win, started) {
+    const doc = win.document;
+    if (win["__next_f"]) return !started.includes(doc);
+    if (doc.getElementById("__NEXT_DATA__")) {
+      const root = doc.getElementById("__next");
+      return root !== null && !started.includes(root);
+    }
+    return Boolean(win["__reactRouterContext"] ?? win["__remixContext"]) && started.length === 0;
+  }
+  var REACT = {
+    name: "React",
+    state(win) {
+      const started = [];
+      let parts = 0;
+      let working = false;
+      for (const place of places(win)) {
+        const key = Object.keys(place).find((key2) => key2.startsWith("__reactContainer$"));
+        const old = "_reactRootContainer" in place;
+        const root = field(place, key ?? "", "stateNode");
+        if (!old && !root?.current) continue;
+        started.push(place);
+        if (old || !root?.current) continue;
+        const whole = root.current.memoizedState?.isDehydrated;
+        if (typeof whole !== "boolean") return { unknown: "a version of React it does not know" };
+        const empty = place.localName === "astro-island" && !root.current.child;
+        const left = whole || empty ? 1 : dehydrated(root.current);
+        parts += left;
+        working ||= left > 0 && Boolean(root.callbackNode);
+      }
+      if (isUnstarted(win, started)) return "marked";
+      return started.length > 0 ? { parts, working } : void 0;
+    }
+  };
+  var NUXT = {
+    name: "Nuxt",
+    state(win) {
+      const data = win.document.getElementById("__NUXT_DATA__");
+      if (data?.dataset["ssr"] !== "true") return void 0;
+      const own = win.document.getElementById("__nuxt");
+      const apps = [own, ...places(win)].map((place) => field(place, "__vue_app__"));
+      const app = apps.find((app2) => field(app2, "$nuxt"));
+      if (!app && !apps[0]) return "marked";
+      const hydrating = field(app, "$nuxt", "isHydrating");
+      if (typeof hydrating !== "boolean") return { unknown: "a version of Nuxt it does not know" };
+      return { parts: hydrating ? 1 : 0 };
+    }
+  };
+  var routing = /* @__PURE__ */ new WeakSet();
+  var SVELTEKIT = {
+    name: "SvelteKit",
+    // It sets nothing in the page once it is live. But then it starts its
+    // router, the first to listen to both of these.
+    prepare(win) {
+      const listen = win.addEventListener;
+      const needed = /* @__PURE__ */ new Set(["popstate", "hashchange"]);
+      const heard = function(...args) {
+        if (isSvelteKit(win) && needed.delete(args[0]) && needed.size === 0) {
+          routing.add(win);
+          if (win.addEventListener === heard) win.addEventListener = listen;
+        }
+        return listen.apply(this ?? win, args);
+      };
+      win.addEventListener = heard;
+      listen.call(win, "load", () => {
+        if (!isSvelteKit(win) && win.addEventListener === heard) win.addEventListener = listen;
+      });
+    },
+    state(win) {
+      if (!isSvelteKit(win)) return void 0;
+      return routing.has(win) ? { parts: 0 } : "marked";
+    }
+  };
+  var isSvelteKit = (win) => Object.keys(win).some((key) => key.startsWith("__sveltekit_"));
+  var seen = /* @__PURE__ */ new WeakMap();
+  function isSeen(win, island, options) {
+    const known = seen.get(island);
+    if (known !== void 0) return known;
+    seen.set(island, true);
+    const rootMargin = field(options, "rootMargin");
+    const observer = new win.IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) seen.set(island, true);
+        else if (entries.length === island.children.length) seen.set(island, false);
+      },
+      typeof rootMargin === "string" ? { rootMargin } : {}
+    );
+    for (const part of Array.from(island.children)) observer.observe(part);
+    return true;
+  }
+  var islands = (win) => Array.from(win.document.querySelectorAll("astro-island[ssr]")).map((island) => {
+    const when = island.getAttribute("client");
+    let value;
+    try {
+      value = field(JSON.parse(island.getAttribute("opts") ?? ""), "value");
+    } catch {
+    }
+    const why = typeof value === "string" ? `client:${when}="${value}"` : `client:${when}`;
+    if (island.parentElement?.closest("astro-island[ssr]")) return { now: false, late: false, why };
+    if (when === "visible") return { now: isSeen(win, island, value), late: false, why };
+    const now = when === "load" || when === "idle" || when === "only" || when === "media" && win.matchMedia(String(value)).matches;
+    return { now, late: !now, why };
+  });
+  var ASTRO = {
+    name: "Astro",
+    state(win) {
+      if (!win.document.querySelector("astro-island")) return void 0;
+      return { parts: islands(win).filter((island) => island.now).length };
+    },
+    // From the server, one by one, or with the next page of its own router.
+    grows: (win) => Boolean(win["Astro"]),
+    late: (win) => islands(win).flatMap((island) => island.late ? [island.why] : [])
+  };
+  var ANGULAR = {
+    name: "Angular",
+    state(win) {
+      const roots = Array.from(win.document.querySelectorAll("[ng-server-context]"));
+      if (roots.length === 0) return void 0;
+      const dead = roots.filter((root) => root.hasAttribute("ngh") || !("__ngContext__" in root));
+      return dead.length > 0 ? "marked" : { parts: 0 };
+    }
+  };
+  var SOLID = {
+    name: "Solid",
+    state: (win) => win["_$HY"] ? { unknown: "Solid leaves nothing that says so" } : void 0
+  };
+  var FRAMEWORKS = [REACT, NUXT, SVELTEKIT, ASTRO, ANGULAR, SOLID];
+  function trackHydration(target, watch) {
+    const win = target;
+    for (const framework of FRAMEWORKS) framework.prepare?.(win);
+    let waiting;
+    let over = false;
+    let last = "";
+    let still = 0;
+    const said = /* @__PURE__ */ new Set();
+    const once = (what, say) => {
+      if (!said.has(what)) say();
+      said.add(what);
+    };
+    const look = () => {
+      waiting = true;
+      const states = FRAMEWORKS.map((framework) => ({ framework, state: framework.state(win) }));
+      let working = false;
+      const open = [];
+      for (const { framework, state } of states) {
+        if (state === "marked") open.push({ framework, parts: void 0 });
+        else if (state && "unknown" in state) {
+          once(framework.name, () => watch.unknown(framework.name.toLowerCase(), state.unknown));
+        } else if (state && state.parts > 0) {
+          open.push({ framework, parts: state.parts });
+          working ||= state.working === true;
+        }
+      }
+      const now = JSON.stringify(open.map(({ framework, parts }) => [framework.name, parts]));
+      const stuck = now === last && !working && !watch.pending((reason) => reason !== HYDRATION);
+      still = stuck ? still + 1 : 0;
+      last = now;
+      if (still >= STALLED_FRAMES) {
+        for (const { framework, parts } of open) {
+          watch.warn(
+            parts === void 0 ? `${framework.name} has not started in a page its server rendered: its controls may be dead` : `${framework.name} has yet to hydrate ${parts} part${parts === 1 ? "" : "s"} of the page and nothing is left to wait for: controls there may be dead`
+          );
+        }
+        over = true;
+      }
+      waiting = open.length > 0 && !over;
+      if (waiting) {
+        watch.later(look);
+        return;
+      }
+      for (const framework of FRAMEWORKS) {
+        for (const why of framework.late?.(win) ?? []) {
+          once(
+            why,
+            () => watch.warn(
+              `${framework.name} hydrates a part of the page later (${why}): a tap there does nothing until then`
+            )
+          );
+        }
+      }
+      over ||= !FRAMEWORKS.some((framework) => framework.grows?.(win));
+      watch.recheck();
+    };
+    watch.addCheck(() => {
+      if (!waiting && !over && win.document.readyState === "complete") {
+        if (waiting === void 0 || FRAMEWORKS.some((f) => f.grows?.(win) && isOpen(f.state(win)))) {
+          look();
+        }
+      }
+      return waiting ? [HYDRATION] : [];
+    });
+  }
+  var isOpen = (state) => state === "marked" || state !== void 0 && "parts" in state && state.parts > 0;
 
   // src/probe.ts
   function probeGlobal(win) {
@@ -103,6 +320,7 @@ var __spulIdle = (() => {
     #scheduled = false;
     /** Where the page has set off for, and what ends each wait. */
     #leaving = /* @__PURE__ */ new Set();
+    #stayed = [];
     /** What was last reported: "idle", the busy reasons, or nothing yet. */
     #last = "idle";
     /**
@@ -119,6 +337,10 @@ var __spulIdle = (() => {
     /** Whether nothing is pending right now. */
     get idle() {
       return this.#reasons().length === 0;
+    }
+    /** Whether any pending work's reason is one of these. */
+    pending(which) {
+      return this.#reasons().some(which);
     }
     /** Marks work as pending. Call the returned function when it ends. */
     begin(reason) {
@@ -164,13 +386,22 @@ var __spulIdle = (() => {
         this.#leaving.delete(leaving);
       };
     }
+    /** Calls `then` with each URL that turns out to bring no page. */
+    onStaying(then) {
+      this.#stayed.push(then);
+    }
     /** Ends the wait for `url`, or for every URL. */
     staying(url) {
+      if (url !== void 0) this.#stayed.forEach((then) => then(url));
       for (const leaving of this.#leaving) {
         if (url !== void 0 && leaving.url !== url) continue;
         leaving.end();
         this.#leaving.delete(leaving);
       }
+    }
+    /** Says something that is no state of the page's. */
+    say(message) {
+      this.#send(message);
     }
     /** App-declared work. Periodic work is ignored. */
     register(work, periodic) {
@@ -185,9 +416,19 @@ var __spulIdle = (() => {
     addSoon(due) {
       this.#soon.push(due);
     }
+    /** Runs `then` once a re-check could have followed another so many times. */
+    after(checks, then) {
+      if (checks === 0) then();
+      else this.#defer(() => this.after(checks - 1, then));
+    }
     /** Re-checks soon, for sources that cannot say when they change. */
     recheck() {
       this.#schedule();
+    }
+    /** Reports the current state now, even if unchanged. */
+    report() {
+      this.#last = void 0;
+      this.#evaluate();
     }
     /** Checks now instead of later, for when there will be no later. */
     flush() {
@@ -237,7 +478,10 @@ var __spulIdle = (() => {
       }
     }
   }
-  var IMAGE_REASON_URL = 120;
+  var REASON_URL = 120;
+  function shortened(url) {
+    return url.length > REASON_URL ? `${url.slice(0, REASON_URL)}…` : url;
+  }
   function trackImages(win, tracker, later) {
     const doc = win.document;
     if (!doc?.images) return;
@@ -247,10 +491,7 @@ var __spulIdle = (() => {
       for (let i = 0; i < images.length; i++) {
         const image = images[i];
         if (!image.complete && image.loading !== "lazy") {
-          const url = image.currentSrc || image.src;
-          reasons.push(
-            `image ${url.length > IMAGE_REASON_URL ? `${url.slice(0, IMAGE_REASON_URL)}…` : url}`
-          );
+          reasons.push(`image ${shortened(image.currentSrc || image.src)}`);
         }
       }
       if (reasons.length > 0) later(() => tracker.recheck());
@@ -366,6 +607,185 @@ var __spulIdle = (() => {
       }
     });
   }
+  var RUN_FRAMES = 2;
+  var AWAIT_FRAMES = 30;
+  var IMPORT = "import ";
+  function trackCode(win, tracker, later, load) {
+    const doc = win.document;
+    const asked = /* @__PURE__ */ new Set();
+    const again = /* @__PURE__ */ new Set();
+    const named = /* @__PURE__ */ new Set();
+    let inline = false;
+    const ran = /* @__PURE__ */ new WeakSet();
+    const bare = (url) => typeof url === "string" ? url.split("#", 1)[0] : void 0;
+    const elements = (names, url) => {
+      const all = doc?.querySelectorAll?.(names) ?? [];
+      return Array.from(all).filter((e) => bare(e.src ?? e.href) === url);
+    };
+    const isNaming = (e) => e.localName === "script" || e.localName === "link";
+    const name = (element) => {
+      const url = bare(element.src ?? element.href);
+      if (url) named.add(url);
+    };
+    const isOver = (code) => {
+      if (asked.delete(code)) code.end();
+      if (asked.size === 0) inline = false;
+    };
+    const isMapped = (url) => Array.from(doc?.querySelectorAll?.("script[type=importmap]") ?? []).some((map) => {
+      try {
+        const { imports, scopes } = JSON.parse(map.textContent ?? "");
+        const maps = [imports, ...Object.values(scopes ?? {})];
+        const names = maps.flatMap((names2) => Object.keys(names2 ?? {}));
+        return names.some((name2) => {
+          if (!/^(\.{0,2}\/|[a-z][a-z\d+.-]*:)/i.test(name2)) return false;
+          const from = new URL(name2, doc?.baseURI).href;
+          return from === url || from.endsWith("/") && url.startsWith(from);
+        });
+      } catch {
+        return false;
+      }
+    });
+    const after = (frames, then) => {
+      if (frames === 0) then();
+      else later(() => after(frames - 1, then));
+    };
+    const other = (reason) => !reason.startsWith(IMPORT) && reason !== HYDRATION;
+    const letGo = (code, frames) => {
+      let quiet = 0;
+      const look = () => {
+        if (!asked.has(code)) return;
+        const coming = [...asked].some((one) => !one.there);
+        quiet = coming || tracker.pending(other) ? 0 : quiet + 1;
+        if (quiet >= frames) isOver(code);
+        else later(look);
+      };
+      later(look);
+    };
+    const finish = (code) => {
+      if (code.finishing) return;
+      code.finishing = true;
+      const { url } = code;
+      const file = bare(url);
+      if (elements("script", file).some((script) => !ran.has(script))) {
+        letGo(code, AWAIT_FRAMES);
+        return;
+      }
+      elements("script, link", file).forEach(name);
+      const mayRun = code.called && !named.has(file) && !isMapped(url);
+      if (!mayRun || code.broken || again.has(url)) {
+        letGo(code, RUN_FRAMES);
+        return;
+      }
+      again.add(url);
+      const over = () => isOver(code);
+      load(url).then(over, over);
+      letGo(code, AWAIT_FRAMES);
+    };
+    let settling = false;
+    const settle = () => {
+      if (settling) return;
+      settling = true;
+      after(RUN_FRAMES, () => {
+        settling = false;
+        const all = [...asked];
+        if (all.some((code) => !code.there)) return;
+        for (const code of all) finish(code);
+      });
+    };
+    const heard = (e) => {
+      const script = e?.target;
+      if (!script || !isNaming(script)) return;
+      name(script);
+      if (script.localName !== "script") return;
+      ran.add(script);
+      for (const code of asked) if (code.there && bare(code.url) === bare(script.src)) isOver(code);
+    };
+    doc?.addEventListener?.("load", heard, { capture: true });
+    doc?.addEventListener?.("error", heard, { capture: true });
+    if (doc && win.MutationObserver) {
+      const observer = new win.MutationObserver((changes) => {
+        for (const { addedNodes } of changes) {
+          for (const node of Array.from(addedNodes)) {
+            if (!isNaming(node)) continue;
+            name(node);
+            if (node.type === "module" && !node.src && doc.readyState !== "loading") inline = true;
+          }
+        }
+      });
+      observer.observe(doc, { childList: true, subtree: true });
+    }
+    return {
+      started(url, called) {
+        called &&= !(inline && isGecko(win));
+        const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
+        asked.add({ url, called, there: false, broken: false, finishing: false, end });
+        tracker.flush();
+      },
+      ended(url, loaded) {
+        const code = [...asked].find((one) => !one.there && one.url === url);
+        if (!code) return;
+        if (!loaded) for (const other2 of asked) other2.broken = true;
+        code.there = true;
+        const element = elements("script", bare(url));
+        if (element.length > 0 && element.every((script) => ran.has(script))) isOver(code);
+        settle();
+      }
+    };
+  }
+  var REPORT_CHECKS = 3;
+  var FRAME_LOAD_MS = 2e3;
+  var LOADING = /* @__PURE__ */ new Set([LOAD, "navigation"]);
+  var BRINGS_A_FRAME = /^(https?|blob|data|about|javascript):/i;
+  function onFrameLoad(win, loaded) {
+    win.document?.addEventListener?.(
+      "load",
+      (e) => {
+        const frame = e?.target?.contentWindow;
+        if (frame) loaded(frame);
+      },
+      { capture: true }
+    );
+  }
+  function trackAddedFrames(win, tracker, later, setTimeout, gaveUp) {
+    const seen2 = /* @__PURE__ */ new WeakSet();
+    const started = /* @__PURE__ */ new WeakSet();
+    const doc = win.document;
+    const added = () => Array.from(doc?.getElementsByTagName?.("iframe") ?? []);
+    const start = (frame) => {
+      started.add(frame);
+      tracker.recheck();
+    };
+    const loaded = (frame) => tracker.after(REPORT_CHECKS, () => start(frame));
+    if (doc?.readyState === "complete") {
+      for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
+    }
+    tracker.addCheck(() => {
+      const reasons = [];
+      for (const iframe of added()) {
+        const { contentWindow: frame, loading, src } = iframe;
+        if (!frame || started.has(frame) || loading === "lazy") continue;
+        if (src && !BRINGS_A_FRAME.test(src)) continue;
+        if (!seen2.has(frame)) {
+          seen2.add(frame);
+          setTimeout(() => {
+            if (started.has(frame)) return;
+            gaveUp(frame);
+            start(frame);
+          }, FRAME_LOAD_MS);
+          iframe.addEventListener?.("load", () => loaded(frame));
+        }
+        reasons.push(`iframe ${shortened(src || "about:blank")}`);
+      }
+      if (reasons.length > 0) later(() => tracker.recheck());
+      return reasons;
+    });
+    onFrameLoad(win, loaded);
+    tracker.onStaying((url) => {
+      for (const { contentWindow, src } of added()) {
+        if (contentWindow && src === url) start(contentWindow);
+      }
+    });
+  }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
   var MOVING_MS = 1e3;
@@ -386,8 +806,33 @@ var __spulIdle = (() => {
     if (!Array.isArray(reasons) || !reasons.every((r) => typeof r === "string")) return void 0;
     return { reasons, due: typeof due === "number" ? due : void 0 };
   }
+  function frameSays(data) {
+    if (typeof data !== "object" || data === null) return void 0;
+    const said = data["spulSays"];
+    if (said?.type === "log" && typeof said.text === "string") {
+      return { type: "log", level: "warn", text: said.text };
+    }
+    return said?.type === "hydration.unknown" && typeof said.framework === "string" ? { type: said.type, framework: said.framework, detail: String(said.detail) } : void 0;
+  }
+  function hearFrames(win, tracker) {
+    win.addEventListener(
+      "message",
+      (e) => {
+        const event = e;
+        const said = frameSays(event?.data);
+        if (!said) return;
+        event?.stopImmediatePropagation?.();
+        tracker.say(said);
+      },
+      { capture: true }
+    );
+  }
   function frameSender(top) {
     return (m) => {
+      if (m.type !== "busy" && m.type !== "idle") {
+        top.postMessage({ spulSays: m }, "*");
+        return;
+      }
       const mark = m.type === "busy" && m.reasons.length === 1 && m.reasons[0] === INPUT;
       const soon = m.soon_due_ms === void 0 ? {} : { soon_due_ms: m.soon_due_ms };
       top.postMessage(
@@ -396,8 +841,20 @@ var __spulIdle = (() => {
       );
     };
   }
-  function trackFrames(win, tracker, later) {
+  function trackFrames(win, tracker, later, setTimeout) {
     const frames = /* @__PURE__ */ new Map();
+    const unloaded = /* @__PURE__ */ new WeakSet();
+    const note = (frame, state) => {
+      const reasons = unloaded.has(frame) ? state.reasons.filter((r) => !LOADING.has(r)) : state.reasons;
+      if (reasons.length > 0 || state.due !== void 0) frames.set(frame, { ...state, reasons });
+      else frames.delete(frame);
+    };
+    const drop = (frame) => {
+      unloaded.add(frame);
+      const state = frames.get(frame);
+      if (state) note(frame, state);
+      tracker.recheck();
+    };
     tracker.addCheck(() => {
       const reasons = [];
       for (const [frame, state] of frames) {
@@ -427,25 +884,29 @@ var __spulIdle = (() => {
         if (state === void 0) return;
         event?.stopImmediatePropagation?.();
         if (!fromFrame) return;
-        if (state.reasons.length > 0 || state.due !== void 0) frames.set(source, state);
-        else frames.delete(source);
-        tracker.recheck();
+        note(source, state);
+        if (state.reasons.includes("navigation")) {
+          setTimeout(() => {
+            if (frames.get(source)?.reasons === state.reasons) drop(source);
+          }, FRAME_LOAD_MS);
+        }
+        if (state.reasons.length > 0) tracker.flush();
+        else tracker.recheck();
       },
       { capture: true }
     );
-    win.addEventListener(
-      "load",
-      (e) => {
-        const frame = e?.target?.contentWindow;
-        const state = frame ? frames.get(frame) : void 0;
-        if (!frame || !state) return;
+    onFrameLoad(win, (frame) => {
+      unloaded.delete(frame);
+      const state = frames.get(frame);
+      if (!state) return;
+      tracker.after(REPORT_CHECKS, () => {
+        if (frames.get(frame) !== state) return;
         const left = state.reasons.includes("navigation") ? { reasons: [] } : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
-        if (left.reasons.length > 0 || left.due !== void 0) frames.set(frame, left);
-        else frames.delete(frame);
+        note(frame, left);
         tracker.recheck();
-      },
-      { capture: true }
-    );
+      });
+    });
+    return drop;
   }
   var HIDDEN_CHECK_MS = 50;
   function nextFrame(win, raf, setTimeout) {
@@ -465,7 +926,7 @@ var __spulIdle = (() => {
       setTimeout(look, HIDDEN_CHECK_MS);
     };
   }
-  function installIdle(target, tracker) {
+  function installIdle(target, tracker, load = (url) => import(url)) {
     const win = target;
     const isChild = win.top !== void 0 && win.top !== target;
     const clock = clockLink(target);
@@ -480,8 +941,18 @@ var __spulIdle = (() => {
     if (win.document?.readyState !== void 0) {
       const end = isChild ? tracker.begin(LOAD) : tracker.loading();
       const passing = !isChild && win.location?.href === "";
-      if (win.document.readyState !== "complete") win.addEventListener("load", end, { once: true });
-      else if (!passing) end();
+      const loaded = () => {
+        end();
+        if (isChild) tracker.report();
+      };
+      if (win.document.readyState !== "complete") {
+        win.addEventListener("load", loaded, { once: true });
+        if (isChild) {
+          win.document.addEventListener?.("readystatechange", () => {
+            if (win.document?.readyState === "complete") tracker.after(1, loaded);
+          });
+        }
+      } else if (!passing) end();
     }
     const fetch = win.fetch;
     if (fetch) {
@@ -544,7 +1015,20 @@ var __spulIdle = (() => {
         return running ? ["animation"] : [];
       });
     }
+    if (typeof target.document?.getElementById === "function") {
+      trackHydration(target, {
+        pending: (which) => tracker.pending(which),
+        addCheck: (check) => tracker.addCheck(check),
+        recheck: () => tracker.recheck(),
+        later,
+        warn: (text) => tracker.say({ type: "log", level: "warn", text }),
+        unknown: (framework, detail) => tracker.say({ type: "hydration.unknown", framework, detail })
+      });
+    }
+    if (!isChild) hearFrames(win, tracker);
+    const code = trackCode(win, tracker, later, load);
     installInputs(win, tracker, isChild, later, setTimeout);
+    return code;
   }
   function trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame) {
     const timers = /* @__PURE__ */ new Map();
@@ -699,8 +1183,11 @@ var __spulIdle = (() => {
       );
     }
     if (!isChild) {
-      trackFrames(win, tracker, later);
+      trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
       trackLeaving(win, tracker, setTimeout);
+    } else {
+      trackAddedFrames(win, tracker, later, setTimeout, () => {
+      });
     }
     const held = (press, releases, reason) => {
       let release;
@@ -753,7 +1240,9 @@ var __spulIdle = (() => {
     const watchWheel = () => {
       if (!wheel) return;
       const waits = wheel.boxes.length > 0 && !cancelled(wheel.event);
-      const moved = wheel.boxes.some(([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left);
+      const moved = wheel.boxes.some(
+        ([b, top, left]) => b.scrollTop !== top || b.scrollLeft !== left
+      );
       if (moved || ++wheel.frames >= (waits ? WHEEL_SCROLL_FRAMES : WHEEL_FRAMES)) {
         wheel.end();
         wheel = void 0;
@@ -764,7 +1253,11 @@ var __spulIdle = (() => {
     win.addEventListener(
       "wheel",
       (event) => {
-        const boxes = scrollableBy(win, event).map((b) => [b, b.scrollTop, b.scrollLeft]);
+        const boxes = scrollableBy(win, event).map((b) => [
+          b,
+          b.scrollTop,
+          b.scrollLeft
+        ]);
         if (wheel) {
           Object.assign(wheel, { frames: 0, event, boxes });
           return;
@@ -897,10 +1390,19 @@ var __spulIdle = (() => {
       setTimer(go, 50);
     };
     const tracker = new IdleTracker(inFrame ? frameSender(top) : send, version, afterFrame);
-    installIdle(target, tracker);
-    if (!inFrame) {
-      registerIdleHandlers(probeGlobal(target), tracker);
-    }
+    const code = installIdle(target, tracker);
+    const probe = probeGlobal(target);
+    probe.handlers["import.started"] = (command) => {
+      const { url, called } = command;
+      code.started(url, called);
+      return null;
+    };
+    probe.handlers["import.ended"] = (command) => {
+      const { url, loaded } = command;
+      code.ended(url, loaded);
+      return null;
+    };
+    registerIdleHandlers(probe, tracker);
     return tracker;
   }
   function registerIdleHandlers(probe, tracker) {

@@ -15,13 +15,14 @@
 // it is released, so the click or keyup handlers run before idle.
 //
 // Only the top-level document reports: frames share the channel and their
-// messages could not be told apart. A frame's probe tracks its own work the
+// messages could not be told apart. A frame that was just added is pending,
+// as "iframe <url>", until it has loaded, the daemon says that no page is
+// coming for it, or FRAME_LOAD_MS have passed. A frame's probe tracks its own work the
 // same way but posts to the top window instead: each committing input, which
 // the top marks, and each change in what the frame has pending, which the
-// top reports as its own, as "frame <reason>". Three gaps remain: work the
+// top reports as its own, as "frame <reason>". Two gaps remain: work the
 // top starts in a frame by posting to it is not waited for (the top can go
-// idle before the frame's report arrives), nor is a frame the page has just
-// added, so whether its soon timers run is up to the browser, and any frame can post an input
+// idle before the frame's report arrives), and any frame can post an input
 // mark it never follows with a report, which holds the page busy until the
 // daemon's ceiling. Frames are matched to their iframe elements only in the
 // top document: a frame inside a frame, or inside a shadow root, that shows
@@ -90,6 +91,7 @@ export class IdleTracker {
   #scheduled = false;
   /** Where the page has set off for, and what ends each wait. */
   readonly #leaving = new Set<{ url: string; end: () => void }>();
+  readonly #stayed: Array<(url: string) => void> = [];
   /** What was last reported: "idle", the busy reasons, or nothing yet. */
   #last: string | undefined = "idle";
 
@@ -168,8 +170,14 @@ export class IdleTracker {
     };
   }
 
+  /** Calls `then` with each URL that turns out to bring no page. */
+  onStaying(then: (url: string) => void): void {
+    this.#stayed.push(then);
+  }
+
   /** Ends the wait for `url`, or for every URL. */
   staying(url?: string): void {
+    if (url !== undefined) this.#stayed.forEach((then) => then(url));
     for (const leaving of this.#leaving) {
       if (url !== undefined && leaving.url !== url) continue;
       leaving.end();
@@ -197,9 +205,21 @@ export class IdleTracker {
     this.#soon.push(due);
   }
 
+  /** Runs `then` once a re-check could have followed another so many times. */
+  after(checks: number, then: () => void): void {
+    if (checks === 0) then();
+    else this.#defer(() => this.after(checks - 1, then));
+  }
+
   /** Re-checks soon, for sources that cannot say when they change. */
   recheck(): void {
     this.#schedule();
+  }
+
+  /** Reports the current state now, even if unchanged. */
+  report(): void {
+    this.#last = undefined;
+    this.#evaluate();
   }
 
   /** Checks now instead of later, for when there will be no later. */
@@ -272,6 +292,7 @@ interface IdleWindow {
     hidden?: boolean;
     querySelectorAll?: (selector: string) => ArrayLike<{ src?: unknown; href?: unknown }>;
     readyState?: string;
+    getElementsByTagName?: (name: "iframe") => ArrayLike<AddedFrame>;
     images?: ArrayLike<{ complete: boolean; src: string; currentSrc?: string; loading?: string }>;
     addEventListener?: (type: string, cb: (e?: unknown) => void, options?: unknown) => void;
     baseURI?: string;
@@ -280,6 +301,14 @@ interface IdleWindow {
       effect: { getComputedTiming?: () => { iterations?: number | null } } | null;
     }>;
   };
+}
+
+/** An iframe element. */
+interface AddedFrame {
+  contentWindow?: object | null;
+  src: string;
+  loading?: string;
+  addEventListener?: (type: "load", cb: () => void) => void;
 }
 
 /** The methods of a prototype that move in the history. */
@@ -327,8 +356,12 @@ interface NavigateLike {
   signal: { addEventListener: (type: string, cb: () => void) => void };
 }
 
-/** How much of an image's URL its busy reason keeps (a `data:` URL can be huge). */
-const IMAGE_REASON_URL = 120;
+/** How much of a URL a busy reason keeps (a `data:` URL can be huge). */
+const REASON_URL = 120;
+
+function shortened(url: string): string {
+  return url.length > REASON_URL ? `${url.slice(0, REASON_URL)}…` : url;
+}
 
 /**
  * An image in the document that is still loading keeps the page busy, so
@@ -348,10 +381,7 @@ function trackImages(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
     for (let i = 0; i < images.length; i++) {
       const image = images[i]!;
       if (!image.complete && image.loading !== "lazy") {
-        const url = image.currentSrc || image.src;
-        reasons.push(
-          `image ${url.length > IMAGE_REASON_URL ? `${url.slice(0, IMAGE_REASON_URL)}…` : url}`,
-        );
+        reasons.push(`image ${shortened(image.currentSrc || image.src)}`);
       }
     }
     if (reasons.length > 0) later(() => tracker.recheck());
@@ -724,6 +754,104 @@ function trackCode(
   };
 }
 
+/**
+ * How many checks after a frame's load event its report on the loaded page
+ * has arrived. The frame says how it stands as it loads, and looks again
+ * after a drawn frame, as a page does: nothing orders its tasks and those of
+ * the page it is in. A frame with no probe never reports, so there is no
+ * answer to wait for.
+ */
+const REPORT_CHECKS = 3;
+
+/**
+ * How long a frame that was just added has to load. Nothing says that some
+ * never will: one that `window.stop` stopped, say, or whose page set off
+ * for a download before it had loaded. What a page that is slower to come
+ * does is not waited for.
+ */
+export const FRAME_LOAD_MS = 2000;
+
+/** What a frame reports that may never end if it does not load. */
+const LOADING: ReadonlySet<string> = new Set([LOAD, "navigation"]);
+
+/** The URLs a frame loads a page from. The rest go to other programs. */
+const BRINGS_A_FRAME = /^(https?|blob|data|about|javascript):/i;
+
+/** Calls `loaded` with a frame's window once its iframe element has loaded. */
+function onFrameLoad(win: IdleWindow, loaded: (frame: IdleWindow) => void): void {
+  // Load events do not bubble, but they pass the document while capturing.
+  // They never reach the window, whose own load event is another.
+  win.document?.addEventListener?.(
+    "load",
+    (e?: unknown) => {
+      const frame = (e as { target?: { contentWindow?: unknown } } | undefined)?.target
+        ?.contentWindow as IdleWindow | null | undefined;
+      if (frame) loaded(frame);
+    },
+    { capture: true },
+  );
+}
+
+/**
+ * Keeps the page busy from when an iframe is added until its load event, or
+ * until the daemon says that no page is coming for it, or for FRAME_LOAD_MS.
+ * That it reports does not end the wait: Firefox shows a blank page in it
+ * first, whose probe has nothing to wait for. A lazy one may never load. An
+ * iframe put back after it was removed has a new window, and so is a new
+ * frame.
+ */
+function trackAddedFrames(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  later: (cb: () => void) => void,
+  setTimeout: (cb: () => void, ms: number) => unknown,
+  gaveUp: (frame: object) => void,
+): void {
+  /** Those waited for so far, and those no longer. */
+  const seen = new WeakSet<object>();
+  const started = new WeakSet<object>();
+  const doc = win.document;
+  const added = () => Array.from(doc?.getElementsByTagName?.("iframe") ?? []);
+  const start = (frame: object) => {
+    started.add(frame);
+    tracker.recheck();
+  };
+  const loaded = (frame: object) => tracker.after(REPORT_CHECKS, () => start(frame));
+  // The load events of those in a page that has loaded are past.
+  if (doc?.readyState === "complete") {
+    for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
+  }
+  tracker.addCheck(() => {
+    const reasons: string[] = [];
+    for (const iframe of added()) {
+      const { contentWindow: frame, loading, src } = iframe;
+      if (!frame || started.has(frame) || loading === "lazy") continue;
+      if (src && !BRINGS_A_FRAME.test(src)) continue;
+      if (!seen.has(frame)) {
+        seen.add(frame);
+        setTimeout(() => {
+          if (started.has(frame)) return;
+          gaveUp(frame);
+          start(frame);
+        }, FRAME_LOAD_MS);
+        // The document's own listener goes when the page writes it anew.
+        iframe.addEventListener?.("load", () => loaded(frame));
+      }
+      reasons.push(`iframe ${shortened(src || "about:blank")}`);
+    }
+    // Nothing is heard of one that is removed: look again next frame.
+    if (reasons.length > 0) later(() => tracker.recheck());
+    return reasons;
+  });
+  onFrameLoad(win, loaded);
+  // A download, say, or an answer with nothing in it.
+  tracker.onStaying((url) => {
+    for (const { contentWindow, src } of added()) {
+      if (contentWindow && src === url) start(contentWindow);
+    }
+  });
+}
+
 /** Inputs that commit something, as opposed to a bare pointer move. */
 const COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
 
@@ -850,13 +978,32 @@ export function frameSender(top: TopWindow): (m: IdleMessage) => void {
  * with "input" from its input mark until it reports what that input
  * started, so the top cannot go idle in between. A removed frame's window
  * is closed and is forgotten. When an iframe element has loaded, its
- * frame's "load" and "navigation" end: a frame that may not run scripts
+ * frame's "load" and "navigation" end, as they do for one the returned
+ * function gives up on: a frame that may not run scripts
  * (sandbox without allow-scripts), or that shows a page the probe never
  * reaches (an error page, a PDF), says nothing more. `later` must not be
  * tracked work, or looking again would itself be pending.
  */
-function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => void) => void): void {
+function trackFrames(
+  win: IdleWindow,
+  tracker: IdleTracker,
+  later: (cb: () => void) => void,
+  setTimeout: (cb: () => void, ms: number) => unknown,
+): (frame: object) => void {
   const frames = new Map<IdleWindow, FrameState>();
+  /** Those whose load is not waited for, as it may never end. */
+  const unloaded = new WeakSet<object>();
+  const note = (frame: IdleWindow, state: FrameState) => {
+    const reasons = unloaded.has(frame) ? state.reasons.filter((r) => !LOADING.has(r)) : state.reasons;
+    if (reasons.length > 0 || state.due !== undefined) frames.set(frame, { ...state, reasons });
+    else frames.delete(frame);
+  };
+  const drop = (frame: object) => {
+    unloaded.add(frame);
+    const state = frames.get(frame as IdleWindow);
+    if (state) note(frame as IdleWindow, state);
+    tracker.recheck();
+  };
   tracker.addCheck(() => {
     const reasons: string[] = [];
     for (const [frame, state] of frames) {
@@ -889,37 +1036,37 @@ function trackFrames(win: IdleWindow, tracker: IdleTracker, later: (cb: () => vo
       if (state === undefined) return;
       event?.stopImmediatePropagation?.();
       if (!fromFrame) return;
-      if (state.reasons.length === 0) {
-        if (state.due === undefined) frames.delete(source);
-        else frames.set(source, state);
-        tracker.recheck();
-        return;
+      note(source, state);
+      // A page leaves once the next one is there, which soon speaks up if
+      // it has a probe and is not stopped.
+      if (state.reasons.includes("navigation")) {
+        setTimeout(() => {
+          if (frames.get(source)?.reasons === state.reasons) drop(source);
+        }, FRAME_LOAD_MS);
       }
       // Said at once: the daemon may have told the frame of its work, and
       // now asks this page what is left.
-      frames.set(source, state);
-      tracker.flush();
+      if (state.reasons.length > 0) tracker.flush();
+      else tracker.recheck();
     },
     { capture: true },
   );
-  // Load events do not bubble, but they pass the window while capturing.
-  win.addEventListener(
-    "load",
-    (e?: unknown) => {
-      const frame = (e as { target?: { contentWindow?: unknown } } | undefined)?.target
-        ?.contentWindow as IdleWindow | null | undefined;
-      const state = frame ? frames.get(frame) : undefined;
-      if (!frame || !state) return;
+  onFrameLoad(win, (frame) => {
+    unloaded.delete(frame);
+    const state = frames.get(frame);
+    if (!state) return;
+    tracker.after(REPORT_CHECKS, () => {
+      // It has said since how it stands.
+      if (frames.get(frame) !== state) return;
       // After "navigation", everything pending was the old page's.
       const left: FrameState = state.reasons.includes("navigation")
         ? { reasons: [] }
         : { ...state, reasons: state.reasons.filter((r) => r !== LOAD) };
-      if (left.reasons.length > 0 || left.due !== undefined) frames.set(frame, left);
-      else frames.delete(frame);
+      note(frame, left);
       tracker.recheck();
-    },
-    { capture: true },
-  );
+    });
+  });
+  return drop;
 }
 
 /** How often a page waiting for a frame looks whether it was hidden. */
@@ -990,8 +1137,22 @@ export function installIdle(
     // daemon waits for is still to come, and only a hidden one is quick
     // enough to say it is idle before it goes.
     const passing = !isChild && win.location?.href === "";
-    if (win.document.readyState !== "complete") win.addEventListener("load", end, { once: true });
-    else if (!passing) end();
+    const loaded = () => {
+      end();
+      // Said at once, as the page this frame is in soon stops waiting for it,
+      // and even if there is nothing: the frame's last page may have said
+      // that it was leaving.
+      if (isChild) tracker.report();
+    };
+    if (win.document.readyState !== "complete") {
+      win.addEventListener("load", loaded, { once: true });
+      // A page that was stopped is complete, but no load event follows.
+      if (isChild) {
+        win.document.addEventListener?.("readystatechange", () => {
+          if (win.document?.readyState === "complete") tracker.after(1, loaded);
+        });
+      }
+    } else if (!passing) end();
   }
 
   const fetch = win.fetch;
@@ -1301,8 +1462,11 @@ function installInputs(
   }
   // Frames post their inputs and their work here, to be counted as ours.
   if (!isChild) {
-    trackFrames(win, tracker, later);
+    trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
     trackLeaving(win, tracker, setTimeout);
+  } else {
+    // What those within it report goes to the top.
+    trackAddedFrames(win, tracker, later, setTimeout, () => {});
   }
   // A pressed button or key is pending until released, so idle cannot
   // fall between pointerdown and the click, or keydown and keyup.
@@ -1631,7 +1795,7 @@ export function startIdle(
     code.ended(url, loaded);
     return null;
   };
-  if (!inFrame) registerIdleHandlers(probe, tracker);
+  registerIdleHandlers(probe, tracker);
   return tracker;
 }
 
@@ -1641,8 +1805,8 @@ export type ProbeHandlers = ProbeGlobal;
 /**
  * Adds the idle probe's commands to the shared probe object: `mark` marks
  * an input the page may not have seen as one, such as a hover, and
- * `navigation.ended` says that no page is coming from a URL. Both reply
- * null.
+ * `navigation.ended` says that no page is coming from a URL, for the page or
+ * for a frame in it. Both reply null.
  */
 export function registerIdleHandlers(probe: ProbeHandlers, tracker: IdleTracker): void {
   probe.handlers["mark"] = () => {
