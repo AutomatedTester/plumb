@@ -561,7 +561,6 @@ fn a_workspace_is_installed_once_at_its_root() {
         ("b/package.json", &NEEDS.replace("app", "b")),
     ]);
     let managers = managers();
-    // npm runs a package's script from the root, which has none here.
     build(t.path(), managers.path());
     let asked = asked(managers.path());
     let installs = asked.iter().filter(|a| a.ends_with(": npm ci"));
@@ -708,4 +707,37 @@ fn two_that_need_the_same_packages_install_them_once() {
     let asked = asked(managers.path());
     let installs = asked.iter().filter(|a| a.ends_with(": npm ci"));
     assert_eq!(installs.count(), 1, "{asked:?}");
+}
+
+#[test]
+fn a_package_with_another_inside_it_runs_its_own_script_alone() {
+    // With the real npm, to which a directory is every package in it.
+    let t = repo(&[
+        (
+            "package.json",
+            r#"{"private":true,"workspaces":["shop","shop/skills","bare"]}"#,
+        ),
+        (
+            "shop/package.json",
+            r#"{"name":"shop","version":"1.0.0","scripts":{"build":"node -e \"\""}}"#,
+        ),
+        (
+            "shop/skills/package.json",
+            r#"{"name":"skills","version":"1.0.0"}"#,
+        ),
+        (
+            "bare/package.json",
+            r#"{"scripts":{"build":"node -e \"\""}}"#,
+        ),
+    ]);
+    let params = BuildRunParams {
+        targets: Some(vec!["npm:shop".into(), "npm:bare".into()]),
+        max_bytes: None,
+    };
+    let driver = Driver::new(t.path()).with_adapter(Npm::new(t.path()));
+    let items = driver.build(&params).unwrap().items;
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item.outcome, ItemOutcome::Pass, "{item:?}");
+    }
 }
