@@ -669,6 +669,12 @@ mod tests {
             dir: "gone".into(),
         };
         assert_eq!(gate.decide("GET", "http://b.test/x"), Err(missing));
+        // Two that both have the file are the author's to tell apart, and no
+        // service answers in their place.
+        let twin = json!({"dir": "app"});
+        gate.add_fixture("twin".into(), serving(twin, "http://a.test/*"));
+        assert!(gate.decide("GET", "http://a.test/").is_err());
+        assert!(gate.serves_file("GET", "http://a.test/", false));
         assert!(gate.serves_file("GET", "http://b.test/x", false));
     }
 }

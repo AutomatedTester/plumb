@@ -142,6 +142,11 @@ async fn a_built_app_answers_only_for_the_files_it_has() {
     let chunk = "import('/assets/orders-2b.js').then((m) => m.name)";
     assert_eq!(shop.eval(chunk).await, "Orders");
 
+    // As a static host answers it: how long the file is, and none of it.
+    let head = "fetch('/assets/orders-2b.js', {method: 'HEAD'}).then(async (r) => \
+                `${r.headers.get('content-length')} ${(await r.text()).length}`)";
+    assert_eq!(shop.eval(head).await, "29 0");
+
     // Its API is the tape's to answer.
     let api = "fetch('/api/products').then((r) => r.text())";
     assert_eq!(shop.eval(api).await, "four products");

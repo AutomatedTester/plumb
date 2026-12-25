@@ -594,6 +594,29 @@ mod tests {
         assert_eq!(used_by(&w, "npm:x"), ["world:fixture:site", "world:table"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn what_a_link_in_a_fixture_directory_leads_to_is_hashed_once() {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "site/index.html", "x");
+        write(t.path(), "shared/logo.svg", "x");
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(t.path().join(to), t.path().join(at)).unwrap();
+        };
+        link("shared", "site/shared");
+        link("site", "shared/back");
+        let w = world(
+            r#"[world.fixtures.site]
+               match = { url = "http://x/*" }
+               response = { dir = "site" }"#,
+        );
+        let found = targets(t.path(), &w, &known(&[])).unwrap();
+        assert_eq!(
+            rel(t.path(), &found[0]),
+            ["site/index.html", "site/shared/logo.svg"]
+        );
+    }
+
     #[test]
     fn a_fixture_directory_a_package_builds_depends_on_that_package() {
         let t = tempfile::tempdir().unwrap();
