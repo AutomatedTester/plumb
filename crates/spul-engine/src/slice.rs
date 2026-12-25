@@ -58,8 +58,8 @@ use spul_timeline::{RunOptions, Store, TimelineWriter};
 use spul_world::{
     gate::Mode,
     services::{
-        Answer, Failure, Observer, OpenCall, Options, Outgoing, SendError, Service, ServiceGate,
-        Step, BROWSER, EDGE,
+        Answer, Failure, Held, Observer, OpenCall, Options, Outgoing, SendError, Service,
+        ServiceGate, Step, BROWSER, EDGE,
     },
 };
 use tokio::{
@@ -438,7 +438,7 @@ impl Observer for Steps {
             return;
         };
         // One that does not settle fails the call that waits for it.
-        let _ = tokio::time::timeout(TURN_CEILING, live.settle_for(true)).await;
+        let _ = tokio::time::timeout(TURN_CEILING, live.settle_for(Next::Request)).await;
     }
 
     /// The answer can come before the probe says the request is answered,
@@ -480,6 +480,16 @@ pub(crate) enum Standing {
     Waiting,
     /// Work Spul waits for, named.
     Busy(Vec<String>),
+}
+
+/// What the caller lets happen once the slice has settled.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Nothing,
+    /// A page's request that waits to go: see [`Live::under_way`].
+    Request,
+    /// The answers that faults hold and are due by this time.
+    Due(f64),
 }
 
 /// One running slice.
@@ -628,33 +638,34 @@ impl Live {
         }
     }
 
+    /// The calls whose answers a `reorder` holds.
+    fn reordered(&self) -> Vec<String> {
+        let calls = self.gate.open_calls().into_iter();
+        let held = calls.filter(|c| matches!(c.held, Some(Held::Turn(_))));
+        held.map(|c| c.request).collect()
+    }
+
     /// When the next timer in a service, or answer a fault holds, is due.
     pub(crate) fn next_due(&self) -> Option<f64> {
         let timers = self.hub.next_due(&self.session).into_iter();
         timers.chain(self.gate.next_due()).reduce(f64::min)
     }
 
-    /// Whether a fault holds an answer that is due by now.
-    fn answer_due(&self) -> bool {
-        match (&self.clock, self.gate.next_due()) {
-            (Some(clock), Some(due)) => due <= clock.now(),
-            _ => false,
-        }
-    }
-
     /// Waits until the slice is idle, or waits for nothing but the clock.
     /// Each answer a `reorder` holds goes out on the way, one at a time,
-    /// whenever the rest has settled, and for longer if a `reorder` holds
-    /// fewer than its window. Where more are sure to come, it holds them.
+    /// whenever the rest has settled.
     pub(crate) async fn settle(&self) -> EngineResult<()> {
-        self.settle_for(false).await
+        self.settle_for(Next::Nothing).await
     }
 
-    /// `turn` is for a page's request that waits to go: see
-    /// [`Live::under_way`].
-    async fn settle_for(&self, turn: bool) -> EngineResult<()> {
+    /// The same, before the caller lets `next` happen. That may lead to the
+    /// calls a `reorder` lacks, so one short of its window keeps its answers.
+    async fn settle_for(&self, next: Next) -> EngineResult<()> {
+        let turn = next == Next::Request;
         let deadline = tokio::time::Instant::now() + self.settle_within;
         let (mut work, mut calls) = (self.hub.changes(), self.gate.changes());
+        // The answers a `reorder` short of its window holds, and since when.
+        let mut lone = (Vec::new(), tokio::time::Instant::now());
         loop {
             // Seen from here on: any later change wakes the waits below.
             let seen = (*work.borrow_and_update(), *calls.borrow_and_update());
@@ -683,14 +694,25 @@ impl Live {
             let asked = tokio::time::timeout_at(deadline, self.hub.now(&self.session)).await;
             let states =
                 asked.map_err(|_| internal("the services' probes stopped answering"))??;
-            // What goes on next may lead to the calls it lacks: the request
-            // whose turn it is, or an answer due now.
             let short = self.gate.reorder_short();
-            let more = short && (turn || self.answer_due());
+            let more = short
+                && match next {
+                    Next::Nothing => false,
+                    Next::Request => true,
+                    Next::Due(now) => self.gate.next_due().is_some_and(|due| due <= now),
+                };
+            let held = if short { self.reordered() } else { Vec::new() };
+            if held != lone.0 {
+                lone = (held, tokio::time::Instant::now());
+            }
             let still = match standing {
                 Standing::Waiting if was_still => Duration::ZERO,
                 Standing::Waiting if !self.timers_set(&states, turn) => STILL_UNSURE,
-                Standing::Waiting if short && !more => STILL_SHORT,
+                // Counted from when it last held another, as a poll may
+                // change something more often than this.
+                Standing::Waiting if short && !more => {
+                    STILL_SHORT.saturating_sub(lone.1.elapsed()).max(STILL)
+                }
                 Standing::Waiting => STILL,
                 _ => Duration::ZERO,
             };
@@ -758,11 +780,11 @@ impl Live {
         if fired > 0 {
             *self.still_at.lock().expect("still lock") = None;
         }
-        self.settle().await?;
+        self.settle_for(Next::Due(stop)).await?;
         // Then each answer due by now, once what came before it settled.
         while self.gate.release_due(stop) {
             fired += 1;
-            self.settle().await?;
+            self.settle_for(Next::Due(stop)).await?;
         }
         Ok(fired)
     }
