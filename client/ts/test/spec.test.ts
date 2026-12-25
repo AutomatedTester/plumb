@@ -81,6 +81,7 @@ test("the probe types describe schema-valid messages, commands and replies", () 
     { type: "busy", reasons: ["fetch /api"] },
     { type: "log", level: "warn", text: "slow" },
     { type: "version", version: 4 },
+    { type: "hydration.unknown", framework: "astro" },
     { type: "tree.diff", diff: { from_version: 3, to_version: 4, ops: [{ op: "remove", id: "n2" }] } },
   ];
   for (const m of messages) assert.ok(validate("protocol", "ProbeMessage", m), JSON.stringify(m));

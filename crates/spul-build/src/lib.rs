@@ -28,6 +28,7 @@ mod lead;
 pub mod npm;
 pub mod python;
 pub mod rerun;
+pub mod ruby;
 pub mod services;
 pub mod timing;
 pub mod world;
