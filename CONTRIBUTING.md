@@ -51,7 +51,9 @@ the way Python projects are built, with no `package.json`: a virtual
 environment at `.venv` in the project (`SPUL_PYTHON` picks the interpreter
 that creates it), `pip install -e '.[test]'` (only the requirements, for a
 project with no `[build-system]`), and its tests run with pytest, which is
-installed there when the project does not require it. A Ruby project is any
+installed there when the project does not require it. A Django project, with
+`manage.py` beside its `pyproject.toml`, that does not require pytest runs
+`manage.py test` instead, with its own test runner. A Ruby project is any
 directory with a `Gemfile`: `bundle install` builds it (`SPUL_RUBY` picks the
 interpreter), and its Minitest tests and RSpec examples run with its own
 command, such as `bin/rails test:all`, `rake test` or `rspec`. `spul test`
