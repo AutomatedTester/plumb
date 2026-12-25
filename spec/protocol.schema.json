@@ -814,7 +814,7 @@
       "additionalProperties": false
     },
     "EventMatcher": {
-      "description": "Which events a history assertion counts: those on stream that match every field given. locator matches an action's element; method and url a network request, matched exactly; method and path a service request, where * in path matches any run of characters. process matches the event's origin (timeline Process), such as service:pricing. kind and phase match a service event's ServiceBody, job a job's kind and database a query's database. The span stream cannot be matched (spans are sampled detail): it fails with invalid_params. A daemon that cannot yet match a field it was given fails with not_implemented rather than ignore it.",
+      "description": "Which events a history assertion counts: those on stream that match every field given. locator matches an action's element; method and url a network request, matched exactly. A network request counts once, however many steps the stream has of it (request, response, error), at the first of them; each hop of a redirect is a request of its own. method and path a service request, where * in path matches any run of characters. process matches the event's origin (timeline Process), such as service:pricing. kind and phase match a service event's ServiceBody, job a job's kind and database a query's database. The span stream cannot be matched (spans are sampled detail): it fails with invalid_params. A daemon that cannot yet match a field it was given fails with not_implemented rather than ignore it.",
       "type": "object",
       "required": ["stream"],
       "properties": {
