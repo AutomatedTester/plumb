@@ -238,6 +238,25 @@ async fn a_hidden_hop_to_a_pass_through_host_is_no_escape() {
     assert_eq!(within(gate.stop()).await.tool_errors, [""; 0]);
 }
 
+/// While recording, the gate would have sent the hop to the network too, and
+/// a request that fails there is not for the tape.
+#[tokio::test]
+async fn a_hidden_hop_that_fails_while_recording_is_no_escape() {
+    let mut browser = Scripted::new().await;
+    let options = Options {
+        mode: Mode::Record,
+        ..options(world("gated"))
+    };
+    let gate = Interceptor::start(browser.client.clone(), options);
+    let gate = within(gate).await.unwrap();
+    browser.asks("GET", "http://app.test/moved");
+    browser.redirected("GET", "http://gone.test/", "http://gone.test/");
+    browser.fails(1, "http://gone.test/", UNKNOWN_NAME);
+    browser.caught_up().await;
+    assert_eq!(gate.escaped(), [""; 0]);
+    assert_eq!(within(gate.stop()).await.tool_errors, [""; 0]);
+}
+
 /// In front of services, a hop to one of them goes to that service, also
 /// when the network is open.
 #[tokio::test]
