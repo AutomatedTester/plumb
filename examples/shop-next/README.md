@@ -19,8 +19,8 @@ pnpm worker              # beside it: sends the receipts
 
 In production it is `pnpm build`, `pnpm db:migrate`, then `pnpm start` and
 `pnpm worker` side by side, with `RESEND_API_KEY` set and `MAIL_TO` not. The
-build needs no database. Its cookies are then for HTTPS only, though Chrome
-and Firefox keep them for `http://localhost` too.
+build needs no database. Its cookies are for HTTPS only,
+unless `SITE_URL` says that people reach the shop over plain HTTP.
 
 ## How it is put together
 
