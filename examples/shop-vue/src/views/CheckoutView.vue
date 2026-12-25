@@ -156,7 +156,7 @@ function reload() {
         <p>{{ declined }}</p>
       </div>
       <LoadError v-else-if="failed" />
-      <button type="submit" class="button" :disabled="isPaying">
+      <button type="submit" class="button" :aria-disabled="isPaying">
         Pay {{ formatMoney(basket.cart.value.quote.total_cents) }}
       </button>
     </aside>

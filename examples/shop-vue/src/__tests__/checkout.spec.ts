@@ -93,6 +93,7 @@ it('says when a card has expired, and takes another', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'Your Visa ending 0005 expired in 11/2025. Choose another card.',
   )
+  expect(screen.getByRole('button', { name: 'Pay £14.40' })).toHaveFocus()
   await user.click(screen.getByRole('radio', { name: VISA }))
   await user.click(screen.getByRole('button', { name: 'Pay £14.40' }))
   expect(await screen.findByText('Paid £14.40 with Visa ending 4242.')).toBeVisible()

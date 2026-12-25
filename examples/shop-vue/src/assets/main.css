@@ -63,12 +63,13 @@ button,
   cursor: pointer;
 }
 
-button:hover:not(:disabled),
+button:hover:not(:disabled, [aria-disabled='true']),
 .button:hover {
   background: #2c5747;
 }
 
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   opacity: 0.5;
   cursor: default;
 }
