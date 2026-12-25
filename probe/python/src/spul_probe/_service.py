@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 
-from . import _clock, _db, _django_tasks, _http, _jobs, _procrastinate, _servers, _ws
+from . import _clock, _db, _django_tasks, _http, _jobs, _outside, _procrastinate, _servers, _ws
 
 PROBE_NAME = "spul-probe-python"
 PROBE_VERSION = "0.1.0"
@@ -116,6 +116,10 @@ class Probe:
         if detail is not None:
             message["detail"] = detail
         self.send(message)
+
+    def blocked(self, host, port):
+        """A connection to another machine that was refused."""
+        self.send({"type": "blocked", "host": host, "port": port})
 
     def record(self, body, t):
         origin = {"process": "service:%s" % self.service}
@@ -256,6 +260,10 @@ class _Delegate:
         if current is not None:
             current.record(body, t)
 
+    def blocked(self, host, port):
+        if current is not None:
+            current.blocked(host, port)
+
     def escaped(self, api, detail=None):
         if current is not None:
             current.escaped(api, detail)
@@ -273,6 +281,8 @@ def _install(probe):
         probe.clock = _clock.VirtualClock(probe.welcome["now_ms"], probe.welcome["seed"], _ClockHooks())
         _clock.install(probe.clock, lambda api, detail=None: current and current.escaped(api, detail))
     delegate = _Delegate()
+    # First, so that what it wraps is what the rest sees.
+    _outside.instrument(delegate, os.environ)
     _http.instrument_server(delegate)
     _http.instrument_client(delegate)
     _http.instrument_aiohttp(delegate)

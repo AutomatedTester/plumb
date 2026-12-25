@@ -53,6 +53,20 @@ probes"; `probe/conformance` checks it.
   an application's own loop that waits for `time.monotonic()` to pass a
   deadline does not, as nothing moves the clock but the daemon. If the
   daemon goes away, the clock is handed to real time.
+- **Other machines.** Where Spul's proxy answers for them (`HTTPS_PROXY`,
+  without `SPUL_OUTSIDE=open`), it is asked by clients that do not follow the
+  variables too: `http.client`, urllib3 and so requests, httpx, and aiohttp,
+  also with proxy settings of their own (httpx from 0.24). A client that uses
+  Python's `ssl` with certificates of its own, as Stripe's library does,
+  trusts the proxy's as well. Any other TCP
+  connection from Python code to another machine, such as mail by SMTP, fails
+  as one that nobody answers (`ConnectionRefusedError`), and is sent as
+  `blocked`, also on gevent and eventlet. So is looking up a name with a port
+  to connect to, before a name server is asked. A name looked up by itself is
+  asked for, and reported as `escaped`. This machine is left alone: loopback, its own addresses, and the
+  names its hosts file gives those. A connection that a C library makes
+  itself is not seen, as gRPC's, pycurl's, and libpq's to an address or from
+  psycopg 2, and nor is a UDP message.
 
 An application declares work the probe cannot see with `declare`:
 
@@ -120,7 +134,7 @@ pipelines the application opens, `stream` and `copy`, and psycopg 2.
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp, asyncpg, django-tasks-db, httpx, procrastinate, psycopg, and the web servers),
+(aiohttp, asyncpg, django-tasks-db, httpx, procrastinate, psycopg, requests, stripe, gevent, eventlet, and the web servers),
 which its tests use (those of `test_postgres.py` also need a Postgres server's programs,
 and a user other than root):
 
