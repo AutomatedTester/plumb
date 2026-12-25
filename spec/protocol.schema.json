@@ -162,7 +162,7 @@
       "additionalProperties": false
     },
     "Locator": {
-      "description": "Find an element by meaning: a role, a name and optionally the element it sits inside. A test handle is the escape hatch for elements with no perceivable identity.",
+      "description": "Find an element by meaning: a role, a name and optionally the element it sits inside. A test handle is the escape hatch for elements with no perceivable identity. When several elements match and exactly one of them is not hidden, it is that one; otherwise several matches are ambiguous.",
       "type": "object",
       "properties": {
         "role": { "type": "string", "minLength": 1 },
