@@ -97,6 +97,8 @@ class Shop:
         env = clean(PYTHONPATH=self.web.probe_path, NOTE_QUERIES="1")
         env.update(SPUL_PROBE_URL=self.daemon.url, SPUL_PROBE_TOKEN="t", SPUL_SERVICE="shop")
         args = ["manage.py", "db_worker", "--interval", "0.05", "--no-startup-delay"]
+        # With the web process's seed, it would draw the same ids for its tasks.
+        self.daemon.seed = 8
         self.worker = subprocess.Popen([sys.executable, *args], cwd=self.dir, env=env)
         await until(lambda: len(self.daemon.processes) == 2, "the worker to connect")
         return self
