@@ -357,3 +357,32 @@ fn starters_other_names_for_the_test_and_type_check_scripts_count() {
     assert_eq!(checks[0].name, "check: npm typecheck vue-app");
     assert_eq!(checks[0].outcome, ItemOutcome::Pass);
 }
+
+#[test]
+fn what_spul_keeps_in_the_package_at_the_root_is_not_its_output() {
+    let t = repo(&[
+        (
+            "package.json",
+            r#"{"name":"app","type":"module","scripts":{"build":"node build.js"}}"#,
+        ),
+        (
+            "build.js",
+            "import { mkdirSync, writeFileSync } from 'node:fs';\n\
+             mkdirSync('dist', { recursive: true });\nwriteFileSync('dist/app.js', '');\n",
+        ),
+    ]);
+    let managers = managers();
+    let build = || {
+        let params = BuildRunParams {
+            targets: None,
+            max_bytes: None,
+        };
+        let mut report = driver(t.path(), managers.path()).build(&params).unwrap();
+        report.items.remove(0).outcome
+    };
+    assert_eq!(build(), ItemOutcome::Pass);
+    // A run's timeline, as each run leaves one.
+    fs::create_dir_all(t.path().join("target/spul/timelines")).unwrap();
+    fs::write(t.path().join("target/spul/timelines/r-1.jsonl"), "").unwrap();
+    assert_eq!(build(), ItemOutcome::Skipped);
+}
