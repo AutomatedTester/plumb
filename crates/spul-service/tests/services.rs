@@ -193,9 +193,12 @@ fn a_ruby_service_gets_the_probe_first_on_rubylib_and_required_last() {
     assert_eq!(vars["RUBYOPT"], "-W0 -rspul_probe");
     assert_eq!(vars["SPUL_SERVICE"], "shop");
 
+    // The service runs in a directory of its own.
     env.inherited.clear();
+    env.probe.as_mut().unwrap().load.ruby = PathBuf::from("probe/ruby/lib");
     let vars = env.for_service(&planned[0]).unwrap();
-    assert_eq!(vars["RUBYLIB"], "/spul/probe/ruby/lib");
+    let here = std::env::current_dir().unwrap().join("probe/ruby/lib");
+    assert_eq!(Path::new(&vars["RUBYLIB"]), here);
     assert_eq!(vars["RUBYOPT"], "-rspul_probe");
 }
 
