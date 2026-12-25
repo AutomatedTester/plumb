@@ -4,34 +4,67 @@
 # line of JSON in the directory SPUL_RUBY_REPORT names. Spul loads it with
 # RUBYOPT, so that a project's own command runs its tests and the project
 # needs no reporter gem. Every Ruby process the command starts loads it, and
-# most run no tests.
+# most run no tests, so it requires nothing until one does: a library loaded
+# before Bundler is set up could be the wrong version of it.
 module SpulReport
   DIR = ENV["SPUL_RUBY_REPORT"]
 
   class << self
+    # Says that a framework Spul can read runs, even if it has no tests. What
+    # its tests start from here on is theirs, and is not reported.
+    def started(framework)
+      leave_environment
+      write("ran" => framework)
+    end
+
+    # Says that it got to its end.
+    def finished(framework)
+      write("finished" => framework)
+    end
+
     def write(line)
       require "json"
-      line = line.transform_values { |v| v.is_a?(String) ? v.dup.force_encoding("UTF-8").scrub : v }
+      line = line.each_with_object({}) { |(k, v), all| all[k] = v.is_a?(String) ? utf8(v) : v }
       # A file for each process: a Rakefile can run several.
       File.open(File.join(DIR, "#{Process.pid}.jsonl"), "a") { |f| f.puts(JSON.generate(line)) }
     end
 
-    # Says that a framework Spul can read ran, even if it had no tests.
-    def ran(framework)
-      write("ran" => framework)
+    def one_line(text)
+      utf8(text.to_s).gsub(/\e\[[\d;]*m/, "").strip.gsub(/\s*\n\s*/, " ")
     end
 
-    def one_line(text)
-      text.to_s.dup.force_encoding("UTF-8").scrub.gsub(/\e\[[\d;]*m/, "").strip.gsub(/\s*\n\s*/, " ")
-    end
+    private
+      def utf8(text)
+        text.dup.force_encoding("UTF-8").scrub
+      end
+
+      def leave_environment
+        ENV.delete("SPUL_RUBY_REPORT")
+        give("RUBYOPT", ENV["RUBYOPT"].to_s.split.reject { |word| word.include?("spul_report") }.join(" "))
+        dirs = ENV["RUBYLIB"].to_s.split(File::PATH_SEPARATOR)
+        give("RUBYLIB", dirs.reject { |dir| dir == DIR }.join(File::PATH_SEPARATOR))
+        give("SPEC_OPTS", ENV["SPUL_SPEC_OPTS"].to_s)
+        ENV.delete("SPUL_SPEC_OPTS")
+      end
+
+      def give(name, value)
+        value.empty? ? ENV.delete(name) : ENV[name] = value
+      end
   end
 
   # Stands beside Minitest's own reporters.
   class MinitestReporter
-    def start = nil
-    def prerecord(_klass, _name) = nil
-    def report = nil
-    def passed? = true
+    def start; end
+
+    def prerecord(_klass, _name); end
+
+    def passed?
+      true
+    end
+
+    def report
+      SpulReport.finished("minitest")
+    end
 
     def record(result)
       # Before Minitest 5.11 the test itself is what is recorded.
@@ -62,7 +95,7 @@ module SpulReport
   module Joined
     def init_plugins(options)
       super
-      SpulReport.ran("minitest")
+      SpulReport.started("minitest")
       reporter << MinitestReporter.new
     end
   end
@@ -71,11 +104,23 @@ module SpulReport
   module Watch
     def const_added(name)
       super
-      return unless name == :Minitest && equal?(Object)
+      Minitest.singleton_class.prepend(Joined) if name == :Minitest && equal?(Object)
+    end
+  end
 
-      Minitest.singleton_class.prepend(Joined)
+  def self.watch
+    if Module.private_method_defined?(:const_added)
+      Object.singleton_class.prepend(Watch)
+    else
+      # Ruby 3.1 and before.
+      TracePoint.new(:class) do |at|
+        next unless at.self.is_a?(Module) && at.self.name == "Minitest"
+
+        at.disable if at.respond_to?(:disable)
+        at.self.singleton_class.prepend(Joined)
+      end.enable
     end
   end
 end
 
-Object.singleton_class.prepend(SpulReport::Watch) if SpulReport::DIR
+SpulReport.watch if SpulReport::DIR
