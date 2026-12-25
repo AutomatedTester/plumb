@@ -3,6 +3,11 @@
 module SpulProbe
   # The service's pending work (`ServiceWork`), safe from any thread.
   class Work
+    # Every interrupt, put off. Made once, and by identity: to make it, or to
+    # copy one that is not, Ruby calls Object.hash, and lets an interrupt in
+    # just before it is to be put off.
+    NEVER = { Object => :never }.compare_by_identity.freeze
+
     # `changed` is called, on the thread that changed it, after each change.
     def initialize(periodic, &changed)
       @periodic = periodic
@@ -37,7 +42,7 @@ module SpulProbe
 
     # Runs the block with what other threads raise in this one, or its end,
     # put off until after it.
-    def self.uninterrupted(&) = Thread.handle_interrupt(Object => :never, &)
+    def self.uninterrupted(&) = Thread.handle_interrupt(NEVER, &)
 
     # Work the application declares, periodic when it has the name of the
     # service's periodic work.
