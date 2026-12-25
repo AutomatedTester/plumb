@@ -406,8 +406,10 @@ function trackCode(
   const asked = new Set<Asked>();
   /** The URLs imported again. Once is enough: from then on it can only fail. */
   const again = new Set<string>();
-  /** The URLs the daemon has told of. */
-  const told = new Set<string>();
+  /** The URLs the daemon has told of, and how many times. */
+  const told = new Map<string, number>();
+  // Taken before the page can put something else in its place.
+  const timings = win.performance?.getEntriesByType?.bind(win.performance);
   /** The URLs that scripts and links have had: theirs, not an `import()`'s. */
   const named = new Set<string>();
   /**
@@ -460,19 +462,18 @@ function trackCode(
    * daemon has yet to tell of: what the code needs, it may be, and failed.
    */
   const isBehind = () => {
-    const fetched = win.performance?.getEntriesByType?.("resource") ?? [];
+    const fetched = (timings?.("resource") ?? [])
+      .filter((one) => one.initiatorType === "script")
+      .map((one) => ({ file: bare(one.name)!, at: one.startTime }));
     return [...asked].some(({ url, called }) => {
-      const own = called && fetched.find((one) => one.name === bare(url));
-      return (
-        own &&
-        fetched.some(
-          ({ name, startTime, initiatorType }) =>
-            initiatorType === "script" &&
-            startTime >= own.startTime &&
-            !told.has(name) &&
-            !named.has(name) &&
-            elements("script, link", name).length === 0,
-        )
+      const own = called && fetched.find((one) => one.file === bare(url));
+      if (!own) return false;
+      const since = new Set(fetched.filter((one) => one.at >= own.at).map((one) => one.file));
+      return [...since].some(
+        (file) =>
+          fetched.filter((one) => one.file === file).length > (told.get(file) ?? 0) &&
+          !named.has(file) &&
+          elements("script, link", file).length === 0,
       );
     });
   };
@@ -557,7 +558,8 @@ function trackCode(
 
   return {
     started(url, called) {
-      told.add(bare(url)!);
+      const file = bare(url)!;
+      told.set(file, (told.get(file) ?? 0) + 1);
       called &&= !(inline && isGecko(win));
       const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
       asked.add({ url, called, there: false, broken: false, finishing: false, end });

@@ -259,7 +259,8 @@ var __spulIdle = (() => {
     const doc = win.document;
     const asked = /* @__PURE__ */ new Set();
     const again = /* @__PURE__ */ new Set();
-    const told = /* @__PURE__ */ new Set();
+    const told = /* @__PURE__ */ new Map();
+    const timings = win.performance?.getEntriesByType?.bind(win.performance);
     const named = /* @__PURE__ */ new Set();
     let inline = false;
     const ran = /* @__PURE__ */ new WeakSet();
@@ -296,11 +297,13 @@ var __spulIdle = (() => {
       else later(() => after(frames - 1, then));
     };
     const isBehind = () => {
-      const fetched = win.performance?.getEntriesByType?.("resource") ?? [];
+      const fetched = (timings?.("resource") ?? []).filter((one) => one.initiatorType === "script").map((one) => ({ file: bare(one.name), at: one.startTime }));
       return [...asked].some(({ url, called }) => {
-        const own = called && fetched.find((one) => one.name === bare(url));
-        return own && fetched.some(
-          ({ name: name2, startTime, initiatorType }) => initiatorType === "script" && startTime >= own.startTime && !told.has(name2) && !named.has(name2) && elements("script, link", name2).length === 0
+        const own = called && fetched.find((one) => one.file === bare(url));
+        if (!own) return false;
+        const since = new Set(fetched.filter((one) => one.at >= own.at).map((one) => one.file));
+        return [...since].some(
+          (file) => fetched.filter((one) => one.file === file).length > (told.get(file) ?? 0) && !named.has(file) && elements("script, link", file).length === 0
         );
       });
     };
@@ -376,7 +379,8 @@ var __spulIdle = (() => {
     }
     return {
       started(url, called) {
-        told.add(bare(url));
+        const file = bare(url);
+        told.set(file, (told.get(file) ?? 0) + 1);
         called &&= !(inline && isGecko(win));
         const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
         asked.add({ url, called, there: false, broken: false, finishing: false, end });
