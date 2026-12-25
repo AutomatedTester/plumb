@@ -270,9 +270,8 @@ async fn typing_waits_out_a_short_debounce_and_leaves_a_long_one_to_the_clock() 
 
 #[tokio::test]
 async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
-    let page = r#"<button onclick="again()">Go</button><script>
+    let page = r#"<button onclick="again()">Go</button><button>Other</button><script>
       let n = 0;
-      // Each is set by an answer, and so begins a chain of its own.
       const again = () => fetch('/').then((r) => r.text()).then(() => {
         say('Asked ' + ++n);
         setTimeout(again, 250);
@@ -293,5 +292,33 @@ async fn a_page_whose_answers_set_new_timers_cannot_keep_an_action_going() {
         ]
     );
     assert_eq!(app.at().await, 1000.0);
+    // Its second is over, so the next tap leaves it where it is.
+    app.tap("Other").await;
+    assert_eq!(app.at().await, 1000.0);
     app.end().await;
+}
+
+#[tokio::test]
+async fn an_endless_poll_moves_the_clock_for_one_tap_however_it_reads_its_answers() {
+    for ask in [
+        "fetch('/').then((r) => r.json()).catch(() => {}).then(next)",
+        "fetch('/').then(next)",
+        "fetch('http://nowhere.test/').catch(next)",
+        "{ const x = new XMLHttpRequest(); x.open('GET', '/'); x.onload = next; x.send(); }",
+    ] {
+        let page = format!(
+            r#"<button onclick="again()">Go</button><button>Other</button><script>
+              const next = () => setTimeout(again, 200);
+              function again() {{ {ask} }}
+              </script>"#
+        );
+        let Some(app) = app("", &[("/", &page)]).await else {
+            return;
+        };
+        app.tap("Go").await;
+        assert_eq!(app.at().await, 1000.0, "{ask}");
+        app.tap("Other").await;
+        assert_eq!(app.at().await, 1000.0, "{ask}");
+        app.end().await;
+    }
 }
