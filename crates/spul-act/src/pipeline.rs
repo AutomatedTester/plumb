@@ -37,6 +37,7 @@ pub(crate) async fn perform(
     }
     let session = params.session.as_str();
     let mut first: Option<(Option<String>, u64, Node)> = None;
+    let mut chosen: Option<Chosen> = None;
     let mut attempts = 0;
     // Where the target was when the wheel last turned, and the points
     // already tried from there.
@@ -66,7 +67,14 @@ pub(crate) async fn perform(
             root,
         } = actor.tree.look().await?;
         first.get_or_insert_with(|| (document.clone(), version, root.clone()));
-        let target = resolve_one(actor, &root, &params.locator, session)?;
+        let target = choose(
+            actor,
+            &root,
+            &document,
+            &params.locator,
+            session,
+            &mut chosen,
+        )?;
         check_actionable(target, params.intent, session)?;
 
         let viewport = root.bounds;
@@ -94,7 +102,7 @@ pub(crate) async fn perform(
             tried.push(point);
             scrolled_from = Some(target.bounds);
             scroll_towards(actor, &target.bounds, point).await?;
-            continue; // Scrolling can re-render: resolve again.
+            continue; // Scrolling can re-render: look again.
         }
         // Only aiming counts against a tree that will not hold still.
         attempts += 1;
@@ -373,6 +381,53 @@ fn pointer(actions: Vec<Value>) -> Value {
         "parameters": {"pointerType": "mouse"},
         "actions": actions,
     }])
+}
+
+/// The node an action chose, on the page it chose it from.
+struct Chosen {
+    document: Option<String>,
+    node: String,
+    /// Whether it has been the only match at every look, hidden ones counted.
+    alone: bool,
+}
+
+/// The node to act on. The first look at a page resolves the locator, and
+/// later looks stay with that node: scrolling can reveal another match, or
+/// hide this one, and must not swap one for the other. A node drawn again
+/// with a new id is followed only if nothing else ever matched.
+fn choose<'t>(
+    actor: &Actor<'_>,
+    root: &'t Node,
+    document: &Option<String>,
+    locator: &Locator,
+    session: &str,
+    chosen: &mut Option<Chosen>,
+) -> ActResult<&'t Node> {
+    let matches = spul_semantic::matching(root, locator)?;
+    let alone = matches.len() == 1;
+    if let Some(before) = chosen.as_mut().filter(|c| c.document == *document) {
+        if let Some((node, _)) = matches.iter().find(|(n, _)| n.id == before.node) {
+            before.alone &= alone;
+            return Ok(node);
+        }
+        if !matches.is_empty() && !(alone && before.alone) {
+            return Err(not_actionable(
+                format!(
+                    "the {} this action chose is gone: the page changed before it was \
+                     reached, and what matches now may be another",
+                    describe_locator(locator)
+                ),
+                session,
+            ));
+        }
+    }
+    let node = resolve_one(actor, root, locator, session)?;
+    *chosen = Some(Chosen {
+        document: document.clone(),
+        node: node.id.clone(),
+        alone,
+    });
+    Ok(node)
 }
 
 fn resolve_one<'t>(

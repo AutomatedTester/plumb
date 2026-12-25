@@ -31,9 +31,7 @@ pub enum Resolution {
 /// `hidden`, that one is chosen: it is the only one a person can see. A
 /// hidden node is still found when it is the only match.
 pub fn resolve(tree: &Node, locator: &Locator) -> ToolResult<Resolution> {
-    check(locator)?;
-    let mut found = Vec::new();
-    collect(tree, &mut Vec::new(), locator, &mut found);
+    let found = matching(tree, locator)?;
     let mut visible = found.iter().filter(|(node, _)| !hidden(node));
     let chosen = match (visible.next(), visible.next(), found.as_slice()) {
         (Some((node, _)), None, _) | (None, _, [(node, _)]) => Some(node),
@@ -52,6 +50,18 @@ pub fn resolve(tree: &Node, locator: &Locator) -> ToolResult<Resolution> {
                 .collect(),
         ),
     })
+}
+
+/// Every node a locator matches, hidden or not, with its ancestors, root
+/// first, in document order.
+pub fn matching<'a>(
+    tree: &'a Node,
+    locator: &Locator,
+) -> ToolResult<Vec<(&'a Node, Vec<&'a Node>)>> {
+    check(locator)?;
+    let mut found = Vec::new();
+    collect(tree, &mut Vec::new(), locator, &mut found);
+    Ok(found)
 }
 
 fn hidden(node: &Node) -> bool {
