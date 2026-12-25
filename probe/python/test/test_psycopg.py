@@ -1,14 +1,15 @@
 """The Python probe records the queries psycopg runs, for sync and async
 cursors, whichever way they bind their parameters. Each check runs in a
 fresh interpreter, as in test_install, with psycopg's own cursors and
-nothing behind them: the conformance suite runs them against a real
-Postgres."""
+nothing behind them: test_postgres runs them against a real server."""
 
 import json
 import os
 import subprocess
 import sys
 import textwrap
+
+import pytest
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 
@@ -18,7 +19,7 @@ sys.path.insert(0, %r)
 from spul_probe import _db, _http, _service
 import psycopg
 from psycopg import sql
-from psycopg._cursor_base import BaseCursor
+from psycopg.cursor import BaseCursor
 
 class Probe:
     def __init__(self):
@@ -52,13 +53,7 @@ def _execute_gen(self, query, params=None, *, prepare=None, binary=None):
         raise psycopg.OperationalError("gone")
     self._rowcount = 2
 
-def _executemany_gen(self, query, params_seq, returning):
-    yield from _execute_gen(self, query)
-    self._rowcount = len(list(params_seq))
-
 BaseCursor._execute_gen = _execute_gen
-BaseCursor._executemany_gen_pipeline = _executemany_gen
-BaseCursor._executemany_gen_no_pipeline = _executemany_gen
 probe = Probe()
 _db.instrument_psycopg(probe)
 
@@ -134,15 +129,35 @@ def test_a_statement_has_the_server_s_placeholders_however_it_binds_its_paramete
     ]
 
 
-def test_many_executions_are_one_query_with_all_their_rows():
-    records = run(
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="template strings came with Python 3.14")
+def test_a_template_string_s_values_are_its_parameters_and_its_names_are_not():
+    statements = run(
         """
-        for name in ("_executemany_gen_pipeline", "_executemany_gen_no_pipeline"):
-            list(getattr(cursor(psycopg.Cursor), name)("INSERT INTO items VALUES (%s)", [[1], [2], [3]], False))
-        print(json.dumps(probe.records))
+        table, id, more = "items", 7, t"name = {'mug'}"
+        print(json.dumps([
+            execute(psycopg.Cursor, t"SELECT * FROM {table:i} WHERE id = {id} AND {more:q}"),
+            execute(psycopg.Cursor, t"SELECT * FROM items WHERE name LIKE 'a%' AND id = {id}"),
+        ]))
         """
     )
-    assert [(r["statement"], r["rows"]) for r, _ in records] == 2 * [("INSERT INTO items VALUES ($1)", 3)]
+    assert statements == [
+        'SELECT * FROM "items" WHERE id = $1 AND name = $2',
+        "SELECT * FROM items WHERE name LIKE 'a%' AND id = $1",
+    ]
+
+
+def test_django_s_savepoints_are_the_same_in_every_run():
+    statements = run(
+        """
+        print(json.dumps([
+            execute(psycopg.Cursor, 'SAVEPOINT "s139761488897856_x1"'),
+            execute(psycopg.Cursor, 'RELEASE SAVEPOINT "s139761488897856_x12"'),
+            execute(psycopg.Cursor, 'ROLLBACK TO SAVEPOINT "s139761488897856_x3"'),
+            execute(psycopg.Cursor, 'SAVEPOINT "mine"'),
+        ]))
+        """
+    )
+    assert statements == ['SAVEPOINT "s_x"', 'RELEASE SAVEPOINT "s_x"', 'ROLLBACK TO SAVEPOINT "s_x"', 'SAVEPOINT "mine"']
 
 
 def test_a_query_that_fails_is_not_recorded_nor_left_as_work():
