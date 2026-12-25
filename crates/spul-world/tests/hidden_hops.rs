@@ -328,6 +328,36 @@ async fn a_hidden_hop_that_fails_while_recording_is_no_escape() {
     assert_eq!(within(gate.stop()).await.tool_errors, [""; 0]);
 }
 
+/// A directory's fallback answers for a page the app's own code routes, and
+/// for nothing else: a missed page has to be judged as a page.
+#[tokio::test]
+async fn a_hidden_page_that_a_directory_answers_reached_the_network_while_recording() {
+    let built = tempfile::tempdir().unwrap();
+    std::fs::write(built.path().join("index.html"), "built").unwrap();
+    let mut browser = Scripted::new().await;
+    let mut world = serde_json::to_value(world("gated")).unwrap();
+    world["fixtures"]["built"] = json!({
+        "match": {"url": "http://built.test/**"},
+        "response": {"dir": ".", "fallback": "index.html"},
+    });
+    let options = Options {
+        mode: Mode::Record,
+        root: built.path().into(),
+        ..options(serde_json::from_value(world).unwrap())
+    };
+    let gate = Interceptor::start(browser.client.clone(), options);
+    let gate = within(gate).await.unwrap();
+    let page = json!({"isBlocked": true, "intercepts": ["gate"], "navigation": "n"});
+    browser.event("beforeRequestSent", 0, "GET", "http://app.test/moved", page);
+    let deep = "http://built.test/orders/7";
+    let failed = json!({"errorText": UNKNOWN_NAME, "navigation": "n"});
+    browser.event("fetchError", 1, "GET", deep, failed);
+    browser.caught_up().await;
+    let expected = [escape("GET http://built.test/orders/7")];
+    assert_eq!(gate.escaped(), expected);
+    assert_eq!(within(gate.stop()).await.tool_errors, expected);
+}
+
 /// In front of services, a hop to one of them goes to that service, also
 /// when the network is open.
 #[tokio::test]
