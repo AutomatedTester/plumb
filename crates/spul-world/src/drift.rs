@@ -50,6 +50,11 @@ pub enum Change {
     },
     /// The request failed: the source is gone or refused it.
     Unreachable(String),
+    /// The source wants a key, which a check does not have. That says
+    /// nothing of its shape, so it is no drift.
+    NeedsKey {
+        live: u16,
+    },
 }
 
 impl std::fmt::Display for Change {
@@ -70,6 +75,9 @@ impl std::fmt::Display for Change {
             Change::Removed { path } => write!(f, "{path} is gone"),
             Change::Added { path } => write!(f, "{path} is new"),
             Change::Unreachable(why) => write!(f, "the request failed: {why}"),
+            Change::NeedsKey { live } => {
+                write!(f, "could not be checked: it needs a key (status {live})")
+            }
         }
     }
 }
@@ -408,13 +416,20 @@ impl Shape {
     }
 }
 
-/// One entry of a tape whose response drifted.
+/// One entry of a tape whose response drifted, or that could not be checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drifted {
     pub entry: usize,
     pub method: String,
     pub url: String,
     pub changes: Vec<Change>,
+}
+
+impl Drifted {
+    /// Whether it only needs a key, so that nobody knows whether it drifted.
+    pub fn needs_key(&self) -> bool {
+        matches!(self.changes[..], [Change::NeedsKey { .. }])
+    }
 }
 
 /// Compares each live response with its tape entry, in order. `live` gives
@@ -432,6 +447,12 @@ pub fn check(
         .filter(|(_, entry)| is_sent_again(entry))
         .filter_map(|(i, entry)| {
             let changes = match live(i) {
+                Ok(TapeResponse {
+                    status: live @ (401 | 403),
+                    ..
+                }) if (200..300).contains(&entry.response.status) => {
+                    vec![Change::NeedsKey { live }]
+                }
                 Ok(response) => compare(&entry.response, &response),
                 Err(why) => vec![Change::Unreachable(why)],
             };
@@ -637,6 +658,32 @@ mod tests {
 
     fn json(body: &str) -> TapeResponse {
         response(200, Some("application/json; charset=utf-8"), body)
+    }
+
+    #[test]
+    fn a_source_that_wants_a_key_has_not_drifted() {
+        let entry = |status| TapeEntry {
+            request: TapeRequest {
+                method: "GET".into(),
+                url: "https://api.pay.test/v1/charges".into(),
+                headers: None,
+                body: None,
+                encoding: None,
+            },
+            response: response(status, None, ""),
+            provenance: None,
+        };
+        let tape = Tape {
+            version: 1,
+            test: "t".into(),
+            recorded_at: "2026-12-20T15:00:00Z".into(),
+            entries: vec![entry(200), entry(200), entry(404), entry(401)],
+        };
+        let now = [401, 403, 401, 401];
+        let found = check(&tape, |i| Ok(response(now[i], None, "")));
+        let found: Vec<_> = found.iter().map(|d| (d.entry, d.needs_key())).collect();
+        // One that was not there before, and one taped without a key.
+        assert_eq!(found, [(0, true), (1, true), (2, false)]);
     }
 
     #[test]

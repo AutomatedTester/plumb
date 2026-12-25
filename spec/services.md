@@ -234,7 +234,10 @@ In an open world (no `[world]`, or `network = "open"`) nothing is refused.
 The proxy records the requests and passes everything on, WebSockets too, and
 `SPUL_OUTSIDE=open`, which is set only then, tells the probes to refuse
 nothing. So a project whose service uses a remote database or mail server
-runs as it does without Spul.
+runs as it does without Spul. The proxy passes tunnels on unread there, as a
+client that trusts only its own certificates would fail otherwise, and
+records each as a request with the method `CONNECT` and the URL
+`tcp://<host>:<port>`.
 
 In a gated world:
 
@@ -269,8 +272,9 @@ In a gated world:
   worked, a refusal alone does not fail them, and the error of one that
   failed lists what was refused.
 - A client that does not take the proxy's certificate, or that speaks
-  something else in its tunnel (gRPC, for one), never sends a request that
-  Spul can read. That is recorded as a connection the probe refuses is
+  something else in its tunnel (gRPC, for one) or says nothing for five
+  seconds, as a mail client that waits to be greeted does, never sends a
+  request that Spul can read. That is recorded as a connection the probe refuses is
   (below), so the test fails even when the app hides the error.
 - `npm_config_update_notifier=false` and `NO_UPDATE_NOTIFIER=1` are set where
   they are not, so tools do not ask for news of themselves in a test.
