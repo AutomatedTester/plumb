@@ -494,6 +494,12 @@ impl Ruby {
         if out.status.success() {
             return Ok(None);
         }
+        if no_bundler(&out) {
+            return Err(internal(format!(
+                "{} has no Bundler, which installs a project's gems: `gem install bundler` adds it",
+                self.ruby.to_string_lossy()
+            )));
+        }
         let out = self.run(self.bundle(p).args(["install", "--quiet"]), None)?;
         Ok((!out.status.success()).then(|| format!("bundle install failed: {}", failure(&out))))
     }
@@ -708,6 +714,11 @@ fn first_on(name: &str, dir: &Path) -> OsString {
     let dirs = std::iter::once(dir.to_path_buf())
         .chain(std::env::split_paths(&rest).filter(|d| !d.as_os_str().is_empty()));
     std::env::join_paths(dirs).unwrap_or_else(|_| dir.into())
+}
+
+/// Whether Ruby found no `bundle` to run.
+fn no_bundler(out: &Output) -> bool {
+    String::from_utf8_lossy(&out.stderr).contains("-- bundle (LoadError)")
 }
 
 /// Whether a Rails application stopped because its database is not made.
@@ -1252,6 +1263,28 @@ mod tests {
         assert_eq!(ruby.check().unwrap()[0].outcome, ItemOutcome::ToolError);
         // It has no tests, so it needs nothing installed to run them.
         assert_eq!(ruby.test(&["rb:ios".into()]).unwrap(), []);
+    }
+
+    /// Some systems package Ruby without it. That is the machine's fault, not
+    /// the project's.
+    #[cfg(unix)]
+    #[test]
+    fn a_ruby_without_bundler_is_a_tool_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "cart/Gemfile", "");
+        write(t.path(), "cart/x.rb", "");
+        let bare = "#!/bin/sh\n\
+                    echo 'ruby: No such file or directory -- bundle (LoadError)' >&2\nexit 1\n";
+        write(t.path(), "bare-ruby", bare);
+        let bare = t.path().join("bare-ruby");
+        std::fs::set_permissions(&bare, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ruby = Ruby::new(t.path());
+        ruby.ruby = bare.into();
+        let built = ruby.build(&["rb:cart".into()]).unwrap();
+        assert_eq!(built[0].outcome, ItemOutcome::ToolError);
+        let why = built[0].reason.as_deref().unwrap();
+        assert!(why.contains("gem install bundler"), "{why}");
     }
 
     #[test]
