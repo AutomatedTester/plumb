@@ -24,6 +24,8 @@ import type { Work } from "./work.ts";
 const POLL_MS = 50;
 /** How often the probe looks whether an application's transaction has ended. */
 const COMMIT_POLL_MS = 10;
+/** How long a job waits for the service's clock to be where the database's is. */
+const CATCH_UP_MS = 5000;
 /** Where a job's trace is kept, beside what OpenTelemetry keeps there. */
 const CARRIER_KEY = "spul-traceparent";
 
@@ -428,6 +430,21 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
     return work(manager, name, ...args);
   });
 
+  /**
+   * Waits until the service's clock is where the database's is. Spul moves
+   * the database's first, so a worker can be given a job that is due at a
+   * time its own process has yet to reach.
+   */
+  const caughtUp = async (manager: Manager) => {
+    if (!clock) return;
+    const { rows } = await manager.db.executeSql("SELECT floor(extract(epoch FROM now()) * 1000)::float8 AS now");
+    const now = Number(rows[0]?.now);
+    // One on real time is not the session's to move.
+    const until = own.Date.now() + CATCH_UP_MS;
+    if (Math.abs(now - own.Date.now()) < 60_000) return;
+    while (clock.now < now && own.Date.now() < until) await new Promise<void>((resolve) => own.setTimeout(resolve, 1));
+  };
+
   const polls = {
     now: () => (clock ? clock.now : own.Date.now()),
     setTimeout: (fn: () => void, ms: number) => own.setTimeout(fn, Math.min(ms, POLL_MS)),
@@ -448,6 +465,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       };
       worker.onFetch = async (jobs) => {
         try {
+          if (jobs.length) await look(() => caughtUp(manager));
           await onFetch.call(worker, jobs);
         } finally {
           await settled(manager, name, idsOf(jobs));
