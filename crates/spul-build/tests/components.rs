@@ -1089,6 +1089,109 @@ fn with_vite_a_librarys_own_build_does_not_get_in_the_way() {
     }
 }
 
+/// The React card with this text for its configuration and packages of ours,
+/// each `(name, ours)`, installed beside its own.
+fn card_with(config: &str, packages: &[(&str, &str)]) -> tempfile::TempDir {
+    let t = card("react", "ProductCard.tsx", None);
+    write(t.path(), "shop/vite.config.ts", config);
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../node_modules");
+    for (name, package) in packages {
+        let at = t.path().join("shop/node_modules").join(name);
+        if at.exists() {
+            // A link to a directory is one on Windows.
+            fs::remove_file(&at)
+                .or_else(|_| fs::remove_dir(&at))
+                .unwrap();
+        }
+        let installed = ours.join(package).canonicalize();
+        make_link(installed.expect("run npm ci at the repository root"), at).unwrap();
+    }
+    t
+}
+
+const ALIAS: &str = "resolve: { alias: { \"@\": import.meta.dirname + \"/src\" } }, \
+                     define: { __SHOP__: \"'Shop'\" }";
+
+/// Vite 5 has an entry for `require` too, which cannot build.
+#[test]
+fn a_page_is_built_by_an_older_vite() {
+    let config = format!("export default {{ esbuild: {{ jsx: \"automatic\" }}, {ALIAS} }};\n");
+    let t = card_with(&config, &[("vite", "vite-5")]);
+    assert_eq!(build_card(t.path()), (ItemOutcome::Pass, String::new()));
+}
+
+/// Vite compiles Less in a worker, which takes over how its node was started.
+#[test]
+fn a_page_can_have_styles_that_vite_compiles_in_a_worker() {
+    let config = format!("export default {{ {ALIAS} }};\n");
+    let t = card_with(&config, &[("less", "less")]);
+    let r = t.path();
+    write(
+        r,
+        "shop/src/look.less",
+        "@gone: teal;\n.look { color: @gone }\n",
+    );
+    let code = fs::read_to_string(r.join("shop/src/ProductCard.tsx")).unwrap();
+    write(
+        r,
+        "shop/src/ProductCard.tsx",
+        &format!("import './look.less';\n{code}"),
+    );
+    assert_eq!(build_card(r), (ItemOutcome::Pass, String::new()));
+}
+
+/// The app's files are on another host in production: a page of the test's
+/// has them beside it.
+#[test]
+fn a_page_loads_from_its_own_host() {
+    let config = format!(
+        "export default {{ base: \"https://cdn.shop.test/v2/\", {ALIAS},\n\
+           experimental: {{ renderBuiltUrl: (file) => \"https://cdn.shop.test/\" + file }} }};\n"
+    );
+    let t = card_with(&config, &[]);
+    let r = t.path();
+    assert_eq!(build_card(r), (ItemOutcome::Pass, String::new()));
+    let dir = page_dir(r, "card");
+    let page = Page::read(&dir).unwrap();
+    assert!(page.lookup("/v2/logo.svg").is_some(), "{page:?}");
+    for served in page.files.values() {
+        let text = fs::read_to_string(dir.join(&served.file)).unwrap();
+        assert!(!text.contains("cdn.shop.test"), "{text}");
+    }
+}
+
+/// `@vitejs/plugin-legacy` builds all twice, for browsers without modules
+/// first.
+#[test]
+fn a_page_loads_the_build_for_browsers_with_modules() {
+    let config = format!(
+        "const legacy = {{ name: \"legacy\", configResolved(config) {{\n\
+           const options = config.build.rolldownOptions ?? config.build.rollupOptions;\n\
+           options.output = [{{ ...options.output, format: \"cjs\", entryFileNames: \"old.js\" }}, options.output];\n\
+         }} }};\nexport default {{ plugins: [legacy], {ALIAS} }};\n"
+    );
+    let t = card_with(&config, &[]);
+    let r = t.path();
+    assert_eq!(build_card(r), (ItemOutcome::Pass, String::new()));
+    let html = fs::read_to_string(page_dir(r, "card").join("index.html"));
+    let html = html.unwrap_or_else(|e| panic!("{e}: {:?}", page_dir(r, "card")));
+    assert!(!html.contains("old.js"), "{html}");
+}
+
+#[test]
+fn sveltekits_plugin_is_refused_with_what_to_do() {
+    let config =
+        "export default { plugins: [Promise.resolve([{ name: \"vite-plugin-sveltekit-setup\", \
+                  config() { throw new Error(\"no app\"); } }])] };\n";
+    let t = card_with(config, &[]);
+    let (outcome, why) = build_card(t.path());
+    assert_eq!(outcome, ItemOutcome::Fail);
+    assert!(
+        why.contains("SvelteKit") && why.contains("`config`"),
+        "{why}"
+    );
+}
+
 #[test]
 fn a_vite_that_is_not_installed_is_a_tool_error() {
     let t = card("react", "ProductCard.tsx", None);
