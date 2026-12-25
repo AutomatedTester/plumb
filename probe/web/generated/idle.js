@@ -279,6 +279,7 @@ var __spulIdle = (() => {
   var REPORT_CHECKS = 3;
   var ASK = { spulAsk: true };
   var ANSWER = { spulAnswer: true };
+  var ANSWER_CHECKS = 3;
   var FRAME_ANSWER_MS = 500;
   var FRAME_LOAD_MS = 2e3;
   var LOADING = /* @__PURE__ */ new Set([LOAD, "navigation"]);
@@ -292,6 +293,13 @@ var __spulIdle = (() => {
       },
       { capture: true }
     );
+  }
+  function ownProbe(frame) {
+    try {
+      return frame.__spulProbe;
+    } catch {
+      return void 0;
+    }
   }
   function onMessage(win, kind, heard) {
     win.addEventListener(
@@ -316,7 +324,14 @@ var __spulIdle = (() => {
     };
     const loaded = (frame) => {
       if (started.has(frame)) return;
-      frame.postMessage?.(ASK, "*");
+      const iframe = added().find((one) => one.contentWindow === frame);
+      if (iframe?.hasAttribute?.("sandbox") && !iframe.sandbox?.contains("allow-scripts")) {
+        tracker.after(REPORT_CHECKS, () => start(frame));
+        return;
+      }
+      const ask = ownProbe(frame)?.ask;
+      if (ask) ask(() => tracker.after(1, () => start(frame)));
+      else frame.postMessage?.(ASK, "*");
       setTimeout(() => start(frame), FRAME_ANSWER_MS);
     };
     onMessage(win, "spulAnswer", start);
@@ -730,10 +745,12 @@ var __spulIdle = (() => {
       trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
       trackLeaving(win, tracker, setTimeout);
     } else {
-      onMessage(win, "spulAsk", (page) => {
+      const ask = (answered) => tracker.after(ANSWER_CHECKS, () => {
         tracker.report();
-        page.postMessage?.(ANSWER, "*");
+        answered();
       });
+      probeGlobal(win).ask = ask;
+      onMessage(win, "spulAsk", (page) => ask(() => page.postMessage?.(ANSWER, "*")));
       trackAddedFrames(win, tracker, later, setTimeout, () => {
       });
     }

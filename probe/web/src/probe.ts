@@ -10,6 +10,11 @@ export interface ProbeGlobal {
   version?: number;
   /** Not part of the contract: how the clock and idle probes meet. */
   clock?: ClockLink;
+  /**
+   * Not part of the contract: how a page asks a frame of its own origin to
+   * report how it stands. The frame calls `answered` when it has.
+   */
+  ask?: (answered: () => void) => void;
 }
 
 /** The window's own timers, before the clock probe replaced them. */

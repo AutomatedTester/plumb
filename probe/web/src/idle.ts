@@ -277,6 +277,8 @@ interface AddedFrame {
   contentWindow?: object | null;
   src: string;
   loading?: string;
+  sandbox?: { contains(token: string): boolean };
+  hasAttribute?: (name: string) => boolean;
   addEventListener?: (type: "load", cb: () => void) => void;
 }
 
@@ -368,15 +370,21 @@ const REPORT_CHECKS = 3;
 /**
  * What a page posts to a frame it added once that has loaded, and what the
  * frame's probe answers after it has reported to the top window. Nothing
- * else orders the frame's tasks and those of the page it is in.
+ * else orders the frame's tasks and those of the page it is in. A frame of
+ * the page's own origin is asked by a call (`ProbeGlobal.ask`) instead: if
+ * the page writes the frame's document itself, the probe's listeners go,
+ * and the frame's own would hear the question.
  */
 const ASK = { spulAsk: true } as const;
 const ANSWER = { spulAnswer: true } as const;
 
 /**
- * How long a frame has to answer. One with no probe never does: a sandboxed
- * one that runs no scripts, say, or an error page.
+ * How many checks a frame makes before it answers, for work that begins
+ * some tasks after it has loaded, such as an observer's.
  */
+const ANSWER_CHECKS = 3;
+
+/** How long a frame has to answer. One with no probe never does. */
 export const FRAME_ANSWER_MS = 500;
 
 /**
@@ -406,6 +414,15 @@ function onFrameLoad(win: IdleWindow, loaded: (frame: IdleWindow) => void): void
     },
     { capture: true },
   );
+}
+
+/** The probe of a frame that is of the page's own origin. */
+function ownProbe(frame: IdleWindow): ProbeGlobal | undefined {
+  try {
+    return (frame as { __spulProbe?: ProbeGlobal }).__spulProbe;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Calls `heard` with each message of this kind that another window posts here. */
@@ -455,7 +472,15 @@ function trackAddedFrames(
   };
   const loaded = (frame: IdleWindow) => {
     if (started.has(frame)) return;
-    frame.postMessage?.(ASK, "*");
+    const iframe = added().find((one) => one.contentWindow === frame);
+    if (iframe?.hasAttribute?.("sandbox") && !iframe.sandbox?.contains("allow-scripts")) {
+      tracker.after(REPORT_CHECKS, () => start(frame));
+      return;
+    }
+    const ask = ownProbe(frame)?.ask;
+    // What the frame has just posted to the top window comes first.
+    if (ask) ask(() => tracker.after(1, () => start(frame)));
+    else frame.postMessage?.(ASK, "*");
     setTimeout(() => start(frame), FRAME_ANSWER_MS);
   };
   onMessage(win, "spulAnswer", start);
@@ -1073,10 +1098,13 @@ function installInputs(
     trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
     trackLeaving(win, tracker, setTimeout);
   } else {
-    onMessage(win, "spulAsk", (page) => {
-      tracker.report();
-      page.postMessage?.(ANSWER, "*");
-    });
+    const ask = (answered: () => void) =>
+      tracker.after(ANSWER_CHECKS, () => {
+        tracker.report();
+        answered();
+      });
+    probeGlobal(win).ask = ask;
+    onMessage(win, "spulAsk", (page) => ask(() => page.postMessage?.(ANSWER, "*")));
     // What those within it report goes to the top.
     trackAddedFrames(win, tracker, later, setTimeout, () => {});
   }
