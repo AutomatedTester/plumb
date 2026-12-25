@@ -95,6 +95,11 @@ env = [
 [build.targets."npm:@spul/shop-next"]
 inputs = ["e2e/src", "examples/shop/suite"]
 deps = ["cargo:spul", "npm:shop-next", "npm:@spul/client", "npm:@spul/probe-node"]
+
+# The Nuxt shop: the suite on its production build (examples/shop-nuxt).
+[build.targets."npm:@spul/shop-nuxt"]
+inputs = ["e2e/src", "examples/shop/suite"]
+deps = ["cargo:spul", "npm:shop-nuxt", "npm:@spul/client", "npm:@spul/probe-node"]
 world = true
 env = [
   "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES", "SPUL_PROBE_NODE",
@@ -366,6 +371,15 @@ slice = "checkout"
 [world.overrides.fixtures.shop-angular]
 match = { url = "http://cart/*" }
 response = { dir = "examples/shop-angular/dist/shop-angular/browser", fallback = "index.html", except = ["/api/*"] }
+
+# The Nuxt shop runs whole. Only the mail provider is somebody else's.
+[[world.overrides]]
+tests = "@spul/shop-nuxt::*"
+slice = "shop-nuxt"
+
+[world.overrides.fixtures.shop-nuxt-mail]
+match = { method = "POST", url = "https://mail.example.com/send" }
+response = { status = 202 }
 
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
@@ -678,3 +692,25 @@ dir = "examples/shop-fastapi"
 inputs = [
   "examples/shop-fastapi/migrations", "examples/shop-fastapi/pyproject.toml", "examples/shop-fastapi/uv.lock",
 ]
+
+# The shop in Nuxt: one server, which also sends the receipts, and its
+# database, migrated by its own command.
+[services.shop-nuxt]
+start = ["node", ".output/server/index.mjs"]
+dir = "examples/shop-nuxt"
+runtime = "node"
+port = 4011
+database = "shop-nuxt"
+ready = "/healthz"
+env = { NODE_ENV = "production", NUXT_MAIL_URL = "https://mail.example.com/send" }
+
+[slices.shop-nuxt]
+services = ["shop-nuxt"]
+
+[databases.shop-nuxt]
+engine = "postgres"
+
+[databases.shop-nuxt.migrate]
+command = ["node", "node_modules/drizzle-kit/bin.cjs", "migrate"]
+dir = "examples/shop-nuxt"
+inputs = ["examples/shop-nuxt/drizzle.config.ts", "examples/shop-nuxt/server/database", "examples/shop-nuxt/pnpm-lock.yaml"]

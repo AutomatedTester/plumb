@@ -52,7 +52,7 @@
 // the next soon timer falls due goes with each report but the marks.
 
 import { HYDRATION, trackHydration } from "./hydration.ts";
-import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
+import { clockLink, probeGlobal, taskQueue, type ClockLink, type ProbeGlobal } from "./probe.ts";
 
 /** What the probe says that is no state of the page's. */
 type Said =
@@ -265,7 +265,7 @@ export class IdleTracker {
 
 /** The parts of a window the instrumentation touches. */
 interface IdleWindow {
-  fetch?: (input: unknown, init?: { method?: string }) => Promise<unknown>;
+  fetch?: (input: unknown, init?: RequestInit) => Promise<unknown>;
   XMLHttpRequest?: { prototype: XMLHttpRequest };
   setTimeout: (cb: unknown, ms?: number, ...args: unknown[]) => number;
   clearTimeout: (id: number | undefined) => void;
@@ -275,6 +275,7 @@ interface IdleWindow {
   MessageChannel?: typeof MessageChannel;
   top?: unknown;
   closed?: boolean;
+  postMessage?: (data: unknown, origin: string) => void;
   location?: { href: string };
   MutationObserver?: new (cb: (changes: Array<{ addedNodes: ArrayLike<CodeElement> }>) => void) => {
     observe: (target: unknown, options: unknown) => void;
@@ -308,6 +309,8 @@ interface AddedFrame {
   contentWindow?: object | null;
   src: string;
   loading?: string;
+  sandbox?: { contains(token: string): boolean };
+  hasAttribute?: (name: string) => boolean;
   addEventListener?: (type: "load", cb: () => void) => void;
 }
 
@@ -755,13 +758,30 @@ function trackCode(
 }
 
 /**
- * How many checks after a frame's load event its report on the loaded page
- * has arrived. The frame says how it stands as it loads, and looks again
- * after a drawn frame, as a page does: nothing orders its tasks and those of
- * the page it is in. A frame with no probe never reports, so there is no
- * answer to wait for.
+ * How many checks after its load event a frame that said it was loading has
+ * said how it stands since. A frame with no probe never does.
  */
 const REPORT_CHECKS = 3;
+
+/**
+ * What a page posts to a frame it added once that has loaded, and what the
+ * frame's probe answers after it has reported to the top window. Nothing
+ * else orders the frame's tasks and those of the page it is in. A frame of
+ * the page's own origin is asked by a call (`ProbeGlobal.ask`) instead: if
+ * the page writes the frame's document itself, the probe's listeners go,
+ * and the frame's own would hear the question.
+ */
+const ASK = { spulAsk: true } as const;
+const ANSWER = { spulAnswer: true } as const;
+
+/**
+ * How many checks a frame makes before it answers, for work that begins
+ * some tasks after it has loaded, such as an observer's.
+ */
+const ANSWER_CHECKS = 3;
+
+/** How long a frame has to answer. One with no probe never does. */
+export const FRAME_ANSWER_MS = 500;
 
 /**
  * How long a frame that was just added has to load. Nothing says that some
@@ -792,8 +812,38 @@ function onFrameLoad(win: IdleWindow, loaded: (frame: IdleWindow) => void): void
   );
 }
 
+/** The probe of a frame that is of the page's own origin. */
+function ownProbe(frame: IdleWindow): ProbeGlobal | undefined {
+  try {
+    return (frame as { __spulProbe?: ProbeGlobal }).__spulProbe;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Calls `heard` with each message of this kind that another window posts here. */
+function onMessage(
+  win: IdleWindow,
+  kind: "spulAsk" | "spulAnswer",
+  heard: (from: IdleWindow) => void,
+): void {
+  win.addEventListener(
+    "message",
+    (e?: unknown) => {
+      const event = e as
+        | { data?: Record<string, unknown> | null; source?: unknown; stopImmediatePropagation?: () => void }
+        | undefined;
+      if (event?.data?.[kind] !== true) return;
+      event.stopImmediatePropagation?.();
+      if (event.source) heard(event.source as IdleWindow);
+    },
+    { capture: true },
+  );
+}
+
 /**
- * Keeps the page busy from when an iframe is added until its load event, or
+ * Keeps the page busy from when an iframe is added until it has loaded and
+ * said how it stands, or for FRAME_ANSWER_MS after its load event, or
  * until the daemon says that no page is coming for it, or for FRAME_LOAD_MS.
  * That it reports does not end the wait: Firefox shows a blank page in it
  * first, whose probe has nothing to wait for. A lazy one may never load. An
@@ -816,7 +866,20 @@ function trackAddedFrames(
     started.add(frame);
     tracker.recheck();
   };
-  const loaded = (frame: object) => tracker.after(REPORT_CHECKS, () => start(frame));
+  const loaded = (frame: IdleWindow) => {
+    if (started.has(frame)) return;
+    const iframe = added().find((one) => one.contentWindow === frame);
+    if (iframe?.hasAttribute?.("sandbox") && !iframe.sandbox?.contains("allow-scripts")) {
+      tracker.after(REPORT_CHECKS, () => start(frame));
+      return;
+    }
+    const ask = ownProbe(frame)?.ask;
+    // What the frame has just posted to the top window comes first.
+    if (ask) ask(() => tracker.after(1, () => start(frame)));
+    else frame.postMessage?.(ASK, "*");
+    setTimeout(() => start(frame), FRAME_ANSWER_MS);
+  };
+  onMessage(win, "spulAnswer", start);
   // The load events of those in a page that has loaded are past.
   if (doc?.readyState === "complete") {
     for (const { contentWindow } of added()) if (contentWindow) started.add(contentWindow);
@@ -835,7 +898,7 @@ function trackAddedFrames(
           start(frame);
         }, FRAME_LOAD_MS);
         // The document's own listener goes when the page writes it anew.
-        iframe.addEventListener?.("load", () => loaded(frame));
+        iframe.addEventListener?.("load", () => loaded(frame as IdleWindow));
       }
       reasons.push(`iframe ${shortened(src || "about:blank")}`);
     }
@@ -1160,14 +1223,18 @@ export function installIdle(
     win.fetch = function (input, init) {
       const what = describeRequest(input, init);
       const end = tracker.begin(`fetch ${what}`);
+      const joinChain = clock.carry();
+      const signal = init?.signal ?? (input as { signal?: AbortSignal } | null)?.signal;
       try {
         return fetch.call(win, input, init).then(
           (r) => {
-            trackBody(r, what, tracker);
+            joinChain();
+            trackBody(r, what, signal, tracker, clock);
             end();
             return r;
           },
           (e: unknown) => {
+            if (!signal?.aborted) joinChain();
             end();
             throw e;
           },
@@ -1183,14 +1250,33 @@ export function installIdle(
   if (xhr) {
     const open = xhr.open;
     const send = xhr.send;
+    const abort = xhr.abort;
     const what = new WeakMap<XMLHttpRequest, string>();
+    /** Those on their way, and those listened to. */
+    const joins = new WeakMap<XMLHttpRequest, () => void>();
+    const heard = new WeakSet<XMLHttpRequest>();
+    // The first event of the task that brings an answer.
+    const answered = function (this: XMLHttpRequest) {
+      if (this.readyState !== 4) return;
+      joins.get(this)?.();
+      joins.delete(this);
+    };
     xhr.open = function (this: XMLHttpRequest, ...args: unknown[]) {
       what.set(this, `${String(args[0]).toUpperCase()} ${String(args[1])}`);
+      joins.delete(this);
+      // Listeners run in the order they came, so this one comes early.
+      if (!heard.has(this)) this.addEventListener("readystatechange", answered);
+      heard.add(this);
       return (open as (...a: unknown[]) => void).apply(this, args);
     } as typeof xhr.open;
+    xhr.abort = function (this: XMLHttpRequest) {
+      joins.delete(this);
+      return abort.call(this);
+    };
     xhr.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
       const end = tracker.begin(`xhr ${what.get(this) ?? "request"}`);
       this.addEventListener("loadend", end, { once: true });
+      joins.set(this, clock.carry());
       try {
         return send.call(this, body);
       } catch (e) {
@@ -1465,6 +1551,13 @@ function installInputs(
     trackAddedFrames(win, tracker, later, setTimeout, trackFrames(win, tracker, later, setTimeout));
     trackLeaving(win, tracker, setTimeout);
   } else {
+    const ask = (answered: () => void) =>
+      tracker.after(ANSWER_CHECKS, () => {
+        tracker.report();
+        answered();
+      });
+    probeGlobal(win).ask = ask;
+    onMessage(win, "spulAsk", (page) => ask(() => page.postMessage?.(ANSWER, "*")));
     // What those within it report goes to the top.
     trackAddedFrames(win, tracker, later, setTimeout, () => {});
   }
@@ -1716,7 +1809,13 @@ function scrollableBy(win: IdleWindow, event: unknown): ScrollBox[] {
 const BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
 
 /** Keeps a response pending while the app reads its body. */
-function trackBody(response: unknown, what: string, tracker: IdleTracker): void {
+function trackBody(
+  response: unknown,
+  what: string,
+  signal: AbortSignal | null | undefined,
+  tracker: IdleTracker,
+  clock: ClockLink,
+): void {
   if (typeof response !== "object" || response === null) return;
   const r = response as Record<string, unknown>;
   for (const name of BODY_READERS) {
@@ -1724,9 +1823,14 @@ function trackBody(response: unknown, what: string, tracker: IdleTracker): void 
     if (typeof read !== "function") continue;
     r[name] = (...args: unknown[]) => {
       const end = tracker.begin(`read ${what}`);
+      const joinChain = clock.carry();
+      const isRead = () => {
+        if (!signal?.aborted) joinChain();
+        end();
+      };
       try {
         const reading = (read as (...a: unknown[]) => Promise<unknown>).apply(response, args);
-        reading.then(end, end);
+        reading.then(isRead, isRead);
         return reading;
       } catch (e) {
         end();
