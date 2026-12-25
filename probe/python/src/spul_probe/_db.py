@@ -20,6 +20,7 @@ back, reading a type's codec), and those Django and psycopg's pools make to
 set a connection up or check that it works, are neither work nor recorded.
 """
 
+import contextlib
 import contextvars
 import functools
 import re
@@ -36,6 +37,17 @@ _INTERNAL = ("reset", "_reset", "_introspect_types", "_introspect_type")
 
 #: A quoted literal or name, which is kept as it is, or a run of whitespace.
 _TOKENS = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|[ \t\n\r\f\v]+""")
+
+
+@contextlib.contextmanager
+def its_own(own=True):
+    """Marks the queries run meanwhile as a library's own, or, inside such,
+    as the application's again."""
+    token = _internal.set(own)
+    try:
+        yield
+    finally:
+        _internal.reset(token)
 
 
 def statement_of(text):
@@ -152,11 +164,8 @@ def _its_own(method):
 
     @functools.wraps(method)
     async def run(*args, **kwargs):
-        token = _internal.set(True)
-        try:
+        with its_own():
             return await method(*args, **kwargs)
-        finally:
-            _internal.reset(token)
 
     return run
 
@@ -194,20 +203,17 @@ def _own_methods(Wrapper, *names):
             setattr(Wrapper, name, _its_own_sync(method))
 
 
-def _own_check(Pool, its_own):
+def _own_check(Pool, mark):
     check = getattr(Pool, "check_connection", None)
     if check is not None:
-        Pool.check_connection = staticmethod(its_own(check))
+        Pool.check_connection = staticmethod(mark(check))
 
 
 def _its_own_sync(method):
     @functools.wraps(method)
     def run(*args, **kwargs):
-        token = _internal.set(True)
-        try:
+        with its_own():
             return method(*args, **kwargs)
-        finally:
-            _internal.reset(token)
 
     return run
 

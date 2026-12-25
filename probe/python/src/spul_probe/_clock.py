@@ -56,6 +56,7 @@ LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "gunicorn", "httpcore", "
 SERVERS = (
     "aiohttp.worker",
     "django.utils.autoreload",
+    "django_tasks_db.management.commands.db_worker",
     "gunicorn.arbiter",
     "gunicorn.workers.base",
     "gunicorn.workers.gasgi",

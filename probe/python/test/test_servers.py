@@ -123,6 +123,7 @@ class Daemon:
 
     def __init__(self):
         self.processes = []
+        self.seed = 7
 
     async def __aenter__(self):
         app = web.Application()
@@ -140,7 +141,7 @@ class Daemon:
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         process = Process(socket, json.loads((await socket.receive()).data))
-        welcome = {"type": "welcome", "session": "s1", "clock": "virtual", "now_ms": START, "seed": 7, "periodic": []}
+        welcome = {"type": "welcome", "session": "s1", "clock": "virtual", "now_ms": START, "seed": self.seed, "periodic": []}
         await socket.send_json(welcome)
         self.processes.append(process)
         async for message in socket:
@@ -173,6 +174,8 @@ def free_port():
 
 class Server:
     """A server's program, with the probe loaded in it."""
+
+    probe_path = SRC
 
     def __init__(self, daemon, dir, *args):
         self.port = free_port()
