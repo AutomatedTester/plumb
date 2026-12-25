@@ -217,7 +217,7 @@ pub(crate) fn reads(root: &Path, project: &Project, entries: &[PathBuf]) -> Tool
 
 /// Whether the module `file` has something that an `NgModule` declares.
 fn in_a_module(file: &Path) -> bool {
-    if file.extension().is_none_or(|e| e != "ts") {
+    if file.extension() != Some("ts".as_ref()) {
         return false;
     }
     let text = std::fs::read_to_string(file).unwrap_or_default();
