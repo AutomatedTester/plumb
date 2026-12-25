@@ -35,15 +35,21 @@ module SpulProbe
 
         # Read now: a job queued again has these set back to what they were.
         found = Job.new(job.queue_name || "default", job.class.name || "job", job.job_id)
-        at = job.scheduled_at && due(job.scheduled_at)
+        at = job.scheduled_at && Job.due(job.scheduled_at)
         after_commit(table) { Service.current&.jobs&.queued(found, at:) }
       end
 
-      private
+      # Takes jobs off Solid Queue, which is what the block does: those with
+      # these ids in its table.
+      def cancelling(ids)
+        probe = Service.current
+        return yield unless probe&.connected?
 
-      # The first whole millisecond in which a queue finds a job due then. It
-      # compares microseconds, which is as much as a database keeps.
-      def due(time) = (time.to_r.round(6) * 1000).ceil
+        rows = Postgres.quietly { ::SolidQueue::Job.where(id: ids).order(:id).pluck(:queue_name, :class_name, :active_job_id) }
+        yield.tap { after_commit(true) { rows.each { |row| probe.jobs.cancelled(Job.new(*row)) } } }
+      end
+
+      private
 
       def after_commit(table, &)
         if table && defined?(::ActiveRecord) && ::ActiveRecord.respond_to?(:after_all_transactions_commit)
@@ -99,6 +105,17 @@ module SpulProbe
       end
     end
 
+    # A job taken off Solid Queue. One that failed for good is off it already.
+    module Discard
+      def discard = type == :failed ? super : ActiveJob.cancelling([job_id]) { super }
+    end
+
+    module DiscardAll
+      private
+
+      def discard_jobs(ids) = type == :failed ? super : ActiveJob.cancelling(ids) { super }
+    end
+
     # What goes wrong in a job, before retry_on or discard_on deals with it.
     module Execution
       def rescue_with_handler(exception, ...)
@@ -124,6 +141,10 @@ module SpulProbe
       Constants.on("ActiveJob::Enqueuing") { |enqueuing| enqueuing.prepend(Enqueuing) }
       Constants.on("ActiveJob::Continuable") { |continuable| continuable.prepend(Continuable) }
       Constants.on("SolidQueue::Job") { |jobs| jobs.singleton_class.prepend(SolidQueue) }
+      Constants.on("SolidQueue::Execution") do |execution|
+        execution.prepend(Discard)
+        execution.singleton_class.prepend(DiscardAll)
+      end
       Constants.on("ActiveJob::Execution") { |execution| execution.prepend(Execution) }
       Constants.on("ActiveJob::Execution::ClassMethods") { |methods| methods.prepend(Execute) }
     end

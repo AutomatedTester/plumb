@@ -79,13 +79,17 @@ SpulProbe.job("mail", "send-receipt", order.id).queued # once it is queued
 SpulProbe.job("mail", "send-receipt", id).run { deliver(id) }
 ```
 
+`queued(at: time)` is for one that is not to run before then, and `cancelled`
+for one taken off the queue before it started.
+
 Active Job's jobs need none of this. Each is recorded, whichever queue it is
 on, once the queue has it, and when it starts and ends. On a queue that is a
 table (Solid Queue, GoodJob, Delayed Job, Que) that is once the transaction
 it was queued in is committed. So are the jobs Solid Queue queues itself: its
 recurring tasks, and what a batch ends with. It carries its trace along with its arguments, so
 it runs in that trace in another process too. A job queued for later is work
-once the clock gets to its time. One that `retry_on` or `discard_on` handled,
+once the clock gets to its time, which its record gives. One taken off Solid
+Queue before it starts (`discard`) is recorded as cancelled. One that `retry_on` or `discard_on` handled,
 or that goes on later from the step that failed, is recorded as failed, with
 its error. What Solid Queue and other queues
 look up for themselves, over and over on real time, is not recorded.
