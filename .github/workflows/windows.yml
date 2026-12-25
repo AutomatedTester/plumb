@@ -40,8 +40,11 @@ jobs:
       matrix:
         include:
           # Everything but the parts below, and the static checks.
-          - { part: spul ci, filter: "!cargo:,!npm:@spul/skill-scenarios" }
-          - { part: skills, filter: "npm:@spul/skill-scenarios" }
+          - { part: spul ci, filter: "!cargo:,!npm:@spul/skill-scenarios,!npm:@spul/checkout" }
+          - { part: checkout, filter: "npm:@spul/checkout" }
+          # The scenarios play one at a time, so two machines share the files.
+          - { part: skills 1, filter: "npm:@spul/skill-scenarios", node: "--test-shard=1/2" }
+          - { part: skills 2, filter: "npm:@spul/skill-scenarios", node: "--test-shard=2/2" }
           - { part: Rust engine, filter: "cargo:spul-engine" }
           - { part: Rust act and browser, filter: "cargo:spul-act,cargo:spul-browser" }
           - { part: "Rust build, gaps and bench", filter: "cargo:spul-build,cargo:spul-gaps,cargo:spul-bench" }
@@ -112,7 +115,8 @@ jobs:
         env:
           FILTER: ${{ matrix.filter }}
           # The plays with a step cut out run on Linux.
-          SPUL_SKILL_REPLAYS: ${{ matrix.part == 'skills' && '0' || '' }}
+          SPUL_SKILL_REPLAYS: ${{ startsWith(matrix.part, 'skills') && '0' || '' }}
+          NODE_OPTIONS: ${{ matrix.node }}
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
