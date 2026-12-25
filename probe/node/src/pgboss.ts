@@ -159,6 +159,26 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
     }
   };
 
+  // The jobs sent, or failed and perhaps queued again, that are still to be
+  // reported so. A job that starts here waits for its own report, and for
+  // those of failed ones, as it may be what one of them left. A job is then
+  // always recorded queued before it is started. (The daemon sees to that
+  // for a job another process starts.)
+  const reporting = new Map<Promise<void>, { failed: boolean; jobs: ReadonlySet<string> }>();
+  const toReport = (jobs: string[], failed = false) => {
+    let done = () => {};
+    const it = new Promise<void>((resolve) => (done = resolve));
+    reporting.set(it, { failed, jobs: new Set(jobs) });
+    return () => {
+      reporting.delete(it);
+      done();
+    };
+  };
+  const reported = async (jobs: string[]) => {
+    const theirs = [...reporting].filter(([, it]) => it.failed || jobs.some((id) => it.jobs.has(id)));
+    await Promise.all(theirs.map(([it]) => it));
+  };
+
   /**
    * Calls `then` once what was done through `db` can be seen by others: at
    * once without a `db`, and when the application's transaction has ended
@@ -180,6 +200,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
         if (rows[0]?.status !== "in progress") return then();
         await new Promise<void>((resolve) => own.setTimeout(resolve, COMMIT_POLL_MS));
       }
+      lost();
     };
     void look(() =>
       ended().catch((e) => {
@@ -191,8 +212,10 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
 
   /** Reports the jobs in `sending` that are there once they can be seen, and takes back the rest. */
   const report = (manager: Manager, queue: string, sending: Map<string, () => void>, db: Database | undefined) => {
+    const done = toReport([...sending.keys()].map((id) => keyOf(queue, id)));
     const takeBack = () => {
       for (const undo of sending.values()) undo();
+      done();
     };
     const then = async () => {
       try {
@@ -336,6 +359,14 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
   // had it is done with it, so each has its runs, the oldest first.
   const running = new Map<string, Array<{ run: Run; retries: number }>>();
   const traces = new Map<string, Trace | undefined>();
+  // The jobs that have failed, and may be queued again.
+  const failing = new Map<string, () => void>();
+  const over = (queue: string, ids: string[]) => {
+    for (const key of ids.map((id) => keyOf(queue, id))) {
+      failing.get(key)?.();
+      failing.delete(key);
+    }
+  };
   const start = (queue: string, it: PgBossJob) => {
     const key = keyOf(queue, it.id);
     const run = job(queue, it.id).started(traces.get(key));
@@ -356,7 +387,7 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       if (its.length > 1) running.set(keyOf(queue, id), its.slice(1));
       else running.delete(keyOf(queue, id));
     }
-    if (!runs.size) return;
+    if (!runs.size) return over(queue, ids);
     await look(async () => {
       const rows = await byId(manager, queue, [...runs.keys()]);
       for (const row of rows) {
@@ -380,13 +411,15 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
       run.finished();
       run.end();
     }
+    over(queue, ids);
   };
 
   patch("work", (work) => (manager, name: string, ...args: unknown[]) => {
     const at = args.length === 1 ? 0 : 1;
     const handler = args[at];
     if (internal(name) || typeof handler !== "function") return work(manager, name, ...args);
-    args[at] = (jobs: PgBossJob[], ...rest: unknown[]) => {
+    args[at] = async (jobs: PgBossJob[], ...rest: unknown[]) => {
+      await reported(jobs.map((it) => keyOf(name, it.id)));
       const found = jobs.map((it) => start(name, it).trace);
       // Jobs handled together belong to one trace only if all of them do.
       const trace = found.every((it) => it?.trace_id === found[0]?.trace_id) ? found[0] : undefined;
@@ -439,8 +472,28 @@ export function instrumentPgBoss(modules: PgBossModules, probe: BossProbe): void
   });
   for (const method of ["complete", "fail"] as const) {
     patch(method, (settle) => async (manager, name: string, id: unknown, data: unknown, ...rest: unknown[]) => {
-      const result = await quietly(() => settle(manager, name, id, data, ...rest));
       const ids = idsOf(id);
+      if (method === "fail") {
+        for (const id of ids) {
+          const key = keyOf(name, id);
+          const run = running.get(key)?.[0]?.run;
+          if (!run || failing.has(key)) continue;
+          // It may be queued again, and claimed, before this has looked.
+          const done = toReport([key], true);
+          const undo = probe.trace.run(run.trace, () => job(name, id).queuing());
+          failing.set(key, () => {
+            undo();
+            done();
+          });
+        }
+      }
+      let result: unknown;
+      try {
+        result = await quietly(() => settle(manager, name, id, data, ...rest));
+      } catch (e) {
+        over(name, ids);
+        throw e;
+      }
       for (const id of ids) {
         const run = running.get(keyOf(name, id))?.[0]?.run;
         if (method === "complete") run?.finished();

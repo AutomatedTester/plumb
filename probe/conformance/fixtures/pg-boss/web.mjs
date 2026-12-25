@@ -34,6 +34,7 @@ const routes = {
 const server = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
+  res.setHeader("content-type", "application/json");
   try {
     const answer = await routes[`${req.method} ${req.url}`](JSON.parse(body));
     res.end(JSON.stringify(answer));
