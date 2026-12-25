@@ -197,7 +197,6 @@ class TestVirtualClock:
     def test_released_the_clock_runs_on_and_waiting_timers_go_back_to_their_loop(self):
         self.lt.loop.time = self.clock.monotonic  # what install does for every loop
         ran = threading.Event()
-        self.lt.loop.time = self.clock.monotonic  # what install does for every loop
         self.at(5, ran.set)
         self.clock.release()
         assert self.clock.released
