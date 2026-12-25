@@ -98,9 +98,16 @@ const FIRST_ID = 2 ** 40;
 export class VirtualTimer {
   #clock: VirtualClock;
   #timer: Timer;
+  /**
+   * When it was started, on the runtime's clock in Node.js. Nothing here
+   * reads it, since timers due together run together. Next.js looks for it,
+   * and sets it, to be sure that they do.
+   */
+  _idleStart: number;
   constructor(clock: VirtualClock, timer: Timer) {
     this.#clock = clock;
     this.#timer = timer;
+    this._idleStart = Math.trunc(clock.now - clock.start);
   }
   ref(): this {
     this.#clock.setRef(this.#timer, true);
@@ -482,8 +489,13 @@ export function virtualDate(RealDate: DateConstructor, now: () => number): DateC
     return Reflect.construct(RealDate, args.length ? args : [now()], new.target);
   }
   Object.setPrototypeOf(VirtualDate, RealDate);
+  // Its own properties too, and not only by inheritance: Next.js copies them
+  // to a Date of its own.
+  const own = Object.getOwnPropertyDescriptors(RealDate) as PropertyDescriptorMap;
+  own.now = { ...own.now, value: () => now() };
+  delete own.prototype;
+  Object.defineProperties(VirtualDate, own);
   VirtualDate.prototype = RealDate.prototype;
-  VirtualDate.now = () => now();
   return VirtualDate as unknown as DateConstructor;
 }
 
