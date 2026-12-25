@@ -497,3 +497,36 @@ fn what_spul_keeps_in_the_package_at_the_root_is_not_its_output() {
     fs::write(t.path().join("target/spul/timelines/r-1.jsonl"), "").unwrap();
     assert_eq!(build(), ItemOutcome::Skipped);
 }
+
+#[test]
+fn a_package_with_another_inside_it_runs_its_own_script_alone() {
+    // With the real npm, to which a directory is every package in it.
+    let t = repo(&[
+        (
+            "package.json",
+            r#"{"private":true,"workspaces":["shop","shop/skills","bare"]}"#,
+        ),
+        (
+            "shop/package.json",
+            r#"{"name":"shop","version":"1.0.0","scripts":{"build":"node -e \"\""}}"#,
+        ),
+        (
+            "shop/skills/package.json",
+            r#"{"name":"skills","version":"1.0.0"}"#,
+        ),
+        (
+            "bare/package.json",
+            r#"{"scripts":{"build":"node -e \"\""}}"#,
+        ),
+    ]);
+    let params = BuildRunParams {
+        targets: Some(vec!["npm:shop".into(), "npm:bare".into()]),
+        max_bytes: None,
+    };
+    let driver = Driver::new(t.path()).with_adapter(Npm::new(t.path()));
+    let items = driver.build(&params).unwrap().items;
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item.outcome, ItemOutcome::Pass, "{item:?}");
+    }
+}
