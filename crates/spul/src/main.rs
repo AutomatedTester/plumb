@@ -90,7 +90,7 @@ enum Command {
     },
     /// Build everything, then test everything. Stops if the build fails.
     Ci {
-        /// Test only a part, so that several machines can share the work.
+        /// Build and test only a part, so that several machines can share the work.
         /// Read as `spul test --filter`. A part that only leaves targets
         /// out, such as `!cargo:`, also runs the static checks.
         #[arg(long)]
@@ -759,12 +759,14 @@ async fn main() -> ExitCode {
             .await
         }
         Command::Ci { filter, daemon } => {
+            let mut build = json!({});
             let mut params = json!({"selection": "all"});
             if let Some(f) = filter {
+                build["filter"] = json!(f);
                 params["filter"] = json!(f);
             }
             client_run(daemon, |mut c| async move {
-                let built = run(&mut c, "build", Method::BuildRun, json!({})).await?;
+                let built = run(&mut c, "build", Method::BuildRun, build).await?;
                 if built != 0 {
                     return Ok(built);
                 }

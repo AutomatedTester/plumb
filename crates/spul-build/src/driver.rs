@@ -267,13 +267,11 @@ impl Driver {
         Ok(self.plan()?.0)
     }
 
-    /// Builds the named targets, or every target. One that is as its last
+    /// Builds the named targets, or every target; with a `filter`, those of
+    /// them it keeps, as [`Filter`] reads it, and all they depend on. One that is as its last
     /// build from the same inputs left it is skipped, where its adapter can
     /// tell.
     pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
-        if params.filter.is_some() {
-            return Err(ToolError::NotImplemented("a build's filter"));
-        }
         let (graph, owner) = self.plan()?;
         let targets: Vec<String> = match &params.targets {
             Some(named) => {
@@ -285,6 +283,10 @@ impl Driver {
                 named.clone()
             }
             None => graph.nodes().flat_map(|n| n.members.clone()).collect(),
+        };
+        let targets = match &params.filter {
+            Some(filter) => kept_with_deps(&graph, &targets, filter)?,
+            None => targets,
         };
         let targets: Vec<String> = targets
             .into_iter()
@@ -328,6 +330,7 @@ impl Driver {
         let filter = Filter::new(params.filter.as_deref().unwrap_or_default());
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
+        let mut kept = false;
         // What each node reports, in dependency order: its remembered
         // items when it is skipped, else the slot its run fills in.
         let mut slots: Vec<Option<Vec<RunItem>>> = Vec::new();
@@ -342,6 +345,7 @@ impl Driver {
             if !filter.keeps(node.members.iter().map(String::as_str)) {
                 continue;
             }
+            kept = true;
             if params.selection == Selection::Affected {
                 if let Some(last) = results
                     .nodes
@@ -368,6 +372,11 @@ impl Driver {
                 .or_default()
                 .push((slots.len(), node));
             slots.push(None);
+        }
+        if let Some(named) = params.filter.as_ref().filter(|_| !kept) {
+            if !filter.keeps_checks() {
+                return Err(keeps_nothing(named));
+            }
         }
         let mut tested = Vec::new();
         // The nodes whose tests failed in this run, with the first that did.
@@ -579,6 +588,35 @@ impl Driver {
 /// The nodes of one wave to run, by adapter, each with its slot in the
 /// report.
 type Wave<'a> = BTreeMap<usize, Vec<(usize, &'a crate::graph::Node)>>;
+
+/// The targets a filter keeps, with everything they depend on, in the
+/// graph's order.
+fn kept_with_deps(graph: &Graph, targets: &[String], filter: &str) -> ToolResult<Vec<String>> {
+    let terms = Filter::new(filter);
+    let nodes: Vec<_> = graph.nodes().collect();
+    let mut wanted: BTreeSet<&str> = nodes
+        .iter()
+        .filter(|n| n.members.iter().any(|m| targets.contains(m)))
+        .filter(|n| terms.keeps(n.members.iter().map(String::as_str)))
+        .map(|n| n.id.as_str())
+        .collect();
+    if wanted.is_empty() && !terms.keeps_checks() {
+        return Err(keeps_nothing(filter));
+    }
+    // A node comes after all it depends on.
+    for node in nodes.iter().rev() {
+        if wanted.contains(node.id.as_str()) {
+            wanted.extend(node.deps.iter().map(String::as_str));
+        }
+    }
+    let wanted = nodes.iter().filter(|n| wanted.contains(n.id.as_str()));
+    Ok(wanted.flat_map(|n| n.members.clone()).collect())
+}
+
+/// Nothing built or tested is not a pass.
+fn keeps_nothing(filter: &str) -> ToolError {
+    ToolError::Internal(format!("no target's name fits the filter {filter}"))
+}
 
 /// The nodes that depend on some of `failed`, each with those of them that
 /// nothing else in `failed` explains: what failed below a failure is not a

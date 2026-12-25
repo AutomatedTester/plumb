@@ -64,7 +64,8 @@ declared in `spul.toml`. `spul test --filter <package>` builds it anyway.
 between them, less those of a term that starts with `!`. A filter of only
 such terms, such as `!cargo:`, keeps everything else, the static checks
 included, so `spul ci --filter` can split the work between machines and
-leave nothing out.
+leave nothing out. It builds only the targets it keeps and what they depend
+on, by the build graph. A filter that keeps nothing is a tool error.
 
 A run is recorded as a timeline under `target/spul/timelines`. With
 `SPUL_TIMINGS=1` it also logs how long each cargo, npm and Python command
