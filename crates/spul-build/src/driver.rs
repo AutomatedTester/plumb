@@ -1402,7 +1402,54 @@ mod tests {
         assert_eq!(filtered("app,tool"), ["test fake:app", "test fake:tool"]);
         assert_eq!(filtered("app, tool"), ["test fake:app", "test fake:tool"]);
         assert_eq!(filtered("fake:,!lib"), ["test fake:app", "test fake:tool"]);
-        assert_eq!(filtered("!app,app"), Vec::<String>::new());
+    }
+
+    /// Nothing tested is not a pass: the name may be misspelt.
+    #[test]
+    fn a_filter_that_keeps_nothing_is_a_tool_error() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        for filter in ["ghost", "!app,app"] {
+            let filter = Some(filter.to_string());
+            let test = d.test(&TestRunParams {
+                selection: Selection::Affected,
+                filter: filter.clone(),
+                max_bytes: None,
+            });
+            for r in [d.build(&only(filter.clone())), test] {
+                let said = r.unwrap_err().to_string();
+                assert!(said.contains(filter.as_deref().unwrap()), "{said}");
+            }
+        }
+    }
+
+    fn only(filter: Option<String>) -> BuildRunParams {
+        BuildRunParams {
+            filter,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_filtered_build_takes_in_what_it_needs() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let built = |params: BuildRunParams| {
+            d.build(&params).unwrap();
+            repo.fake.calls()
+        };
+        assert_eq!(built(only(Some("tool".into()))), ["build fake:tool"]);
+        assert_eq!(built(only(Some("app".into()))), ["build fake:lib,fake:app"]);
+        assert_eq!(
+            built(only(Some("!tool,!lib".into()))),
+            ["build fake:lib,fake:app"],
+            "what one kept target needs is built even if it is left out itself"
+        );
+        let named = BuildRunParams {
+            targets: Some(vec!["fake:lib".into(), "fake:tool".into()]),
+            ..only(Some("!lib".into()))
+        };
+        assert_eq!(built(named), ["build fake:tool"]);
     }
 
     /// So that the parts a run is split into leave nothing out between them.
