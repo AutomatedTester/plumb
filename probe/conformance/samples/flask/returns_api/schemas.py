@@ -6,8 +6,8 @@ order_number = validate.Range(min=1, max=MAX_INT)
 
 
 class ReturnItemSchema(Schema):
-    # Postgres keeps no NUL in a text.
-    sku = fields.String(required=True, validate=validate.Regexp(r"[^\0]+\Z", error="Not a product."))
+    # Postgres keeps no NUL in a text, nor half a surrogate pair.
+    sku = fields.String(required=True, validate=validate.Regexp(r"[^\0\ud800-\udfff]+\Z", error="Not a product."))
     quantity = fields.Integer(required=True, strict=True, validate=validate.Range(min=1, max=99))
 
 
