@@ -1,15 +1,15 @@
-//! The TypeScript adapter: npm workspace packages, with edges from their
-//! declared dependencies and from the imports in their sources. Builds run
-//! each package's `build` script (its own `tsc`); tests run its `test`
-//! script with `node:test` reporting JUnit.
+//! The TypeScript adapter: the packages of every JavaScript project in the
+//! repository (`projects.rs` finds them), with edges from their declared
+//! dependencies and from the imports in their sources. Builds run each
+//! package's `build` script (its own `tsc`) with the package manager the
+//! project uses: npm, pnpm or Yarn. Tests run its `test` script with
+//! `node:test` reporting JUnit.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde::Deserialize;
 use spul_protocol::{
     protocol::{ItemOutcome, RunItem},
     tool::{ToolError, ToolResult},
@@ -17,15 +17,31 @@ use spul_protocol::{
 
 use crate::built::{Built, Files};
 use crate::driver::Config;
+use crate::projects::{self, Manager, Package};
 use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
 
-/// Files at the workspace root that feed every package's hash.
+/// Files at a project's root that feed the hash of each of its packages:
+/// what is installed, how, and what their compilers share.
 pub const ROOT_INPUTS: &[&str] = &[
     "package.json",
     "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    ".pnpmfile.cjs",
+    "yarn.lock",
+    ".yarnrc.yml",
+    ".npmrc",
     "tsconfig.base.json",
     "tsconfig.json",
 ];
+
+/// The scripts that run a package's tests, the first it has: some starters,
+/// such as Vue's, leave `test` for the person to choose.
+const TEST: &[&str] = &["test", "test:unit"];
+
+/// The names starters give the script that checks types.
+const TYPECHECK: &[&str] = &["typecheck", "type-check", "check-types"];
 
 /// Source extensions scanned for imports.
 pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -33,9 +49,10 @@ pub const SOURCE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx",
 #[derive(Debug, Clone)]
 pub struct Npm {
     root: PathBuf,
-    npm: OsString,
     commands: Commands,
     built: Built,
+    /// Where the package managers are, when not on the `PATH`.
+    managers: Option<PathBuf>,
 }
 
 impl Npm {
@@ -44,9 +61,15 @@ impl Npm {
         Npm {
             built: Built::new(root.join("target/spul/npm-built.json")),
             root,
-            npm: if cfg!(windows) { "npm.cmd" } else { "npm" }.into(),
             commands: Commands::default(),
+            managers: None,
         }
+    }
+
+    /// Takes npm, pnpm and Yarn from `dir` instead of the `PATH`.
+    pub fn with_managers_in(mut self, dir: impl Into<PathBuf>) -> Npm {
+        self.managers = Some(dir.into());
+        self
     }
 }
 
@@ -66,18 +89,12 @@ impl BuildAdapter for Npm {
         let node = crate::timing::noted(&self.commands, "node --version", &mut node, None)
             .map_err(|e| internal(format!("cannot run node: {e}")))?;
         let node = format!("node {}", String::from_utf8_lossy(&node.stdout).trim());
-        let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
-        let mut root_inputs: Vec<PathBuf> = ROOT_INPUTS
-            .iter()
-            .map(|f| self.root.join(f))
-            .filter(|p| p.is_file())
-            .collect();
-        root_inputs.sort();
         packages
             .iter()
             .map(|p| {
-                let (mut inputs, deps) = p.reads(&names)?;
-                inputs.extend(root_inputs.iter().cloned());
+                let (mut inputs, deps) = p.reads(&packages)?;
+                let shared = ROOT_INPUTS.iter().map(|f| p.project.join(f));
+                inputs.extend(shared.filter(|f| f.is_file()));
                 inputs.sort();
                 inputs.dedup();
                 Ok(Target {
@@ -139,11 +156,11 @@ impl BuildAdapter for Npm {
     fn check(&self) -> ToolResult<Vec<RunItem>> {
         let mut items = Vec::new();
         for p in self.packages()? {
-            if !p.manifest.scripts.contains_key("typecheck") {
+            let Some(script) = p.manifest.script(TYPECHECK) else {
                 continue;
-            }
+            };
             let name = format!("check: npm typecheck {}", p.name);
-            let out = self.npm(&["run", "typecheck"], &p, None)?;
+            let out = self.script(script, &p, None)?;
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
@@ -164,21 +181,30 @@ impl BuildAdapter for Npm {
 
 pub(crate) const PREFIX: &str = "npm:";
 
-struct Package {
-    name: String,
-    dir: PathBuf,
-    manifest: Manifest,
-}
-
 impl Package {
-    /// The files of the package, and the targets among the packages `names`
+    /// The files of the package, and the targets among the packages `all`
     /// that it declares or its sources import.
-    fn reads(&self, names: &BTreeSet<&str>) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
+    fn reads(&self, all: &[Package]) -> ToolResult<(Vec<PathBuf>, BTreeSet<String>)> {
+        // Those installed with it are linked to it by name. Another project's
+        // is only what its manifest says to take from a directory: any other
+        // package of that name comes from the registry.
+        let beside = all.iter().filter(|p| p.project == self.project);
+        let mut names: BTreeSet<&str> = beside.map(|p| p.name.as_str()).collect();
+        let local = |wanted: &str| {
+            let kinds = ["file:", "link:", "portal:", "workspace:"];
+            kinds.iter().any(|kind| wanted.starts_with(kind))
+        };
+        let linked = self.manifest.declared().filter(|(_, wanted)| local(wanted));
+        let linked: BTreeSet<&str> = linked.map(|(name, _)| name).collect();
+        let all = all.iter().map(|p| p.name.as_str());
+        names.extend(all.filter(|name| linked.contains(name)));
+
         // A Python project inside a package is the Python adapter's.
         let files = files::walk(&self.dir, &["package.json", "pyproject.toml"])?;
         let mut deps: BTreeSet<String> = self
             .manifest
             .declared()
+            .map(|(name, _)| name)
             .filter(|d| names.contains(d))
             .map(|d| format!("{PREFIX}{d}"))
             .collect();
@@ -195,120 +221,53 @@ impl Package {
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    workspaces: Option<Workspaces>,
-    #[serde(default)]
-    scripts: BTreeMap<String, String>,
-    #[serde(default)]
-    bin: Option<serde_json::Value>,
-    #[serde(default)]
-    dependencies: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    dev_dependencies: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    peer_dependencies: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    optional_dependencies: BTreeMap<String, serde_json::Value>,
-}
-
-impl Manifest {
-    fn declared(&self) -> impl Iterator<Item = &str> {
-        self.dependencies
-            .keys()
-            .chain(self.dev_dependencies.keys())
-            .chain(self.peer_dependencies.keys())
-            .chain(self.optional_dependencies.keys())
-            .map(String::as_str)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Workspaces {
-    List(Vec<String>),
-    Object { packages: Vec<String> },
-}
-
-fn read_manifest(path: &Path) -> ToolResult<Manifest> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| internal(format!("cannot read {}: {e}", path.display())))?;
-    serde_json::from_str(&text).map_err(|e| internal(format!("bad {}: {e}", path.display())))
-}
-
 impl Npm {
-    /// The directory of the workspace package called `name`, or `None` when
-    /// no workspace package has that name.
+    /// Whether there is any JavaScript project in the repository. A directory
+    /// that cannot be read counts, so that its error is reported, not ignored.
+    pub fn has_projects(&self) -> bool {
+        projects::any(&self.root)
+    }
+
+    /// The directory of the package called `name`, or `None` when no package
+    /// has that name.
     pub fn package_dir(&self, name: &str) -> ToolResult<Option<PathBuf>> {
-        Ok(self
-            .packages()?
-            .into_iter()
-            .find(|p| p.name == name)
-            .map(|p| p.dir))
+        let named = |all: Vec<Package>| all.into_iter().find(|p| p.name == name).map(|p| p.dir);
+        // Most are the root project's, and finding the others reads every
+        // directory.
+        match named(projects::at_the_root(&self.root)?) {
+            Some(dir) => Ok(Some(dir)),
+            None => Ok(named(self.packages()?)),
+        }
     }
 
     fn packages(&self) -> ToolResult<Vec<Package>> {
-        let root = read_manifest(&self.root.join("package.json"))?;
-        let patterns = match root.workspaces {
-            Some(Workspaces::List(l)) | Some(Workspaces::Object { packages: l }) => l,
-            None => return Err(internal("the root package.json has no workspaces")),
-        };
-        let mut dirs = BTreeSet::new();
-        for pattern in &patterns {
-            let pattern = pattern.trim_end_matches('/');
-            if let Some(parent) = pattern.strip_suffix("/*") {
-                let parent = self.root.join(parent);
-                let entries = std::fs::read_dir(&parent)
-                    .map_err(|e| internal(format!("cannot read {}: {e}", parent.display())))?;
-                for e in entries.flatten() {
-                    if e.path().join("package.json").is_file() {
-                        dirs.insert(e.path());
-                    }
-                }
-            } else if pattern.contains('*') {
-                return Err(internal(format!(
-                    "unsupported workspaces pattern {pattern}: use a path or dir/*"
-                )));
-            } else {
-                dirs.insert(self.root.join(pattern));
-            }
-        }
-        dirs.into_iter()
-            .map(|dir| {
-                let manifest = read_manifest(&dir.join("package.json"))?;
-                let name = manifest
-                    .name
-                    .clone()
-                    .ok_or_else(|| internal(format!("{} has no name", dir.display())))?;
-                Ok(Package {
-                    name,
-                    dir,
-                    manifest,
-                })
-            })
-            .collect()
+        projects::packages(&self.root)
     }
 
-    /// Runs `npm <args>` in `p`; with `test`, its node test runs report
-    /// JUnit into those reports and see the dependency hash, if any.
-    fn npm(
+    /// Runs the script `name` of `p` with its package manager; with `test`,
+    /// its node test runs report JUnit into those reports and see the
+    /// dependency hash, if any.
+    fn script(
         &self,
-        args: &[&str],
+        name: &str,
         p: &Package,
         test: Option<(&Reports, Option<&str>)>,
     ) -> ToolResult<Output> {
-        let mut cmd = Command::new(&self.npm);
-        cmd.args(args)
-            .arg(format!("--workspace={}", p.name))
-            .current_dir(&self.root)
-            .stdin(Stdio::null())
-            // Only the node being tested names a hash; one Spul inherited
-            // from a script that ran it would be another node's.
-            .env_remove("SPUL_DEP_HASH");
+        let tool = p.manager.name();
+        let mut cmd = Command::new(match &self.managers {
+            Some(dir) => dir.join(p.manager.program()),
+            None => p.manager.program().into(),
+        });
+        cmd.args(["run", name]).stdin(Stdio::null());
+        if p.manager == Manager::Npm && p.dir != p.project {
+            cmd.arg(format!("--workspace={}", p.name))
+                .current_dir(&p.project);
+        } else {
+            cmd.current_dir(&p.dir);
+        }
+        // Only the node being tested names a hash; one Spul inherited
+        // from a script that ran it would be another node's.
+        cmd.env_remove("SPUL_DEP_HASH");
         if let Some((reports, dep_hash)) = test {
             if let Some(hash) = dep_hash {
                 cmd.env("SPUL_DEP_HASH", hash);
@@ -322,8 +281,16 @@ impl Npm {
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
         }
-        crate::timing::output(&self.commands, "npm", &mut cmd, None)
-            .map_err(|e| internal(format!("cannot run npm: {e}")))
+        crate::timing::output(&self.commands, tool, &mut cmd, None).map_err(|e| {
+            let hint = match (p.manager, e.kind()) {
+                (Manager::Npm, _) => "",
+                (_, std::io::ErrorKind::NotFound) => {
+                    ": install it, or turn on the one Node.js brings with `corepack enable`"
+                }
+                _ => "",
+            };
+            internal(format!("cannot run {tool} for {}: {e}{hint}", p.name))
+        })
     }
 }
 
@@ -367,12 +334,11 @@ impl Npm {
     /// Each package's target, with every target it depends on, directly or
     /// not, by its manifest, its imports or `spul.toml`.
     fn below(&self, packages: &[Package]) -> ToolResult<BTreeMap<String, BTreeSet<String>>> {
-        let names: BTreeSet<&str> = packages.iter().map(|p| p.name.as_str()).collect();
         let config = Config::read(&self.root)?;
         let mut direct = BTreeMap::new();
         for p in packages {
             let id = format!("{PREFIX}{}", p.name);
-            let (_, mut deps) = p.reads(&names)?;
+            let (_, mut deps) = p.reads(packages)?;
             deps.extend(config.deps_of(&id).iter().cloned());
             direct.insert(id, deps);
         }
@@ -418,7 +384,7 @@ impl Npm {
         }
         // Until it has built, nothing is: it may be cut off.
         self.built.forget(target);
-        let out = self.npm(&["run", "build"], p, None)?;
+        let out = self.script("build", p, None)?;
         if !out.status.success() {
             return Ok(Build::Failed(failure(&out)));
         }
@@ -436,9 +402,9 @@ impl Npm {
         let mut items = Vec::new();
         for t in targets {
             let p = find(&packages, t)?;
-            if !p.manifest.scripts.contains_key("test") {
+            let Some(script) = p.manifest.script(TEST) else {
                 continue;
-            }
+            };
             // Tests import the package's build output, so build it first.
             if p.manifest.scripts.contains_key("build") {
                 if let Build::Failed(why) = self.build_package(t, p, dep_hash, &packages, &below)? {
@@ -448,7 +414,7 @@ impl Npm {
                 }
             }
             let reports = Reports::new()?;
-            let out = self.npm(&["test"], p, Some((&reports, dep_hash)))?;
+            let out = self.script(script, p, Some((&reports, dep_hash)))?;
             let mut found = Vec::new();
             for xml in reports.read() {
                 found.extend(junit::parse_named(&xml, |case| {
@@ -482,7 +448,7 @@ fn find<'a>(packages: &'a [Package], target: &str) -> ToolResult<&'a Package> {
     packages
         .iter()
         .find(|p| p.name == name)
-        .ok_or_else(|| internal(format!("no workspace package named {name}")))
+        .ok_or_else(|| internal(format!("no JavaScript package named {name}")))
 }
 
 /// Where a test script's JUnit reports go. A script can start node's test

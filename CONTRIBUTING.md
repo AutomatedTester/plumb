@@ -55,6 +55,16 @@ installed there when the project does not require it. `spul test`
 runs them too, except with `--affected`, or with a `--filter` that names what
 to keep.
 
+A JavaScript project is the repository's root, when it has a `package.json`,
+and any directory below with a `package.json` and a lockfile of its own, but
+not under `fixtures`, `__fixtures__` or `testdata`. It is one package, or the
+packages its workspaces list (`workspaces` in `package.json`, or `packages`
+in `pnpm-workspace.yaml`); the root of a workspace is one of them only when
+it lists `.`. Its scripts run with the package manager that `packageManager`
+names, or else the one whose lockfile it has: `build`, then `test` (or
+`test:unit`), and `typecheck` (or `type-check` or `check-types`). Two packages
+of one name are an error.
+
 `spul build` skips an npm package that is as its last build from the same
 inputs left it. Those are the inputs in the build graph: a build that also
 reads a file outside its package, or an environment variable, needs it
