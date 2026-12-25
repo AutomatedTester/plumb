@@ -1007,6 +1007,109 @@ mod tests {
         assert_eq!(moves(&p), [(140.0, 300.0)]);
     }
 
+    /// Two "Pay" buttons: the page's own, far below, and a copy in a header.
+    fn pays(own: Option<&str>, own_y: f64, copy_hidden: bool) -> Node {
+        let mut copy = node("copy", "button", "Pay", (300.0, 0.0, 80.0, 30.0));
+        if copy_hidden {
+            copy.states = vec!["hidden".into()];
+        }
+        let mut all = vec![copy];
+        all.extend(own.map(|id| {
+            let mut own = pay();
+            own.id = id.into();
+            own.bounds.y = own_y;
+            own
+        }));
+        page(all)
+    }
+
+    /// Taps "Pay" on a page where only the far button is visible at first,
+    /// and the scroll to it leads to `after`.
+    async fn tap_the_far_pay(after: Node) -> (FakePage, ActResult<ActPerformResult>) {
+        let p = FakePage::new(pays(Some("b1"), 900.0, true));
+        p.on_input(|s| s.rerender(after));
+        let t = FakeTimeline::default();
+        let mut actor = actor(&p, &t);
+        actor.resolve = spul_semantic::resolve;
+        let r = actor.perform(&tap("button", "Pay")).await;
+        (p, r)
+    }
+
+    fn assert_not_pressed(p: &FakePage, r: ActResult<ActPerformResult>, why: &str) {
+        let err = r.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains(why), "{}", err.message);
+        assert_eq!(kinds(p), ["scroll"]);
+    }
+
+    #[tokio::test]
+    async fn a_match_the_scroll_reveals_does_not_take_the_place_of_the_chosen_one() {
+        let (p, r) = tap_the_far_pay(pays(Some("b1"), 285.0, false)).await;
+        assert_eq!(r.unwrap().received_by, "b1");
+        assert_eq!(moves(&p), [(140.0, 300.0)]);
+    }
+
+    #[tokio::test]
+    async fn a_chosen_node_the_scroll_hides_is_not_swapped_for_the_revealed_one() {
+        let mut after = pays(Some("b1"), 285.0, false);
+        after.children[1].states = vec!["hidden".into()];
+        let (p, r) = tap_the_far_pay(after).await;
+        assert_not_pressed(&p, r, "not visible");
+    }
+
+    #[tokio::test]
+    async fn a_chosen_node_that_goes_is_not_swapped_for_another_match() {
+        // Another copy is left, alone or with a new button.
+        for own in [None, Some("b2")] {
+            let (p, r) = tap_the_far_pay(pays(own, 285.0, false)).await;
+            assert_not_pressed(&p, r, "is gone");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_came_while_the_chosen_node_was_there_never_replaces_it() {
+        // The only match at first. One scroll adds a copy, the next takes
+        // the chosen one away.
+        let mut far = pay();
+        far.bounds.y = 2000.0;
+        let p = FakePage::new(page(vec![far]));
+        p.on_input(|s| s.rerender(pays(Some("b1"), 900.0, false)));
+        p.on_input(|s| s.rerender(pays(None, 0.0, false)));
+        let t = FakeTimeline::default();
+        let r = actor(&p, &t).perform(&tap("button", "Pay")).await;
+        let err = r.unwrap_err();
+        assert_eq!(err.data.kind, ErrorKind::NotActionable);
+        assert!(err.message.contains("is gone"), "{}", err.message);
+        assert_eq!(kinds(&p), ["scroll", "scroll"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_page_is_chosen_from_afresh() {
+        // The new page numbers its nodes from scratch, so the id of the node
+        // chosen on the last page now names a hidden copy.
+        let p = FakePage::new(pays(Some("b1"), 900.0, true));
+        p.state.lock().unwrap().document = Some("first".into());
+        p.on_input(|s| {
+            let mut next = pays(Some("b2"), 285.0, true);
+            next.children[0].id = "b1".into();
+            s.rerender(next);
+            s.document = Some("second".into());
+        });
+        let t = FakeTimeline::default();
+        let mut actor = actor(&p, &t);
+        actor.resolve = spul_semantic::resolve;
+        let r = actor.perform(&tap("button", "Pay")).await.unwrap();
+        assert_eq!(r.received_by, "b2");
+    }
+
+    #[tokio::test]
+    async fn a_chosen_node_that_becomes_something_else_is_not_pressed() {
+        let mut after = pays(Some("b1"), 285.0, false);
+        after.children[1].name = "Delete".into();
+        let (p, r) = tap_the_far_pay(after).await;
+        assert_not_pressed(&p, r, "is gone");
+    }
+
     #[tokio::test]
     async fn a_tree_change_between_aim_and_press_aims_again() {
         let p = FakePage::new(page(vec![pay()]));
