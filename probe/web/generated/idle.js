@@ -76,6 +76,8 @@ var __spulIdle = (() => {
       virtual: false,
       reasons: () => [],
       soonDue: () => void 0,
+      carry: () => () => {
+      },
       changed: () => {
       },
       mark: () => {
@@ -495,14 +497,17 @@ var __spulIdle = (() => {
       win.fetch = function(input, init) {
         const what = describeRequest(input, init);
         const end = tracker.begin(`fetch ${what}`);
+        const joinChain = clock.carry();
         try {
           return fetch.call(win, input, init).then(
             (r) => {
-              trackBody(r, what, tracker);
+              joinChain();
+              trackBody(r, what, tracker, clock);
               end();
               return r;
             },
             (e) => {
+              joinChain();
               end();
               throw e;
             }
@@ -525,6 +530,13 @@ var __spulIdle = (() => {
       xhr.send = function(body) {
         const end = tracker.begin(`xhr ${what.get(this) ?? "request"}`);
         this.addEventListener("loadend", end, { once: true });
+        const joinChain = clock.carry();
+        const answered = () => {
+          if (this.readyState !== 4) return;
+          this.removeEventListener("readystatechange", answered, { capture: true });
+          joinChain();
+        };
+        this.addEventListener("readystatechange", answered, { capture: true });
         try {
           return send.call(this, body);
         } catch (e) {
@@ -864,7 +876,7 @@ var __spulIdle = (() => {
     return hasRoom(page, s, dx, dy, pageScrolls) ? [page] : [];
   }
   var BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
-  function trackBody(response, what, tracker) {
+  function trackBody(response, what, tracker, clock) {
     if (typeof response !== "object" || response === null) return;
     const r = response;
     for (const name of BODY_READERS) {
@@ -872,9 +884,14 @@ var __spulIdle = (() => {
       if (typeof read !== "function") continue;
       r[name] = (...args) => {
         const end = tracker.begin(`read ${what}`);
+        const joinChain = clock.carry();
+        const isRead = () => {
+          joinChain();
+          end();
+        };
         try {
           const reading = read.apply(response, args);
-          reading.then(end, end);
+          reading.then(isRead, isRead);
           return reading;
         } catch (e) {
           end();

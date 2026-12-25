@@ -32,6 +32,12 @@ export interface ClockLink {
   reasons(): string[];
   /** When the document's next soon timer falls due, if one waits. */
   soonDue(): number | undefined;
+  /**
+   * For a request sent now. Call what it returns in the task that brings the
+   * answer, before the page hears of it: the timers set there are then in the
+   * chain of the timer that sent the request, if one did.
+   */
+  carry(): () => void;
   /** Tells the idle probe the clock's reasons, or that, may have changed. */
   changed(): void;
   /** Reports a busy with this single reason at once. */
@@ -99,6 +105,7 @@ export function clockLink(win: object): ClockLink {
     virtual: false,
     reasons: () => [],
     soonDue: () => undefined,
+    carry: () => () => {},
     changed: () => {},
     mark: () => {},
     settled: () => {},

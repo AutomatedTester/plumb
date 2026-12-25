@@ -41,7 +41,7 @@
 // a timer due now waits or runs, or clock.advance runs what fell due. When
 // the next soon timer falls due goes with each report but the marks.
 
-import { clockLink, probeGlobal, taskQueue, type ProbeGlobal } from "./probe.ts";
+import { clockLink, probeGlobal, taskQueue, type ClockLink, type ProbeGlobal } from "./probe.ts";
 
 export type IdleMessage =
   | { type: "busy"; reasons: string[]; soon_due_ms?: number }
@@ -764,14 +764,17 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     win.fetch = function (input, init) {
       const what = describeRequest(input, init);
       const end = tracker.begin(`fetch ${what}`);
+      const joinChain = clock.carry();
       try {
         return fetch.call(win, input, init).then(
           (r) => {
-            trackBody(r, what, tracker);
+            joinChain();
+            trackBody(r, what, tracker, clock);
             end();
             return r;
           },
           (e: unknown) => {
+            joinChain();
             end();
             throw e;
           },
@@ -795,6 +798,14 @@ export function installIdle(target: Window, tracker: IdleTracker): void {
     xhr.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
       const end = tracker.begin(`xhr ${what.get(this) ?? "request"}`);
       this.addEventListener("loadend", end, { once: true });
+      // The first event of the task that brings the answer.
+      const joinChain = clock.carry();
+      const answered = () => {
+        if (this.readyState !== 4) return;
+        this.removeEventListener("readystatechange", answered, { capture: true });
+        joinChain();
+      };
+      this.addEventListener("readystatechange", answered, { capture: true });
       try {
         return send.call(this, body);
       } catch (e) {
@@ -1292,7 +1303,12 @@ function scrollableBy(win: IdleWindow, event: unknown): ScrollBox[] {
 const BODY_READERS = ["json", "text", "arrayBuffer", "blob", "formData", "bytes"];
 
 /** Keeps a response pending while the app reads its body. */
-function trackBody(response: unknown, what: string, tracker: IdleTracker): void {
+function trackBody(
+  response: unknown,
+  what: string,
+  tracker: IdleTracker,
+  clock: ClockLink,
+): void {
   if (typeof response !== "object" || response === null) return;
   const r = response as Record<string, unknown>;
   for (const name of BODY_READERS) {
@@ -1300,9 +1316,14 @@ function trackBody(response: unknown, what: string, tracker: IdleTracker): void 
     if (typeof read !== "function") continue;
     r[name] = (...args: unknown[]) => {
       const end = tracker.begin(`read ${what}`);
+      const joinChain = clock.carry();
+      const isRead = () => {
+        joinChain();
+        end();
+      };
       try {
         const reading = (read as (...a: unknown[]) => Promise<unknown>).apply(response, args);
-        reading.then(end, end);
+        reading.then(isRead, isRead);
         return reading;
       } catch (e) {
         end();
