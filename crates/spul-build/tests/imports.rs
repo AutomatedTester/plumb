@@ -231,3 +231,48 @@ fn sveltekit_s_lib_is_known_without_a_word() {
     fs::write(t.path().join("packages/app/src/lib/ui.ts"), "").unwrap();
     assert_ne!(hash(), before);
 }
+
+#[test]
+fn what_a_bundler_is_told_after_a_path_is_no_part_of_it() {
+    let t = repo(&[
+        ("packages/ui/src/icon.svg", "<svg/>"),
+        (
+            "packages/app/main.ts",
+            "import icon from '../ui/src/icon.svg?raw';\nimport '../ui/src/button.ts?worker&inline';\n",
+        ),
+    ]);
+    let icon = "packages/ui/src/icon.svg";
+    assert_eq!(app(t.path()).1, [BUTTON[0], BUTTON[1], icon]);
+}
+
+#[test]
+fn a_file_outside_the_repository_is_no_input() {
+    let t = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("above.ts", ""),
+        (
+            "repo/package.json",
+            r#"{"name":"app","packageManager":"npm@11.0.0"}"#,
+        ),
+        ("repo/shared/tsconfig.json", "{}"),
+        (
+            "repo/tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"up":["../above"]}}}"#,
+        ),
+        (
+            "repo/main.ts",
+            "import '../above';\nimport 'up';\nimport './own';\n",
+        ),
+        ("repo/own.ts", ""),
+    ] {
+        let path = t.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let targets = Npm::new(&t.path().join("repo")).targets().unwrap();
+    assert_eq!(targets.len(), 1);
+    let repo = t.path().join("repo");
+    for input in &targets[0].inputs {
+        assert!(input.starts_with(&repo), "{input:?}");
+    }
+}
