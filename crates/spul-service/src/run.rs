@@ -352,3 +352,35 @@ async fn is_ready(port: u16, ready: Option<&str>) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_port_is_waited_for_until_it_closes() {
+        for host in ["127.0.0.1", "0.0.0.0"] {
+            let open = std::net::TcpListener::bind((host, 0)).unwrap();
+            let port = open.local_addr().unwrap().port();
+            assert!(!is_free(port), "{host}");
+            let started = Instant::now();
+            let closes = tokio::spawn(async move {
+                sleep(Duration::from_millis(100)).await;
+                drop(open);
+            });
+            until_free(port, Duration::from_secs(30)).await;
+            let waited = started.elapsed();
+            assert!(waited >= Duration::from_millis(100), "{host}");
+            assert!(waited < Duration::from_secs(30), "{host}");
+            closes.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_that_stays_open_is_not_waited_for_longer_than_the_limit() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        until_free(port, Duration::from_millis(50)).await;
+        assert!(!is_free(port));
+    }
+}
