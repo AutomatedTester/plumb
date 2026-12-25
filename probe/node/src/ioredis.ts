@@ -163,7 +163,8 @@ export function instrumentIoredis({ Redis, prototype, Pipeline, Cluster }: Redis
   /** Follows a read that waits, by the clock if there is one. */
   const waiting = (client: Client, command: Command, wait: { at: number; ms: number }, asked: Asked) => {
     // A connection by a file's path has no port to know it by.
-    const byClock = commands.clock !== undefined && !client.options.path;
+    // What is no time is for Redis to refuse.
+    const byClock = commands.clock !== undefined && !client.options.path && wait.ms > 0;
     const read = commands.waits(client, asked, wait.ms, byClock ? (waits) => giveUp(client, waits) : undefined);
 
     // ioredis has timeouts of its own, which count on the clock too. They

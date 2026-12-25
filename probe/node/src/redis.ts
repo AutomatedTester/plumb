@@ -37,18 +37,22 @@ interface Waiting {
   after: Array<() => void>;
 }
 
-/** What a client sends to set up its connection, or to find a cluster's nodes, whoever uses it. */
-export const HOUSEKEEPING = new Set(["AUTH", "CLUSTER", "HELLO", "SELECT", "CLIENT", "INFO", "READONLY", "READWRITE", "ASKING", "QUIT", "RESET", "MONITOR"]);
+/** What a client sends to set up its connection, or to find the servers of a cluster, whoever uses it. */
+export const HOUSEKEEPING = new Set(["AUTH", "CLUSTER", "HELLO", "SELECT", "CLIENT", "INFO", "READONLY", "READWRITE", "ASKING", "QUIT", "RESET", "MONITOR", "SENTINEL"]);
 /** Commands whose first argument is a part of their name. */
 const CONTAINERS = new Set(["ACL", "COMMAND", "CONFIG", "FUNCTION", "LATENCY", "MEMORY", "MODULE", "OBJECT", "PUBSUB", "SCRIPT", "SLOWLOG", "XGROUP", "XINFO"]);
 
 /** Where a command has the time that it waits at most, and how many ms its unit is. */
 const LAST = new Set(["BLPOP", "BRPOP", "BRPOPLPUSH", "BLMOVE", "BZPOPMIN", "BZPOPMAX"]);
 const FIRST = new Set(["BLMPOP", "BZMPOP"]);
+/** The newer ones, which can have options after it. */
+const AT = new Map([["BLMOVEM", 4], ["BZMOVE", 3]]);
 export function waitOf(name: string, args: unknown[]): { at: number; ms: number } | undefined {
   const found = (at: number, unit: number) => ({ at, ms: Number(args[at]) * unit });
   if (LAST.has(name)) return found(args.length - 1, 1000);
   if (FIRST.has(name)) return found(0, 1000);
+  const place = AT.get(name);
+  if (place !== undefined) return found(place, 1000);
   if (name !== "XREAD" && name !== "XREADGROUP") return undefined;
   // Its options come before the streams, whose names can be anything. A
   // group's name can be too, and comes first.

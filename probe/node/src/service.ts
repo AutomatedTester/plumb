@@ -302,7 +302,8 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
     const { BasicCommandParser: Parser } = file<{ BasicCommandParser: NodeRedisModules["Parser"] }>("parser");
     const { RedisClientPool: Pool } = file<{ RedisClientPool?: { prototype: object } }>("pool");
     const { default: Cluster } = load<{ default: { prototype: object } }>("./lib/cluster/index.js");
-    instrumentNodeRedis({ Client, Queue, Parser, Cluster, ...(Pool && { Pool }) }, redisProbe);
+    const { ErrorReply } = load<{ ErrorReply: NodeRedisModules["ErrorReply"] }>("./lib/errors.js");
+    instrumentNodeRedis({ Client, Queue, Parser, Cluster, ErrorReply, ...(Pool && { Pool }) }, redisProbe);
   });
   followSandbox(httpProbe.trace);
 
