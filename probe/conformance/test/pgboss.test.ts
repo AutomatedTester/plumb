@@ -43,8 +43,8 @@ interface Shop {
   rows(sql: string): Promise<unknown[]>;
 }
 
-/** Starts the shop's web server, on a database of its own or of `other`; its worker starts when asked. */
-async function shop(t: TestContext, seed = 7, other?: Shop): Promise<Shop> {
+/** Starts the shop's web server, on a database of its own or of `other`; its worker starts when asked. `flags` are for the node that runs them. */
+async function shop(t: TestContext, seed = 7, other?: Shop, flags: string[] = []): Promise<Shop> {
   const name = other?.database ?? `shop${++shops}`;
   if (!other) postgres!.createDatabase(
     name,
@@ -56,7 +56,7 @@ async function shop(t: TestContext, seed = 7, other?: Shop): Promise<Shop> {
   let parts = 0;
   const start = async (file: string): Promise<Part> => {
     const path = fileURLToPath(new URL(`../fixtures/pg-boss/${file}`, import.meta.url));
-    const probe: ProbeUnderTest = { ...node, start: [process.execPath, path] };
+    const probe: ProbeUnderTest = { ...node, start: [process.execPath, ...flags, path] };
     const env = { DATABASE_URL: url, SPUL_PROBE_URL: daemon.url, SPUL_PROBE_TOKEN: file, SPUL_SERVICE: "shop" };
     const starting = Service.start(probe, env);
     starting.then((s) => t.after(() => s.stop())).catch(() => {});
@@ -123,6 +123,17 @@ test("a job sent in a transaction is queued once that commits, and runs in its r
   // Only what the application asked of the database is recorded.
   assert.deepEqual(statements(conn), ["UPDATE orders SET receipt_sent = true WHERE id = $1"]);
   assert.deepEqual(statements(web.conn), ["BEGIN", "INSERT INTO orders (email) VALUES ($1) RETURNING id", "COMMIT"]);
+});
+
+// tsx takes over how require runs a file, and gives it another copy of
+// pg-boss than an import gets.
+test("the jobs of a service run by tsx are seen too", async (t) => {
+  const { web, worker } = await shop(t, 7, undefined, ["--import", "tsx"]);
+  await web.post("/orders", { email: "ada@example.com" });
+  await step(web.conn, "queued", "receipt");
+  const { conn } = await worker();
+  await step(conn, "finished", "receipt");
+  assert.deepEqual(said(conn), ["started receipt", "finished receipt"]);
 });
 
 test("a job whose transaction is rolled back was never queued", async (t) => {
