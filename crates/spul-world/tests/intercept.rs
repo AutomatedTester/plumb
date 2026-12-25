@@ -909,6 +909,35 @@ async fn the_bodies_of_forms_are_taped_and_compared() {
     }
 }
 
+/// Chrome leaves the file out of a form's body. The run says so, and does not
+/// pass that off as what the page sent.
+#[tokio::test]
+async fn a_form_with_a_file_is_taped_whole_or_not_at_all() {
+    let Some(browser) = launch().await else {
+        return;
+    };
+    let (origin, _) = serve().await;
+    let gate = Interceptor::start(
+        browser.clone(),
+        options(World::default(), Mode::Record, None),
+    );
+    let gate = within(gate).await.unwrap();
+    within(browser.navigate(&format!("{origin}/")))
+        .await
+        .unwrap();
+    let fields = "<input name=q value=a><input type=file name=f>";
+    let script = post_form(&format!("{origin}/file"), "multipart/form-data", fields);
+    assert_eq!(eval(&browser, &script).await["value"], "done");
+    let report = within(gate.stop()).await;
+    let told = report.tool_errors.iter().any(|e| e.contains("/file: "));
+    // The file's bytes are no text, so with them the body is not either.
+    let whole = report
+        .recorded
+        .iter()
+        .any(|e| e.request.encoding == Some(BodyEncoding::Base64));
+    assert!(told != whole, "{report:?}");
+}
+
 /// The browser can tell the page a response is done before it reports the
 /// response completed; a response still arriving when the gate stops is
 /// taped, not lost.
