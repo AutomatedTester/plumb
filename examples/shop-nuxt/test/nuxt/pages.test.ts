@@ -19,6 +19,19 @@ describe('the catalogue', () => {
     expect(products.getByText('£12.00')).toBeTruthy()
   })
 
+  it('shows that a search is on its way', async () => {
+    const user = await open('/')
+    const answer = Promise.withResolvers<unknown>()
+    answers.products = () => answer.promise
+    await user.type(await screen.findByRole('searchbox'), 'mug')
+    await user.click(button('Search'))
+    await waitFor(() => expect(document.querySelector('[aria-busy="true"]')).toBeTruthy())
+    expect(screen.queryByRole('list', { name: 'Products' })).toBeNull()
+    answer.resolve([])
+    expect(await screen.findByText('No products match “mug”.')).toBeTruthy()
+    expect(document.querySelector('[aria-busy="true"]')).toBeNull()
+  })
+
   it('keeps what is searched for in the address', async () => {
     const user = await open('/')
     answers.products = []
@@ -91,7 +104,12 @@ describe('the basket', () => {
   it('sends quick taps one after another', async () => {
     answers.basket = basketOf(1)
     let quantity = 1
-    answers.changed = () => basketOf(quantity += 1)
+    // The first answer takes the longest.
+    answers.changed = async () => {
+      const changed = basketOf(quantity += 1)
+      await new Promise(resolve => setTimeout(resolve, 240 - 60 * changed.lines[0]!.quantity))
+      return changed
+    }
     const user = await open('/basket')
     const more = await screen.findByRole('button', { name: 'One more' })
     await Promise.all([user.click(more), user.click(more), user.click(more)])
@@ -147,6 +165,7 @@ describe('checking out', () => {
     for (const message of ['Enter your full name.', 'Enter your address.', 'Enter your town or city.', 'Enter your postcode.', 'Choose a card.']) {
       expect(await screen.findByText(message)).toBeTruthy()
     }
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Full name' }))
     expect(asked).toEqual([])
     await user.type(screen.getByRole('textbox', { name: 'Full name' }), 'Sam')
     await user.tab()
@@ -169,7 +188,7 @@ describe('checking out', () => {
     expect(asked).toEqual([{
       method: 'POST',
       path: '/api/orders',
-      body: { name: 'Sam Taylor', address: '12 Candlemaker Row', town: 'Edinburgh', postcode: 'EH1 2QE', cardId: 1 },
+      body: { name: 'Sam Taylor', address: '12 Candlemaker Row', town: 'Edinburgh', postcode: 'EH1 2QE', cardId: 1, totalCents: 1440 },
     }])
     await waitFor(() => expect(screen.getByRole('link', { name: 'Basket' }).textContent).not.toContain('('))
 
@@ -189,6 +208,41 @@ describe('checking out', () => {
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain('Your Visa ending 0005 expired in 11/2025. Choose another card.')
     expect((screen.getByRole('textbox', { name: 'Full name' }) as HTMLInputElement).value).toBe('Sam Taylor')
+  })
+
+  it('shows the new total when another tab has changed the basket', async () => {
+    const user = await open('/checkout')
+    await fillIn(user)
+    answers.basket = basketOf(2)
+    answers.paid = refusal(409, { reason: 'total_changed' })
+    await user.click(button('Pay £14.40'))
+    expect((await screen.findByRole('alert')).textContent).toContain('Your basket has changed since this page was opened.')
+    expect(button('Pay £28.80')).toBeTruthy()
+  })
+
+  it('leaves someone who has gone elsewhere where they are', async () => {
+    const user = await open('/checkout')
+    await fillIn(user)
+    const answer = Promise.withResolvers<unknown>()
+    answers.paid = () => answer.promise
+    await user.click(button('Pay £14.40'))
+    await navigateTo('/')
+    await screen.findByRole('heading', { name: 'Catalogue' })
+    answers.basket = basketOf(0)
+    answer.resolve({ number: 1001 })
+    await waitFor(() => expect(screen.getByRole('link', { name: 'Basket' }).textContent).not.toContain('('))
+    expect(useRoute().path).toBe('/')
+  })
+
+  it('thanks for an order whose page had to be tried again', async () => {
+    const user = await open('/checkout')
+    await fillIn(user)
+    answers.order = down()
+    await user.click(button('Pay £14.40'))
+    await screen.findByRole('button', { name: 'Try again' })
+    answers.order = ORDER
+    await user.click(button('Try again'))
+    expect(await screen.findByText('Thank you. Your order is confirmed.')).toBeTruthy()
   })
 
   it('can be tried again when the payment does not get through', async () => {

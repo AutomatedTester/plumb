@@ -8,7 +8,7 @@ import { createDb } from './db'
 const NOW = new Date('2026-01-01T09:00:00Z')
 const VISA = 1
 const EXPIRED = 3
-const checkout = { name: 'Sam Taylor', address: '12 Candlemaker Row', town: 'Edinburgh', postcode: 'EH1 2QE', cardId: VISA }
+const checkout = { name: 'Sam Taylor', address: '12 Candlemaker Row', town: 'Edinburgh', postcode: 'EH1 2QE', cardId: VISA, totalCents: 1020 }
 
 let db: Db
 let close: () => Promise<void>
@@ -73,6 +73,22 @@ it('refuses an expired card, and leaves the basket as it was', async () => {
     details: { reason: 'card_expired', card: 'Visa ending 0005', expiry: '11/2025' },
   })
   expect((await readBasket(db, basket)).lines).toHaveLength(1)
+})
+
+it('refuses a total that is not the one that was shown', async () => {
+  await addToBasket(db, basket, { sku: 'BEANS-250', quantity: 1 }, NOW)
+  await expect(placeOrder(db, basket, checkout, NOW, queueReceipt)).rejects.toMatchObject({
+    status: 409,
+    details: { reason: 'total_changed' },
+  })
+  expect(await listOrders(db)).toEqual([])
+})
+
+it('lists the newest order first', async () => {
+  await placeOrder(db, basket, checkout, NOW, queueReceipt)
+  const { id } = await addToBasket(db, undefined, { sku: 'BEANS-250', quantity: 1 }, NOW)
+  await placeOrder(db, id, checkout, NOW, queueReceipt)
+  expect((await listOrders(db)).map(order => order.number)).toEqual([1002, 1001])
 })
 
 it('refuses to be paid for nothing', async () => {
