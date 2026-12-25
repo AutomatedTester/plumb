@@ -14,10 +14,10 @@ class OutsideTest < Minitest::Test
 
   # Runs `script` with a server of this machine's at `port`, and returns what
   # it printed and what the probe said it refused.
-  def refused(script)
+  def refused(script, env: { "HTTPS_PROXY" => "http://127.0.0.1:9" })
     here = TCPServer.new("127.0.0.1", 0)
     refused = nil
-    out = FakeDaemon.run("port = #{here.addr[1]}\n#{script}\n$stdin.gets\nputs :end") do |daemon, peer|
+    out = FakeDaemon.run("port = #{here.addr[1]}\n#{script}\n$stdin.gets\nputs :end", env:) do |daemon, peer|
           printed = read_to_done(daemon)
       peer.ask("clock.now")
       refused = [printed, blocked(peer)]
@@ -53,6 +53,42 @@ class OutsideTest < Minitest::Test
     name = ["smtp.shop.test", 587]
     address = [ADDRESS, 25]
     assert_equal [name, name, ["smtp.shop.test", 25], name, address, address, address, address], refused
+  end
+
+  # The lookups are stood in for, as no name server knows these names.
+  def test_names_the_host_that_was_looked_up_first
+    script = <<~RUBY
+      $VERBOSE = nil # Methods are redefined on purpose.
+      require "resolv"
+      class Resolv::DNS
+        def each_address(name) = (yield Resolv::IPv4.create("192.0.2.7"))
+      end
+      class << Addrinfo
+        alias_method :getaddrinfo_before, :getaddrinfo
+        def getaddrinfo(name, *rest, **) = getaddrinfo_before(name == "a.shop.test" ? "192.0.2.5" : name, *rest)
+      end
+      class << IPSocket
+        def getaddress(name) = "192.0.2.6"
+      end
+    RUBY
+    ways = [
+      "Addrinfo.getaddrinfo('a.shop.test', 25, :INET, :STREAM).first.connect",
+      "Socket.new(:INET, :STREAM).connect(Socket.sockaddr_in(25, IPSocket.getaddress('b.shop.test')))",
+      "Socket.tcp(Resolv::DNS.new.getaddress('c.shop.test').to_s, 25)",
+      "TCPSocket.new('192.0.2.8', 25)"
+    ]
+    printed, refused = refused("#{script}#{ways.map { |way| attempt(way) }.join}puts :done")
+    assert_equal ["Errno::ECONNREFUSED"] * 4, printed
+    assert_equal [["a.shop.test", 25], ["b.shop.test", 25], ["c.shop.test", 25], ["192.0.2.8", 25]], refused
+  end
+
+  # Nothing is refused in an open world, nor by a Spul that has no proxy. A
+  # name that ends in .invalid is no machine's.
+  def test_refuses_nothing_in_an_open_world
+    try = "begin; TCPSocket.new('smtp.shop.invalid', 587); rescue => e; puts e.message.include?('Spul'); end\nputs :done"
+    [{ "HTTPS_PROXY" => "http://127.0.0.1:9", "SPUL_OUTSIDE" => "open" }, { "HTTPS_PROXY" => nil, "https_proxy" => nil }].each do |env|
+      assert_equal [["false"], []], refused(try, env:)
+    end
   end
 
   def test_refuses_mail_sent_by_smtp

@@ -12,6 +12,10 @@ module SpulProbe
   # "Requests to the outside".
   module Outside
     MAIN = Ractor.current
+    # How many addresses it keeps the names of.
+    NAMES = 1000
+
+    @names = {}
 
     module_function
 
@@ -34,8 +38,20 @@ module SpulProbe
         Socket.ip_address_list.any? { |own| own.ip_address == address.ip_address }
     end
 
+    # Keeps the name an address was looked up by, for a client that looks its
+    # host up and then connects to the address.
+    def looked_up(name, address)
+      return unless name.is_a?(String) && name != address && Ractor.current.equal?(MAIN)
+
+      @names.delete(address)
+      @names[address] = name
+      @names.shift if @names.size > NAMES
+    end
+
+    def name_of(address) = (Ractor.current.equal?(MAIN) && @names[address]) || address
+
     def check(host, port)
-      refuse(host.to_s, port) unless here?(host)
+      refuse(name_of(host.to_s), port) unless here?(host)
     end
 
     def check_address(socket, address)
@@ -44,14 +60,14 @@ module SpulProbe
       # To connect a datagram socket sends nothing.
       return unless socket.getsockopt(:SOCKET, :TYPE).int == Socket::SOCK_STREAM
 
-      refuse(address.ip_address, address.ip_port)
+      refuse(name_of(address.ip_address), address.ip_port)
     end
 
     def refuse(host, port)
       number = Integer(port, exception: false) || Socket.getservbyname(port.to_s)
       # A Ractor cannot use the probe, which has reported it as escaped.
       report(host, number) if Ractor.current.equal?(MAIN) && number.between?(1, 65_535)
-      raise Errno::ECONNREFUSED, "Spul lets a service connect to another machine through its HTTP proxy only, and this is #{host}:#{number}"
+      raise Errno::ECONNREFUSED, "Spul refused a connection to #{host}:#{number}, which does not go through its HTTP proxy"
     end
 
     def report(host, port)
@@ -65,6 +81,33 @@ module SpulProbe
       url = ENV["#{scheme}_proxy"] || ENV["#{scheme.upcase}_PROXY"]
       host, port = url&.match(%r{\Ahttp://(?:[^/@]*@)?(\[[^\]]+\]|[^/:]+):(\d+)}i)&.captures
       [host.delete_prefix("[").delete_suffix("]"), Integer(port)] if host
+    end
+
+    # The ways to look a host up: Addrinfo's, Socket's, IPSocket's (which
+    # TCPSocket has too) and the resolv library's.
+    module AddrinfoLookup
+      def getaddrinfo(name, *, **)
+        super.each { |found| Outside.looked_up(name, found.ip_address) if found.ip? }
+      end
+    end
+
+    module SocketLookup
+      def getaddrinfo(name, *)
+        super.each { |found| Outside.looked_up(name, found[3]) }
+      end
+    end
+
+    module AddressLookup
+      def getaddress(name) = super.tap { |address| Outside.looked_up(name, address) }
+    end
+
+    module ResolvLookup
+      def each_address(name)
+        super do |address|
+          Outside.looked_up(name.to_s, address.to_s)
+          yield address
+        end
+      end
     end
 
     # TCPSocket, which knows the name it is given.
@@ -159,7 +202,15 @@ module SpulProbe
       end
     end
 
+    # Without a proxy, or in an open world, requests go where they always did.
     def self.install
+      return if ENV["SPUL_OUTSIDE"] == "open" || !proxy("https")
+
+      Wrapping.wrap(Addrinfo.singleton_class, AddrinfoLookup)
+      Wrapping.wrap(Socket.singleton_class, SocketLookup)
+      Wrapping.wrap(IPSocket.singleton_class, AddressLookup)
+      Constants.on("Resolv") { |resolv| Wrapping.wrap(resolv, ResolvLookup) }
+      Constants.on("Resolv::DNS") { |dns| Wrapping.wrap(dns, ResolvLookup) }
       Wrapping.wrap(TCPSocket, Named)
       Wrapping.wrap(Socket.singleton_class, Tcp)
       Wrapping.wrap(Socket, Addressed)
