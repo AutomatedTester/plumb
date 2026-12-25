@@ -1364,6 +1364,7 @@ dependencies = [
  "prost",
  "serde_json",
  "sha2 0.10.9",
+ "spul-process",
  "spul-protocol",
  "tempfile",
  "tokio",

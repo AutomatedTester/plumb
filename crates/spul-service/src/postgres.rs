@@ -265,7 +265,11 @@ async fn find() -> ToolResult<PathBuf> {
     if let Some(given) = std::env::var_os("SPUL_POSTGRES_BIN").filter(|v| !v.is_empty()) {
         candidates.push(given.into());
     }
-    if let Ok(out) = Command::new("pg_config").arg("--bindir").output().await {
+    let mut config = Command::new("pg_config");
+    // Not Spul's own stdin, which Spul may be reading: on Windows a program
+    // given it could wait for that read as it starts.
+    config.arg("--bindir").stdin(Stdio::null());
+    if let Ok(out) = config.output().await {
         if out.status.success() {
             candidates.push(String::from_utf8_lossy(&out.stdout).trim().into());
         }

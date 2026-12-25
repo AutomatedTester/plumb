@@ -23,6 +23,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-tungstenite.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+spul-process.workspace = true
+
 [dev-dependencies]
 spul-protocol = { workspace = true, features = ["validate"] }
 futures-util.workspace = true
