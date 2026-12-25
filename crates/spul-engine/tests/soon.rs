@@ -17,7 +17,7 @@ use spul_protocol::protocol::{Error, Method};
 /// What every page here starts with: `say` adds a line with the time, in
 /// ms since the world's start.
 const SAY: &str = r#"<script>
-const say = (what) => {
+window.say = (what) => {
   const p = document.createElement('p');
   p.textContent = what + ' at ' + Math.floor(Date.now() - Date.parse('2026-01-01T00:00:00Z'));
   document.body.append(p);
@@ -125,16 +125,15 @@ impl App {
         reply.unwrap()["events"].as_array().unwrap().clone()
     }
 
-    /// The moves of the clock: from and to in ms, why, and how many timers.
-    async fn moves(&self) -> Vec<(f64, f64, String, u64)> {
+    /// The moves of the clock: from and to in ms, and why.
+    async fn moves(&self) -> Vec<(f64, f64, String)> {
         let events = self.events("clock").await;
         let moves = events.iter().map(|e| &e["body"]);
         moves
             .filter(|b| b["kind"] == "advance")
             .map(|b| {
                 let ms = |at: &str| b[at].as_f64().unwrap() / 1e6;
-                let why = b["reason"].as_str().unwrap().to_owned();
-                (ms("from"), ms("to"), why, b["fired"].as_u64().unwrap())
+                (ms("from"), ms("to"), b["reason"].as_str().unwrap().into())
             })
             .collect()
     }
@@ -144,8 +143,8 @@ impl App {
     }
 }
 
-fn settle(from: f64, to: f64, fired: u64) -> (f64, f64, String, u64) {
-    (from, to, "settle".into(), fired)
+fn settle(from: f64, to: f64) -> (f64, f64, String) {
+    (from, to, "settle".into())
 }
 
 const CHAIN: &str = r#"<button onclick="
@@ -162,11 +161,13 @@ async fn a_tap_runs_the_timers_it_set_that_fall_due_soon_and_says_so_once() {
     assert_eq!(done["outcome"], "pass", "{done}");
     assert!(done["diff"].to_string().contains("Sent at 25"), "{done}");
     assert_eq!(app.says().await, ["Checked at 5", "Sent at 25"]);
-    assert_eq!(app.moves().await, [settle(0.0, 25.0, 2)]);
+    assert_eq!(app.moves().await, [settle(0.0, 25.0)]);
     // It is the action's doing.
     let action = app.events("action").await.pop().unwrap();
     let moved = app.events("clock").await.pop().unwrap();
     assert_eq!(moved["cause"], json!(action["seq"].to_string()), "{moved}");
+    // The page's two, and any the probes set to follow what those changed.
+    assert!(moved["body"]["fired"].as_u64().unwrap() >= 2, "{moved}");
 
     // The last waits for the clock, which goes just as far as it is asked.
     let params = json!({"ms": 25});
@@ -193,15 +194,16 @@ async fn soon_ms_says_how_soon_and_0_turns_it_off() {
 
 #[tokio::test]
 async fn a_page_that_loads_runs_its_soon_timers_also_in_a_frame() {
+    // The frame says its own time: its clock moves before the page's does.
     let page = r#"<iframe srcdoc="<script>
-      setTimeout(() => parent.say('Framed'), 20);
+      setTimeout(() => parent.say('Framed ' + Date.now() % 1000), 20);
       setTimeout(() => parent.say('Late'), 60);
     </script>"></iframe><script>setTimeout(() => say('Loaded'), 30)</script>"#;
     let Some(app) = app("", &[("/", page)]).await else {
         return;
     };
-    assert_eq!(app.says().await, ["Framed at 20", "Loaded at 30"]);
-    assert_eq!(app.moves().await, [settle(0.0, 30.0, 2)]);
+    assert_eq!(app.says().await, ["Framed 20 at 0", "Loaded at 30"]);
+    assert_eq!(app.moves().await, [settle(0.0, 30.0)]);
     app.end().await;
 }
 

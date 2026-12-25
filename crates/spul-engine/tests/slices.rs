@@ -1731,9 +1731,9 @@ async fn a_page_that_waits_for_a_service_that_waits_for_the_clock_still_runs_its
     assert_eq!(moved["to"], 1_000_000_000u64, "{moved:#}");
     assert_eq!(api.says().await.last().unwrap(), "Waited until 1000");
     // The services moved with the page.
-    let slow = |e: &Event| e.body["path"] == "/slow" && e.body["event"] == "answered";
-    let answered = api.events(Stream::Service).into_iter().find(slow);
-    assert_eq!(answered.unwrap().t, 1_000_000_000);
+    let answered = api.events(Stream::Service).pop().unwrap();
+    assert_eq!(answered.body["path"], "/slow", "{answered:?}");
+    assert_eq!(answered.t, 1_000_000_000);
     api.end().await;
 }
 
