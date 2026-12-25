@@ -362,6 +362,7 @@ class TestSleep:
         self.clock.release()
         thread.join(5)
         assert not thread.is_alive()
-        assert self.ran[0][1] >= 50
+        # The system's own timer, which on Windows can be some milliseconds early.
+        assert self.ran[0][1] >= 30
         self.clock.sleep(0.001)
         assert self.clock.state()["pending"] == 0
