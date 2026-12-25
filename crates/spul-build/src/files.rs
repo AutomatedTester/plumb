@@ -101,14 +101,9 @@ pub const MANIFESTS: &[&str] = &[
 pub fn walk_code(dir: &Path) -> ToolResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
-    let mut written = Vec::new();
     while let Some(at) = todo.pop() {
         let package = at == dir || MANIFESTS.iter().any(|m| at.join(m).is_file());
         let python = at.join("pyproject.toml").is_file();
-        let gems = at.join(ruby::GEMFILE).is_file();
-        if gems {
-            written.extend(ruby::SKIP_PATHS.iter().map(|p| at.join(p)));
-        }
         for entry in std::fs::read_dir(&at).map_err(|e| io(&at, e))? {
             let entry = entry.map_err(|e| io(&at, e))?;
             let path = entry.path();
@@ -121,8 +116,7 @@ pub fn walk_code(dir: &Path) -> ToolResult<Vec<PathBuf>> {
                     || name.ends_with(".egg-info")
                     || (package && SKIP_DIRS.contains(&name.as_ref()))
                     || (python && name == "build")
-                    || (gems && ruby::SKIP_DIRS.contains(&name.as_ref()))
-                    || written.contains(&path)
+                    || ruby::is_written(&path)
                     || path.join("pyvenv.cfg").is_file();
                 if !is_written {
                     todo.push(path);
@@ -256,6 +250,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         for f in [
+            "Gemfile",
+            "storage/kept.rs",
+            "shop/config.ru",
             "shop/Gemfile",
             "shop/app/models/log/entry.rb",
             "shop/log/production.log",
@@ -272,10 +269,13 @@ mod tests {
         }
         let got = walk_code(root).unwrap();
         let expected = [
+            "Gemfile",
             "other/log/kept.txt",
             "shop/Gemfile",
             "shop/app/models/log/entry.rb",
+            "shop/config.ru",
             "shop/public/robots.txt",
+            "storage/kept.rs",
         ];
         assert_eq!(got, expected.map(|f| root.join(f)));
     }
