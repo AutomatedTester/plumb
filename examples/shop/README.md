@@ -163,5 +163,9 @@ shopSuite({ package: "@spul/shop-rails", url: "http://shop-rails/" });
 `[world]` gives that package's tests the slice they run on. Tests of what is
 special to a stack go in a second file beside it.
 
+`slow-scripts/proxy.ts` holds back a shop's scripts, as a slow line does. It
+runs as a service in front of the shop, so a stack whose server draws the
+pages can test the first tap on one that is not live yet.
+
 The rules are the e2e suite's (`AGENTS.md`). No test here asks which stack it
 is on, and none may be skipped for one.
