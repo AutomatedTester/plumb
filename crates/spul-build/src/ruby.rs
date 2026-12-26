@@ -744,12 +744,18 @@ fn said(out: &Output) -> String {
 /// The task that makes what a Rails application's tests, which `said` this,
 /// miss of their database.
 ///
-/// Rails makes the tables itself, but not on Windows: it runs `bin/rails` as
-/// a program, which a script is not there. Nor does it learn there that
-/// Postgres has no such database, only that the connection was closed.
+/// Where a migration is pending, Rails itself empties the test database and
+/// makes its tables again, but not on Windows: it runs `bin/rails` as a
+/// program, which a script is not there. Nor does it learn there that Postgres
+/// has no such database, only that the connection was closed. It says that in
+/// one of two ways, by whether the message names the application's host.
 fn missing(said: &str, windows: bool) -> Option<&'static str> {
-    let closed = "ActiveRecord::ConnectionNotEstablished";
-    if said.contains("ActiveRecord::NoDatabaseError") || (windows && said.contains(closed)) {
+    let closed = [
+        "ActiveRecord::ConnectionNotEstablished",
+        "ActiveRecord::DatabaseConnectionError",
+    ];
+    let closed = windows && closed.iter().any(|error| said.contains(error));
+    if closed || said.contains("ActiveRecord::NoDatabaseError") {
         Some("db:create")
     } else if windows && said.contains("Migrations are pending") {
         Some("db:test:prepare")
@@ -1057,10 +1063,13 @@ mod tests {
     fn what_a_database_misses_is_read_from_what_rails_said() {
         let none = "shop_test (ActiveRecord::NoDatabaseError)";
         let closed = "server closed the connection (ActiveRecord::ConnectionNotEstablished)";
+        let host =
+            "connecting with your hostname: localhost. (ActiveRecord::DatabaseConnectionError)";
         let pending = "Migrations are pending. To resolve this issue, run:";
         for (said, elsewhere, on_windows) in [
             (none, Some("db:create"), Some("db:create")),
             (closed, None, Some("db:create")),
+            (host, None, Some("db:create")),
             (pending, None, Some("db:test:prepare")),
             ("1 runs, 1 failures", None, None),
         ] {

@@ -273,7 +273,7 @@ fn a_rails_application_on_windows_gets_its_tables_as_well() {
     write(t.path(), "shop/config/application.rb", "");
     let rails = r##"
 require "bundler/setup"
-File.write("ran.txt", "#{ARGV.join(" ")}\n", mode: "a")
+File.write("ran.txt", "#{ARGV.join(" ")} #{ENV["RAILS_ENV"]}\n", mode: "a")
 case ARGV
 when ["db:create"] then File.write("tmp-database", "")
 when ["db:test:prepare"] then File.write("tmp-tables", "")
@@ -299,8 +299,9 @@ end
     assert_eq!(read(&items), expected);
     let ran = fs::read_to_string(t.path().join("shop/ran.txt")).unwrap();
     let ran: Vec<&str> = ran.lines().collect();
-    let all = "test:all";
-    assert_eq!(ran, [all, "db:create", all, "db:test:prepare", all]);
+    let all = "test:all test";
+    let (create, tables) = ("db:create test", "db:test:prepare test");
+    assert_eq!(ran, [all, create, all, tables, all]);
 }
 
 #[test]
