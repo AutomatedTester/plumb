@@ -139,7 +139,8 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   the probe send it (`mark` with that `reason`) once the browser has
   answered. The daemon settles on
   the idle after it, as it does after an input's mark. A page that is shown
-  in place of the marked one sends `load`, and the daemon settles on that. A push
+  in place of the marked one sends `load`, and the daemon settles on that:
+  its marked page need not have sent its `busy`. A push
   runs in a service worker, which has no probe; platforms.md says how Spul settles after one.
 - `hydration`: the document came from a server, and the framework that will
   take over its markup has not done so yet (see "Hydration").
