@@ -125,24 +125,6 @@ fn probe_call_params(context: &str, command: &Value) -> Value {
 const FRAME_WINDOWS: &str =
     "() => Array.from(document.querySelectorAll('iframe, frame'), (f) => f.contentWindow)";
 
-/// More arguments for the Chrome of a session that Spul starts over BiDi.
-///
-/// On Windows chromedriver talks to it over pipes, and not by connecting to
-/// a port that Chrome opens: there that connection sometimes fails right
-/// after Chrome has started ("unable to connect to renderer"). Elsewhere it
-/// has not been seen to, and a port has chromedriver say at once that Chrome
-/// could not start; over pipes it takes a minute to. With a port among the
-/// arguments too, chromedriver uses that.
-const BIDI_ARGS: &[&str] = if cfg!(windows) {
-    &["--remote-debugging-pipe"]
-} else {
-    &[]
-};
-
-/// How long starting a session may take. chromedriver gives Chrome a minute
-/// and then says why it did not start, so this is a little longer.
-pub(crate) const SESSION_START: Duration = Duration::from_secs(70);
-
 /// Which browser Spul drives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BrowserKind {
@@ -338,7 +320,7 @@ impl LaunchOptions {
     /// are.
     pub(crate) fn apply(&self, capabilities: &mut Value) {
         match self.browser {
-            BrowserKind::Chrome => self.add_settings(capabilities, BIDI_ARGS),
+            BrowserKind::Chrome => self.apply_for_driver(capabilities),
             BrowserKind::Firefox => {
                 if !capabilities.is_object() {
                     *capabilities = json!({});
@@ -351,12 +333,6 @@ impl LaunchOptions {
     /// session sent to chromedriver or geckodriver: headless, the extra
     /// arguments, and Spul's binary.
     pub(crate) fn apply_for_driver(&self, capabilities: &mut Value) {
-        self.add_settings(capabilities, &[]);
-    }
-
-    /// Adds Spul's browser settings, with `more` arguments, where the
-    /// capabilities have the browser's options.
-    fn add_settings(&self, capabilities: &mut Value, more: &[&str]) {
         if !capabilities.is_object() {
             *capabilities = json!({});
         }
@@ -372,20 +348,20 @@ impl LaunchOptions {
                 .into_iter()
                 .flatten()
             {
-                self.extend(entry, more);
+                self.extend(entry);
             }
         } else {
             if !capabilities["alwaysMatch"].is_object() {
                 capabilities["alwaysMatch"] = json!({});
             }
-            self.extend(&mut capabilities["alwaysMatch"], more);
+            self.extend(&mut capabilities["alwaysMatch"]);
         }
     }
 
     /// Adds Spul's settings to one capabilities object's browser options.
     /// The browser is always headless: it belongs to the daemon, not to a
     /// desktop.
-    fn extend(&self, capabilities: &mut Value, more: &[&str]) {
+    fn extend(&self, capabilities: &mut Value) {
         if !capabilities.is_object() {
             *capabilities = json!({});
         }
@@ -398,7 +374,6 @@ impl LaunchOptions {
         }
         if let Some(args) = options["args"].as_array_mut() {
             args.extend(self.browser.own_args().iter().map(|a| json!(a)));
-            args.extend(more.iter().map(|a| json!(a)));
             args.extend(self.args.iter().map(|a| json!(a)));
         }
         // Spul's configured browser wins: the browser belongs to the
@@ -771,11 +746,7 @@ impl Browser {
         options.apply(&mut capabilities);
         server.keep_profile(&mut capabilities);
         let session = bidi
-            .command_within(
-                SESSION_START,
-                "session.new",
-                json!({"capabilities": capabilities}),
-            )
+            .command("session.new", json!({"capabilities": capabilities}))
             .await?;
         // From here on, a failure or a cancelled launch stops the browser.
         let pid = session_pid(&session);
@@ -2163,17 +2134,6 @@ mod tests {
         assert!(!is_driven_browser("/bin/sleep\0forever"));
     }
 
-    /// A client's arguments with those of a BiDi session of [`options`].
-    fn with_spuls(args: &[&str]) -> Vec<String> {
-        let mut all = args.to_vec();
-        all.extend(["--headless=new", "--disable-renderer-backgrounding"]);
-        if cfg!(windows) {
-            all.push("--remote-debugging-pipe");
-        }
-        all.push("--no-sandbox");
-        all.into_iter().map(str::to_owned).collect()
-    }
-
     #[test]
     fn spul_settings_join_the_callers_chrome_options() {
         let mut caps = json!({"alwaysMatch": {"goog:chromeOptions": {"args": ["--lang=fr"]}}});
@@ -2181,7 +2141,7 @@ mod tests {
         assert_eq!(
             caps,
             json!({"alwaysMatch": {"goog:chromeOptions": {
-                "args": with_spuls(&["--lang=fr"]),
+                "args": ["--lang=fr", "--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"],
                 "binary": "/opt/chrome"
             }}})
         );
@@ -2201,27 +2161,12 @@ mod tests {
         );
         assert_eq!(
             caps["firstMatch"][0]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": with_spuls(&[])}),
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]}),
             "Spul's configured Chrome wins over a client's binary"
         );
         assert_eq!(
             caps["firstMatch"][1]["goog:chromeOptions"],
-            json!({"binary": "/opt/chrome", "args": with_spuls(&[])})
-        );
-    }
-
-    /// Its answer tells the client where Chrome's port is, which tools use.
-    #[test]
-    fn a_classic_session_keeps_chromes_port() {
-        let mut caps = json!({});
-        options().apply_for_driver(&mut caps);
-        assert_eq!(
-            caps["alwaysMatch"]["goog:chromeOptions"]["args"],
-            json!([
-                "--headless=new",
-                "--disable-renderer-backgrounding",
-                "--no-sandbox"
-            ])
+            json!({"binary": "/opt/chrome", "args": ["--headless=new", "--disable-renderer-backgrounding", "--no-sandbox"]})
         );
     }
 

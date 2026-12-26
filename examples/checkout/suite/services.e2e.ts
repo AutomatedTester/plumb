@@ -215,6 +215,6 @@ tapelessTest("whole: a wrong total is traced to pricing and the query behind it"
 
   const { outcome, first } = await compare(run, baseline);
   assert.equal(outcome, "diverged");
-  assert.equal(first!.process, "browser");
+  assert.equal(first!.process, "browser", "LINE " + JSON.stringify(first));
   assert.match(first!.line, /^event \d+ \(tree\): .*because service:cart's POST http:\/\/pricing\/quote: .*because service:pricing's query SELECT .* FROM discount_tiers .*: rows is 2, was 1$/);
 });

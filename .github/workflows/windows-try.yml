@@ -1,21 +1,91 @@
+# Spul builds and tests Spul on Windows, in much the parts ci.yml has on Linux:
+# how processes stop and how paths are spelled differ there, which any of
+# the tests may run into. ci.yml calls it with Chrome. Firefox takes three
+# times as long to start, so it runs each night.
 name: Windows try
+
 on:
   push:
     branches: [claude/project-thread-kjbvg5-try]
+
 permissions:
   contents: read
-concurrency:
-  group: windows-try
-  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # Nothing here reads debug information, and writing it takes long.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  BROWSER: ${{ 'chrome' }}
+
 jobs:
-  chrome:
+  windows:
+    name: ${{ matrix.part }}, ${{ 'chrome' }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: checkout, filter: "npm:@spul/checkout" }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - shell: bash
-        env:
-          CR_ARGS: '["--headless=new","--disable-renderer-backgrounding","--remote-debugging-pipe"]'
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      # One cache for every job, as on Linux.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: spul-windows
+          save-if: false
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install the npm packages
+        run: npm ci && npm ci --prefix crates/spul-browser/tests/wdio
+      # Git Bash keeps the case of the runner's variables, which here are
+      # not in capitals as they are on Linux and macOS.
+      - name: Tell Spul and its tests what they run with
         run: |
-          export SPUL_CHROME='C:\Program Files\Google\Chrome\Application\chrome.exe' SPUL_CHROMEDRIVER="$ChromeWebDriver\\chromedriver.exe"
-          node crtry.mjs 200 4 16
+          {
+            if [ "$BROWSER" = chrome ]; then
+              echo 'SPUL_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe'
+              echo "SPUL_CHROMEDRIVER=$ChromeWebDriver\\chromedriver.exe"
+              echo 'CHROME_BIN=C:\Program Files\Google\Chrome\Application\chrome.exe'
+              echo "CHROMEDRIVER_PATH=$ChromeWebDriver\\chromedriver.exe"
+            else
+              echo 'SPUL_FIREFOX=C:\Program Files\Mozilla Firefox\firefox.exe'
+              echo "SPUL_GECKODRIVER=$GeckoWebDriver\\geckodriver.exe"
+            fi
+            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\stage0\\spul.exe"
+            echo "SPUL_BROWSER=$BROWSER"
+            echo "SPUL_REQUIRE_BROWSER=1"
+            echo "SPUL_REQUIRE_POSTGRES=1"
+            echo "SPUL_POSTGRES_BIN=$PGBIN"
+            echo "SPUL_TIMINGS=1"
+            echo "SPUL_LOG_DIR=$GITHUB_WORKSPACE\\target\\spul\\logs"
+          } >> "$GITHUB_ENV"
+      # Not a release build, which takes minutes more: most of this one is
+      # used again when spul builds everything. That writes over the program,
+      # which Windows does not allow while it runs, so a copy of it runs.
+      - name: "Stage 0: build spul with cargo"
+        run: |
+          cargo build -p spul
+          mkdir -p target/stage0
+          cp target/debug/spul.exe target/stage0/
+      # As ci.yml does on Linux: it writes the same files here, too.
+      - name: Loop
+        run: |
+          rm -rf target/spul
+          export PATH="$PWD/target/stage0:$PATH"
+          ./target/stage0/spul build run --filter npm:@spul/checkout,npm:@spul/probe-node,py:checkout-pricing 2>&1 | tail -4
+          cd examples/checkout
+          one() { node ../../e2e/src/run-suite.ts --test-timeout=300000 --test-force-exit "$@" 2>&1; }
+          end=$((SECONDS+540)); n=0
+          while [ $SECONDS -lt $end ]; do one --test-name-pattern="a wrong total" suite/services.e2e.ts > out.txt || true; n=$((n+1)); grep -E "^not ok|LINE|TODO" out.txt | cut -c1-3000 || true; done; echo "ALONE $n"
+          end=$((SECONDS+780)); n=0
+          while [ $SECONDS -lt $end ]; do one suite/cart.e2e.ts suite/discount.e2e.ts suite/pay.e2e.ts suite/services.e2e.ts > out.txt || true; n=$((n+1)); grep -E "^ *not ok|LINE|TODO" out.txt | cut -c1-3000 || true; done; echo "TOGETHER $n"
