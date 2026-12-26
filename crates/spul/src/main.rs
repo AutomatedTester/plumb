@@ -217,8 +217,9 @@ enum Command {
 
 #[derive(Subcommand)]
 enum TapesCommand {
-    /// Replay each tape's requests against the real source, in the browser
-    /// SPUL_BROWSER names, and report responses whose shape drifted.
+    /// Send each tape's GET and HEAD requests to the real source again, in
+    /// the browser SPUL_BROWSER names, and report responses whose shape
+    /// drifted. The other requests are named and not sent.
     /// Exits 1 on drift.
     Check {
         /// Tape files, or directories to search for tapes/ directories.
