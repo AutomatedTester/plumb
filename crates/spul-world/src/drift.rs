@@ -632,11 +632,19 @@ async fn replay_one<B: HasBidi>(
     let found = report.recorded.into_iter().next();
     Ok(match found {
         Some(entry) => Ok(entry.response),
-        None => Err(fetched["result"]["value"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-            .unwrap_or("no response")
-            .to_owned()),
+        // The page is only told that a request failed ("Failed to fetch"),
+        // and the browser says why; but of one that took too long, the page
+        // knows why it was aborted.
+        None => {
+            let page = fetched["result"]["value"].as_str();
+            let browser = report.failed.iter().map(String::as_str);
+            let aborted = ["net::ERR_ABORTED", "NS_BINDING_ABORTED"];
+            let mut why = browser.filter(|why| !aborted.contains(why)).chain(page);
+            Err(why
+                .find(|why| !why.is_empty())
+                .unwrap_or("no response")
+                .to_owned())
+        }
     })
 }
 
