@@ -30,8 +30,10 @@ mod projects;
 pub mod python;
 pub mod rerun;
 pub mod ruby;
+mod runners;
 pub mod services;
 pub mod timing;
+mod vite;
 pub mod world;
 
 use std::path::PathBuf;
