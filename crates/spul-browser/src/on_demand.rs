@@ -9,7 +9,7 @@
 //!
 //! The browser is slower to say that a page asked for a script than the
 //! page is to say that it is idle: by a millisecond, or by ten on a busy
-//! machine. So the word of a page that has loaded any script is kept
+//! machine. So the word of a page that has asked for any code is kept
 //! ([`Imports::hold`]) until the page has answered a call that asks nothing,
 //! then the browser's cookie store, which is where requests go too, and then
 //! the page once more if any was told something in the meantime. It has said
@@ -216,7 +216,8 @@ pub(crate) struct Imports {
     /// Whether the cookie store has been asked for since.
     past_store: bool,
     /// Whether a page has been told something since the last time that the
-    /// one Spul drives was asked: a frame tells that one of its work.
+    /// one Spul drives was asked, or had not replied by then: a frame tells
+    /// that one of its work.
     told_more: bool,
 }
 
@@ -261,7 +262,7 @@ impl Imports {
         self.news.try_recv().ok()
     }
 
-    /// Whether any page so far has loaded a script. One that has not may
+    /// Whether any page so far has asked for code. One that has not may
     /// still import something, in a script of its own text: the first time,
     /// Spul can take it for idle too soon.
     pub(crate) fn load_code(&self) -> bool {
@@ -338,7 +339,7 @@ pub(crate) enum Round {
 struct Pages {
     /// The window each browsing context shows.
     realms: HashMap<String, String>,
-    /// Whether any has asked for a script. Not kept for each: a browser can
+    /// Whether any has asked for code. Not kept for each: a browser can
     /// ask for a page's first ones before it says that there is a new page.
     load_code: bool,
     /// The requests under way, by their ids: the window that asked, and for
@@ -379,7 +380,7 @@ impl Pages {
             }
             let realm = self.realms.get(context)?.clone();
             let url = request["url"].as_str()?.to_owned();
-            self.load_code |= request["destination"] == "script";
+            self.load_code |= request["destination"] == "script" || is_code(params);
             if !is_code(params) {
                 return None;
             }
