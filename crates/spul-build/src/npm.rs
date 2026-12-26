@@ -2,8 +2,8 @@
 //! repository (`projects.rs` finds them), with edges from their declared
 //! dependencies and from the imports in their sources. Builds run each
 //! package's `build` script (its own `tsc`) with the package manager the
-//! project uses: npm, pnpm or Yarn. Tests run its `test` script with
-//! `node:test` reporting JUnit.
+//! project uses: npm, pnpm or Yarn. Tests run its `test` script, where
+//! `node:test`, Vitest and Jest report each test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use crate::built::{Built, Files};
 use crate::driver::Config;
 use crate::projects::{self, Manager, Package};
 use crate::world::normalize;
-use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
+use crate::{files, junit, one_by_one, runners, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at a project's root that feed the hash of each of its packages:
 /// what is installed, how, and what their compilers share.
@@ -271,8 +271,8 @@ impl Npm {
     }
 
     /// Runs the script `name` of `p` with its package manager; with `test`,
-    /// its node test runs report JUnit into those reports and see the
-    /// dependency hash, if any.
+    /// its test runners report into those reports and see the dependency hash,
+    /// if any.
     fn script(
         &self,
         name: &str,
@@ -308,7 +308,9 @@ impl Npm {
             if !options.is_empty() {
                 options.push(" ");
             }
-            options.push("\"--test-reporter=");
+            options.push("\"--import=");
+            options.push(reports.url("ask.mjs"));
+            options.push("\" \"--test-reporter=");
             options.push(reports.reporter_url());
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
@@ -473,8 +475,11 @@ impl Npm {
                     format!("{}::{}", p.name, parts.join(" > "))
                 })?);
             }
+            for json in reports.read_all("json") {
+                found.extend(runners::parse(&json, &p.name, &p.dir)?);
+            }
             if found.is_empty() {
-                // No node:test report: the script's exit status is the result.
+                // No report: the script's exit status is the result.
                 found.push(if out.status.success() {
                     item(t, ItemOutcome::Pass, None)
                 } else {
@@ -537,6 +542,10 @@ impl Reports {
             std::fs::write(
                 dir.join("reporter.mjs"),
                 REPORTER.replace("__DIR__", &quoted),
+            )?;
+            std::fs::write(
+                dir.join("ask.mjs"),
+                runners::ASK.replace("__DIR__", &quoted),
             )
         };
         write().map_err(|e| {
@@ -551,7 +560,11 @@ impl Reports {
     /// The reporter module, as a percent-encoded file URL node accepts on
     /// any platform.
     pub(crate) fn reporter_url(&self) -> String {
-        let path = self.dir.join("reporter.mjs");
+        self.url("reporter.mjs")
+    }
+
+    fn url(&self, file: &str) -> String {
+        let path = self.dir.join(file);
         let path = path.to_string_lossy().replace('\\', "/");
         let mut url = String::from(if path.starts_with('/') {
             "file://"
@@ -568,14 +581,19 @@ impl Reports {
         url
     }
 
-    /// Every non-empty report the script's runs wrote, oldest first.
+    /// Every non-empty JUnit report the script's runs wrote, oldest first.
     pub(crate) fn read(&self) -> Vec<String> {
+        self.read_all("xml")
+    }
+
+    /// Those of the files ending in `kind`.
+    fn read_all(&self, kind: &str) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
         let mut files: Vec<_> = entries
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "xml"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == kind))
             .map(|e| {
                 let modified = e.metadata().and_then(|m| m.modified()).ok();
                 (modified, e.path())
@@ -585,7 +603,7 @@ impl Reports {
         files
             .into_iter()
             .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
-            .filter(|xml| !xml.trim().is_empty())
+            .filter(|text| !text.trim().is_empty())
             .collect()
     }
 }
