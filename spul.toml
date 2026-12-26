@@ -74,7 +74,7 @@ env = [
 
 # The Next.js shop: the suite on its production build (examples/shop-next).
 [build.targets."npm:@spul/shop-next"]
-inputs = ["e2e/src", "examples/shop/suite", "examples/shop/stacks/slow-scripts.ts"]
+inputs = ["e2e/src", "examples/shop/suite"]
 deps = ["cargo:spul", "npm:shop-next", "npm:@spul/client", "npm:@spul/probe-node"]
 world = true
 env = [
@@ -377,7 +377,8 @@ services = ["shop-next"]
 
 # The same shop, with its scripts slow to arrive.
 [services.shop-next-slowly]
-start = ["node", "examples/shop/stacks/slow-scripts.ts"]
+start = ["node", "proxy.ts"]
+dir = "examples/shop/slow-scripts"
 runtime = "other"
 port = 4030
 env = { SHOP = "shop-next" }

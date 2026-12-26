@@ -1,6 +1,6 @@
 // @live spul-daemon: a real Spul daemon runs the Next.js shop behind a slow line and drives it in a browser.
 // The server has drawn the page long before its scripts arrive
-// (../slow-scripts.ts). The test does not mention it: Spul has to know when a
+// (../../slow-scripts/proxy.ts). The test does not mention it: Spul has to know when a
 // tap does what it does on a live page.
 import { expect } from "../../../../client/ts/src/index.ts";
 import { opener, test } from "../../suite/harness.ts";
