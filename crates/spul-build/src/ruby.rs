@@ -179,10 +179,12 @@ impl BuildAdapter for Ruby {
         })
     }
 
-    /// Every project's Ruby files parse.
-    fn check(&self) -> ToolResult<Vec<RunItem>> {
+    /// Each project's Ruby files parse.
+    fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let projects = self.projects()?;
         let mut items = Vec::new();
-        for p in self.projects()? {
+        for target in targets {
+            let p = find(&projects, target)?;
             let name = format!("check: ruby syntax {}", p.name);
             let sources: Vec<String> = p
                 .files
@@ -194,7 +196,7 @@ impl BuildAdapter for Ruby {
                 items.push(item(&name, ItemOutcome::Pass, None));
                 continue;
             }
-            let mut cmd = self.ruby(&p);
+            let mut cmd = self.ruby(p);
             cmd.args(["-W0", "-Eutf-8", "-e", PARSE]);
             let out = match self.run(&mut cmd, Some(sources.join("\n").as_bytes())) {
                 Ok(out) => out,
@@ -1264,7 +1266,8 @@ mod tests {
         assert_eq!(built[0].outcome, ItemOutcome::ToolError);
         let why = built[0].reason.as_deref().unwrap();
         assert!(why.contains("spul-no-such-ruby"), "{why}");
-        assert_eq!(ruby.check().unwrap()[0].outcome, ItemOutcome::ToolError);
+        let checked = ruby.check_targets(&["rb:ios".into()]).unwrap();
+        assert_eq!(checked[0].outcome, ItemOutcome::ToolError);
         // It has no tests, so it needs nothing installed to run them.
         assert_eq!(ruby.test(&["rb:ios".into()]).unwrap(), []);
     }

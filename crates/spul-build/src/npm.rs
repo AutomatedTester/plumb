@@ -2,8 +2,8 @@
 //! repository (`projects.rs` finds them), with edges from their declared
 //! dependencies and from the imports in their sources. Builds run each
 //! package's `build` script (its own `tsc`) with the package manager the
-//! project uses: npm, pnpm or Yarn. Tests run its `test` script with
-//! `node:test` reporting JUnit.
+//! project uses: npm, pnpm or Yarn. Tests run its `test` script, where
+//! `node:test`, Vitest and Jest report each test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use crate::built::{Built, Files};
 use crate::driver::Config;
 use crate::projects::{self, Manager, Package};
 use crate::world::normalize;
-use crate::{files, junit, one_by_one, BuildAdapter, Commands, Target, TargetKind, Timed};
+use crate::{files, junit, one_by_one, runners, BuildAdapter, Commands, Target, TargetKind, Timed};
 
 /// Files at a project's root that feed the hash of each of its packages:
 /// what is installed, how, and what their compilers share.
@@ -158,14 +158,16 @@ impl BuildAdapter for Npm {
     }
 
     /// Each package's `typecheck` script, where it has one.
-    fn check(&self) -> ToolResult<Vec<RunItem>> {
+    fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+        let packages = self.packages()?;
         let mut items = Vec::new();
-        for p in self.packages()? {
+        for target in targets {
+            let p = find(&packages, target)?;
             let Some(script) = p.manifest.script(TYPECHECK) else {
                 continue;
             };
             let name = format!("check: npm typecheck {}", p.name);
-            let out = self.script(script, &p, None)?;
+            let out = self.script(script, p, None)?;
             items.push(if out.status.success() {
                 item(&name, ItemOutcome::Pass, None)
             } else {
@@ -269,8 +271,8 @@ impl Npm {
     }
 
     /// Runs the script `name` of `p` with its package manager; with `test`,
-    /// its node test runs report JUnit into those reports and see the
-    /// dependency hash, if any.
+    /// its test runners report into those reports and see the dependency hash,
+    /// if any.
     fn script(
         &self,
         name: &str,
@@ -306,7 +308,9 @@ impl Npm {
             if !options.is_empty() {
                 options.push(" ");
             }
-            options.push("\"--test-reporter=");
+            options.push("\"--import=");
+            options.push(reports.url("ask.mjs"));
+            options.push("\" \"--test-reporter=");
             options.push(reports.reporter_url());
             options.push("\" --test-reporter-destination=stdout");
             cmd.env("NODE_OPTIONS", options);
@@ -471,8 +475,11 @@ impl Npm {
                     format!("{}::{}", p.name, parts.join(" > "))
                 })?);
             }
+            for json in reports.read_all("json") {
+                found.extend(runners::parse(&json, &p.name, &p.dir)?);
+            }
             if found.is_empty() {
-                // No node:test report: the script's exit status is the result.
+                // No report: the script's exit status is the result.
                 found.push(if out.status.success() {
                     item(t, ItemOutcome::Pass, None)
                 } else {
@@ -535,6 +542,10 @@ impl Reports {
             std::fs::write(
                 dir.join("reporter.mjs"),
                 REPORTER.replace("__DIR__", &quoted),
+            )?;
+            std::fs::write(
+                dir.join("ask.mjs"),
+                runners::ASK.replace("__DIR__", &quoted),
             )
         };
         write().map_err(|e| {
@@ -549,7 +560,11 @@ impl Reports {
     /// The reporter module, as a percent-encoded file URL node accepts on
     /// any platform.
     pub(crate) fn reporter_url(&self) -> String {
-        let path = self.dir.join("reporter.mjs");
+        self.url("reporter.mjs")
+    }
+
+    fn url(&self, file: &str) -> String {
+        let path = self.dir.join(file);
         let path = path.to_string_lossy().replace('\\', "/");
         let mut url = String::from(if path.starts_with('/') {
             "file://"
@@ -566,14 +581,19 @@ impl Reports {
         url
     }
 
-    /// Every non-empty report the script's runs wrote, oldest first.
+    /// Every non-empty JUnit report the script's runs wrote, oldest first.
     pub(crate) fn read(&self) -> Vec<String> {
+        self.read_all("xml")
+    }
+
+    /// Those of the files ending in `kind`.
+    fn read_all(&self, kind: &str) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
         let mut files: Vec<_> = entries
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "xml"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == kind))
             .map(|e| {
                 let modified = e.metadata().and_then(|m| m.modified()).ok();
                 (modified, e.path())
@@ -583,7 +603,7 @@ impl Reports {
         files
             .into_iter()
             .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
-            .filter(|xml| !xml.trim().is_empty())
+            .filter(|text| !text.trim().is_empty())
             .collect()
     }
 }
@@ -1322,7 +1342,10 @@ mod tests {
             r#"{"name":"@x/b","scripts":{"typecheck":"node -e \"console.log('src/b.ts(1,7): error TS2322: no'); process.exit(2)\""}}"#,
         );
         write(r, "packages/c/package.json", r#"{"name":"@x/c"}"#);
-        let items = Npm::new(r).check().unwrap();
+        let both = ["npm:@x/a".to_string(), "npm:@x/b".to_string()];
+        let one = Npm::new(r).check_targets(&both[..1]).unwrap();
+        assert_eq!(one.len(), 1, "only the packages asked for: {one:?}");
+        let items = Npm::new(r).check_targets(&both).unwrap();
         let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
         assert_eq!(
             got,
