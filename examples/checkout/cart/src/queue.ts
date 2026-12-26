@@ -67,13 +67,13 @@ export class Queue {
     for (const { kind, id } of jobs) this.#report(NAME, kind, id).queued();
   }
 
-  /** Queues again the jobs a crash left running, reports every queued
-   * job, then runs what is due. */
-  async start(): Promise<void> {
+  /** Queues again the jobs a crash left running, and reports every queued
+   * job: call it before anything else can queue or run one, since it takes
+   * every job it finds for an earlier run's. */
+  async recover(): Promise<void> {
     await this.#pool.query("UPDATE jobs SET status = 'queued', updated_at = $1 WHERE status = 'running'", [this.#now()]);
     const { rows } = await this.#pool.query("SELECT id, kind FROM jobs WHERE status = 'queued' ORDER BY id");
     this.queued(...rows.map(enqueued));
-    await this.kick();
   }
 
   /** Runs every due job. A kick while a drain runs makes it look again
