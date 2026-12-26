@@ -2203,6 +2203,40 @@ async fn a_fault_answers_or_drops_what_the_page_asks_at_once() {
     api.end().await;
 }
 
+/// Chrome tells of the question it asks first, and Firefox does not.
+#[tokio::test]
+async fn a_fault_on_another_origin_is_not_used_up_by_the_browser_s_own_question() {
+    let dir = timed(
+        r#"{ kind = "latency", match = { url = "http://pricing/quote" }, ms = 1000 },
+           { kind = "answer", match = { url = "http://pricing/quote" }, status = 200, times = 1,
+             headers = { "access-control-allow-origin" = "*" }, json = { total = 7 } }"#,
+    );
+    let app = dir.path().join("app.py");
+    let page = APP
+        .replace(
+            "fetch('/orders', { method: 'POST',",
+            "fetch('http://pricing/quote', { method: 'POST', headers: { 'content-type': 'application/json' },",
+        )
+        .replace(
+            "    def do_POST(self):",
+            "    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header('access-control-allow-origin', '*')
+        self.send_header('access-control-allow-headers', 'content-type')
+        self.end_headers()
+    def do_POST(self):",
+        );
+    std::fs::write(app, page).unwrap();
+    let Some(api) = behind(dir.path()).await else {
+        return;
+    };
+    api.tap("Order").await;
+    assert_eq!(api.says().await, [""; 0]);
+    api.advance(1000).await;
+    assert_eq!(api.says().await, ["Total 7 at 1000"]);
+    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
+}
+
 /// The test would otherwise run, and pass, without the fault.
 #[tokio::test]
 async fn a_fault_the_page_s_request_cannot_meet_yet_is_a_tool_error() {

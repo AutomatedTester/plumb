@@ -312,10 +312,9 @@ pub(crate) fn admit(
     let clock = clock(world.as_ref())?;
     // Better no run than one that passes without the faults it names.
     let browser = session.client == spul_protocol::protocol::SessionClient::Browser;
-    let gated = |w: &World| {
-        let services = w.slice.is_some() || (tapes == Mode::Record && recorded_from(w).is_some());
-        services && w.network != Some(NetworkMode::Open)
-    };
+    // Not one that only records its tape in front of a slice: it could never
+    // be replayed.
+    let gated = |w: &World| w.slice.is_some() && w.network != Some(NetworkMode::Open);
     if browser
         && world
             .as_ref()

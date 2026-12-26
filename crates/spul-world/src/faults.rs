@@ -64,15 +64,16 @@ impl Faults {
         }
     }
 
-    /// The faults a call from `from` to `to` meets. Counts it against the
+    /// The faults a call from `from` to `to` meets, whose URL can be written
+    /// in each of the ways `urls` has. Counts it against the
     /// `drop` that ends it or the `answer` that answers it.
-    pub fn apply(&mut self, from: &str, to: &str, method: &str, url: &str) -> Applied {
+    pub fn apply(&mut self, from: &str, to: &str, method: &str, urls: &[&str]) -> Applied {
         let meets = |m: &FaultMatch| {
             m.from.as_deref().map_or(true, |f| f == from)
                 && m.method
                     .as_deref()
                     .map_or(true, |m| m.eq_ignore_ascii_case(method))
-                && glob::matches(&m.url, url)
+                && urls.iter().any(|url| glob::matches(&m.url, url))
         };
         let counts = &mut self.counts;
         let mut left = |index: usize, times: Option<u64>| {
@@ -170,7 +171,7 @@ mod tests {
     }
 
     fn quote(f: &mut Faults, from: &str) -> Applied {
-        f.apply(from, "pricing", "POST", "http://pricing/quote")
+        f.apply(from, "pricing", "POST", &["http://pricing/quote"])
     }
 
     #[test]
@@ -179,7 +180,7 @@ mod tests {
         let ended = quote(&mut f, "cart");
         assert_eq!(ended.ending, Some(Ending::Unreachable));
         assert_eq!(ended.refs.len(), 1);
-        let back = f.apply("pricing", "cart", "GET", "http://cart/");
+        let back = f.apply("pricing", "cart", "GET", &["http://cart/"]);
         assert_eq!(back.ending, Some(Ending::Unreachable));
         assert_eq!(quote(&mut f, "mail"), Applied::default());
     }
@@ -189,7 +190,7 @@ mod tests {
         let mut f = faults(json!([
             {"kind": "drop", "times": 2, "match": {"method": "post", "url": "http://pricing/*"}}
         ]));
-        let other = f.apply("cart", "pricing", "GET", "http://pricing/quote");
+        let other = f.apply("cart", "pricing", "GET", &["http://pricing/quote"]);
         assert_eq!(other, Applied::default(), "another method");
         assert_eq!(quote(&mut f, "cart").ending, Some(Ending::Dropped));
         assert_eq!(quote(&mut f, "cart").ending, Some(Ending::Dropped));

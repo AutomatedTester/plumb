@@ -1159,6 +1159,14 @@ fn is_restore_page(params: &Value) -> bool {
     on_the_network(url) && before_query.ends_with(crate::snapshot::RESTORE_PATH)
 }
 
+/// Whether the browser asks on its own account whether the page may send a
+/// request to another origin. Only Chrome tells of it, so the world's faults
+/// are for the request itself: they would otherwise count two calls in one
+/// browser and one in the other.
+fn is_preflight(method: &str, headers: &Value) -> bool {
+    method == "OPTIONS" && header(headers, "access-control-request-method").is_some()
+}
+
 /// Whether an event's request is a navigation, of the tab or of a frame.
 fn loads_page(params: &Value) -> bool {
     params["navigation"].is_string()
@@ -1473,7 +1481,7 @@ enum ByFault {
 /// See [`ByFault`]; `None` when its service answers it, met by faults or
 /// not. `at_service` says whether one does.
 fn by_fault(
-    id: &str,
+    (id, method): (&str, &str),
     services: &ServiceGate,
     faults: &Applied,
     at_service: bool,
@@ -1493,7 +1501,7 @@ fn by_fault(
     if faults.answer.is_some() && faults.held() {
         return Some(ByFault::Later);
     }
-    if let Some(answer) = services.fault_answer(faults) {
+    if let Some(answer) = services.fault_answer(method, faults) {
         return Some(match answer {
             Ok(answer) => {
                 let (command, args) = from_service(id, Ok(answer));
@@ -1782,19 +1790,21 @@ impl Task {
             .services
             .clone()
             .filter(|_| !is_browser_favicon(params));
+        let from_file = self.gate.serves_file(&method, &url, navigation);
         let faults = services
             .as_ref()
-            .map(|s| s.page_meets(&method, &url))
+            .filter(|_| !is_preflight(&method, &request["headers"]))
+            .map(|s| s.page_meets(&method, &url, from_file))
             .unwrap_or_default();
         let service = services
             .clone()
             // A built app's files stand in front of the service that is its
             // API.
-            .filter(|_| !self.gate.serves_file(&method, &url, navigation))
+            .filter(|_| !from_file)
             .and_then(|s| s.names(&url).map(|named| (s, named)));
         let by_fault = services
             .as_ref()
-            .and_then(|s| by_fault(&id, s, &faults, service.is_some(), navigation));
+            .and_then(|s| by_fault((&id, &method), s, &faults, service.is_some(), navigation));
         let service = match (&by_fault, services) {
             (None, _) => service,
             // The gate keeps the answer, and shows what waits for it.

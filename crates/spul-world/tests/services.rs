@@ -764,11 +764,40 @@ async fn a_fault_s_answer_is_held_back_and_uses_up_no_tape_entry() {
     let on_page = json!({"kind": "answer", "status": 200, "json": {"a": 1},
                          "match": {"url": "https://else.test/*", "from": "browser"}});
     let (gate, _, _) = faulty(json!([on_page])).await;
-    let met = gate.page_meets("GET", "https://else.test/a");
-    let given = gate.fault_answer(&met).unwrap().unwrap();
+    let met = gate.page_meets("GET", "https://else.test/a", false);
+    let given = gate.fault_answer("GET", &met).unwrap().unwrap();
     assert_eq!(given.headers["content-type"], "application/json");
     assert_eq!(&given.body[..], b"{\"a\":1}");
-    assert!(gate.page_meets("GET", "http://pricing/a").refs.is_empty());
+    let head = gate.fault_answer("HEAD", &met).unwrap().unwrap();
+    assert!(head.body.is_empty());
+    let other = gate.page_meets("GET", "http://pricing/a", false);
+    assert!(other.refs.is_empty());
+}
+
+#[tokio::test]
+async fn a_page_s_request_meets_a_fault_by_either_name_of_its_service() {
+    let split = json!({"kind": "partition", "between": ["browser", PRICING]});
+    let (parted, _, _) = faulty(json!([split])).await;
+    let ended = |url: &str, file| parted.page_meets("GET", url, file).ending.is_some();
+    assert!(ended("http://pricing/a", false));
+    assert!(!ended("http://pricing/a.js", true), "a file of a built app");
+
+    let (port, _) = service("{}").await;
+    let live = Service {
+        port,
+        in_slice: true,
+    };
+    for url in [
+        format!("http://127.0.0.1:{port}/a"),
+        "http://pricing/a".into(),
+    ] {
+        let drop = json!([{"kind": "drop", "times": 1, "match": {"url": url}}]);
+        let (gate, _) = gate(with_faults(drop), Mode::Replay, None, live).await;
+        gate.begin_faults();
+        let asked = format!("http://127.0.0.1:{port}/a");
+        assert!(gate.page_meets("GET", &asked, false).ending.is_some());
+        assert!(gate.page_meets("GET", &asked, false).ending.is_none());
+    }
 }
 
 #[tokio::test]

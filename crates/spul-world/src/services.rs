@@ -606,7 +606,7 @@ impl ServiceGate {
             call.failed(&ending.to_string());
             return Err(SendError::Service(Failure::Reset));
         }
-        let answer = match call.given() {
+        let answer = match call.given(&asked.method) {
             Some(given) => given.map_err(Trouble::Spul),
             None => {
                 let answer = self.shared.forward(&asked).await;
@@ -660,18 +660,17 @@ impl ServiceGate {
         Some((name.clone(), path.to_owned()))
     }
 
-    /// The faults that a request of a page meets, whatever would answer it.
-    /// Counts it, so ask once, in the order the page sends them.
-    pub fn page_meets(&self, method: &str, url: &str) -> Applied {
-        let (to, url) = match self.declared(url) {
-            Some((name, path)) => {
-                let url = Target::service(&name).url(&path);
-                (name, url)
-            }
-            None => (self.place_of(url).0, url.to_owned()),
-        };
+    /// The faults that a request of a page meets. `from_file` says whether a
+    /// built app's file answers it, which is then no call to the service it
+    /// stands in front of. Counts it, so ask once, in the order the page
+    /// sends them.
+    pub fn page_meets(&self, method: &str, url: &str, from_file: bool) -> Applied {
+        let (to, path) = self.place_of(url);
+        // As the page writes it, and as a service would.
+        let named = Target::service(&to).url(&path);
+        let to = if from_file { "" } else { &to };
         let mut state = self.shared.lock();
-        state.faults.apply(BROWSER, &to, method, &url)
+        state.faults.apply(BROWSER, to, method, &[url, &named])
     }
 
     /// The service that `url` names, or another host, and the path asked of
@@ -686,8 +685,8 @@ impl ServiceGate {
     }
 
     /// The answer that a request's faults give it, or why they cannot.
-    pub fn fault_answer(&self, faults: &Applied) -> Option<Result<Answer, String>> {
-        given_by(&self.shared.lock().faults, faults)
+    pub fn fault_answer(&self, method: &str, faults: &Applied) -> Option<Result<Answer, String>> {
+        given_by(&self.shared.lock().faults, faults, method)
     }
 
     /// Passes a page's request to its service, and gives its answer. The
@@ -1164,7 +1163,7 @@ impl Shared {
             }
         };
         let given = |answer: Result<Answer, String>| answer.map_err(Trouble::Spul);
-        let by_fault = call.given().map(given);
+        let by_fault = call.given(&asked.method).map(given);
         let faulted = by_fault.is_some();
         let (answer, by) = match (by_fault, decision) {
             (Some(answer), _) => (answer, None),
@@ -1441,7 +1440,7 @@ impl<'a> Call<'a> {
         // and a page's has met its own (see `ServiceGate::page_meets`).
         if let Some(from) = from.filter(|from| from != EDGE && from != BROWSER) {
             let (method, url) = (&self.base.method, &self.base.url);
-            self.faults = state.faults.apply(&from, &self.to, method, url);
+            self.faults = state.faults.apply(&from, &self.to, method, &[url]);
             self.base.faults.clone_from(&self.faults.refs);
         }
         self.shared.tell(Step {
@@ -1464,8 +1463,8 @@ impl<'a> Call<'a> {
     }
 
     /// The answer its faults give it, if they do.
-    fn given(&self) -> Option<Result<Answer, String>> {
-        given_by(&self.shared.lock().faults, &self.faults)
+    fn given(&self, method: &str) -> Option<Result<Answer, String>> {
+        given_by(&self.shared.lock().faults, &self.faults, method)
     }
 
     /// Keeps the answer back for as long as the call's faults say.
@@ -1653,7 +1652,7 @@ fn trace_and_span(header: &HttpValue) -> Option<(String, String)> {
 }
 
 /// The answer that one of `declared` gives a call that met `faults`.
-fn given_by(declared: &Faults, faults: &Applied) -> Option<Result<Answer, String>> {
+fn given_by(declared: &Faults, faults: &Applied, method: &str) -> Option<Result<Answer, String>> {
     let Fault::Answer {
         status,
         headers,
@@ -1675,6 +1674,11 @@ fn given_by(declared: &Faults, faults: &Applied) -> Option<Result<Answer, String
                 json.to_string()
             }
             None => body.clone().unwrap_or_default(),
+        };
+        let body = if method.eq_ignore_ascii_case("HEAD") {
+            String::new()
+        } else {
+            body
         };
         Answer {
             status: *status,
