@@ -257,10 +257,13 @@ test("a part of a buffer is filled with random bytes and the rest left alone", a
   const words = randomFillSync(new Uint16Array(6), 2, 3);
   assert.deepEqual([...words].map((w) => w !== 0), [false, false, true, true, true, false]);
   const view = new DataView(new ArrayBuffer(12), 4, 8);
-  await new Promise<void>((resolve) => randomFill(view, 4, () => resolve()));
+  await new Promise<void>((resolve) => randomFill(view, 4, 4, () => resolve()));
   const bytes = new Uint8Array(view.buffer);
   assert.ok(bytes.subarray(0, 8).every((b) => b === 0));
   assert.ok(bytes.subarray(8).some((b) => b !== 0));
+  // Nothing to fill is answered at once.
+  const nothing = Buffer.alloc(0);
+  assert.equal(await new Promise((resolve) => randomFill(nothing, (_, filled) => resolve(filled))), nothing);
 });
 
 test("random integers stay in their range, and Node.js's own checks still apply", () => {
