@@ -18,7 +18,8 @@ a `Gemfile.lock` that names another.
   daemon cannot be reached or refuses it, the service runs unchanged. A
   process forked after it connected (a Puma worker, say) connects on its own.
 - **Work.** Each request Puma is serving, each `Net::HTTP` call not yet
-  answered, each query while it runs, each job the application reports, and each piece of declared
+  answered, each query while it runs and each connection to Postgres while
+  it opens, each job the application reports, and each piece of declared
   work, sent as `work` whenever it changes.
 - **Records.** Each request, when received and when answered. A stream of
   events (`text/event-stream`) is answered, and no longer work, once it
