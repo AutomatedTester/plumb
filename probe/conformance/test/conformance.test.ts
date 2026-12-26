@@ -292,12 +292,11 @@ for (const probe of probes) {
       test("a query is work, in its trace, until it is answered", async (t) => {
         const { conn, service } = await launch(t, probe, {}, { DATABASE_URL: postgres!.url("shop") });
         const answer = service.get("/sleep?s=1", { traceparent: TRACEPARENT });
-        const busy = await conn.waitForWork(
-          (w) => w.items.some((i) => i.kind === "message"),
-          "the query as work",
-        );
+        // Opening the connection for it can be work first.
+        const query = (i: { kind: string; id: string }) => i.kind === "message" && i.id.startsWith("query ");
+        const busy = await conn.waitForWork((w) => w.items.some(query), "the query as work");
         assert.deepEqual(
-          busy.items.filter((i) => i.kind === "message"),
+          busy.items.filter(query),
           [{ kind: "message", id: "query shop: SELECT pg_sleep($1)", trace_id: TRACE_ID }],
         );
         assert.deepEqual(await answer, { status: 200, body: "slept" });
