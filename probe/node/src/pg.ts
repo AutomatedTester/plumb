@@ -23,8 +23,10 @@ export interface QueryProbe {
   trace: AsyncLocalStorage<Trace | undefined>;
   record(body: QueryBody, trace: Trace | undefined): void;
   now(): number;
-  /** Whether what runs now, a connect or a statement, is a library's own, which is left out. */
-  quiet?(): boolean;
+  /** Whether what `client` is about to do, connect or run a statement, is a library's own, which is left out. */
+  quiet?(client: object): boolean;
+  /** Runs `open` as if nobody asked for it. */
+  unasked?<T>(open: () => T): T;
 }
 
 interface Result {
@@ -89,7 +91,13 @@ export function instrumentPg(pg: { Client: { prototype: object }; Pool?: { proto
   const proto = pg.Client.prototype as { connect: Connect; query: Query };
   const connect = proto.connect;
   proto.connect = function (this: PgClient, callback) {
-    if (probe.quiet?.()) return connect.call(this, callback);
+    if (probe.quiet?.(this)) {
+      // What a connection tells later comes where it was opened, and another
+      // may use it by then: only whoever waits for it goes on as the library.
+      const waiting = typeof callback === "function" ? AsyncResource.bind(callback) : callback;
+      const open = () => connect.call(this, waiting);
+      return probe.unasked ? probe.unasked(open) : open();
+    }
     const ended = probe.work.add(itemOf(`connect ${databaseOf(this)}`, probe.trace.getStore()));
     // pg says no more of a connection whose client is ended meanwhile.
     this.once?.("end", ended);
@@ -137,7 +145,7 @@ export function instrumentPg(pg: { Client: { prototype: object }; Pool?: { proto
       return query.apply(this, args);
     }
     const text = typeof config === "string" ? config : config.text;
-    if (typeof text !== "string" || probe.quiet?.()) return query.apply(this, args);
+    if (typeof text !== "string" || probe.quiet?.(this)) return query.apply(this, args);
     const trace = probe.trace.getStore();
     const started = probe.now();
     const database = databaseOf(this);
