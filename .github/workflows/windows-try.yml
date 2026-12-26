@@ -75,7 +75,7 @@ jobs:
       - name: Loop
         run: |
           cargo test -p spul-world --test replay --no-run
-          exe=$(ls -t target/debug/deps/replay-*.exe | head -1)
+          exe=$(cargo test -p spul-world --test replay --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))/\1/p' | tr '\\' '/'); echo "exe $exe"; test -f "$exe"
           cd crates/spul-world
           for at in 1 4; do
             end=$((SECONDS+540))
