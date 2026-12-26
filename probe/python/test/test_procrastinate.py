@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 
 from .test_postgres import port  # noqa: F401 - a fixture
 from .test_servers import HEADER, SRC, START, TRACE_ID, UVICORN, Daemon, Server, get, needs, until, write
@@ -113,7 +114,7 @@ def clean(**more):
 class Shop:
     """The web process and its worker, on a database of their own."""
 
-    def __init__(self, dir, port, *worker, user="postgres"):
+    def __init__(self, dir, port, *worker, user="postgres", app=APP):
         self.dir = dir
         self.options = worker
         self.user = user
@@ -121,7 +122,7 @@ class Shop:
         self.name = "shop_%d" % os.getpid()
         self.server = server + "postgres"
         self.url = server + self.name
-        write(dir, app=APP)
+        write(dir, app=app)
         self.sql(self.server, "DROP DATABASE IF EXISTS " + self.name)
         self.sql(self.server, "CREATE DATABASE " + self.name)
         self.sql(self.url, "CREATE TABLE paid (id int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
@@ -276,6 +277,39 @@ def test_a_periodic_job_runs_when_the_clock_passes_its_time(tmp_path, port):  # 
             # A timer of the job's own is the service's.
             await shop.order("slow")
             await until(lambda: worker.due() == START + 242 * MINUTES, "the job's timer")
+
+    asyncio.run(main())
+
+
+def test_a_clock_that_moves_as_the_worker_begins_to_wait_is_not_missed(tmp_path, port):  # noqa: F811
+    # It has worked out how long to wait, and the clock moves before it does:
+    # a log handler that takes its time keeps it there.
+    slow_log = """
+    import logging, threading
+
+    def slowly(record):
+        while "waiting for next" in record.getMessage() and os.path.exists("hold"):
+            open("held", "w").close()
+            threading.Event().wait(0.01)
+        return True
+
+    log = logging.getLogger("procrastinate.periodic")
+    log.setLevel(logging.DEBUG)
+    log.addFilter(slowly)
+    """
+
+    async def main():
+        async with Shop(tmp_path, port, app=APP + textwrap.dedent(slow_log)) as shop:
+            await shop.order("sent")
+            await until(lambda: len(shop.jobs()) == 3, "the worker to run")
+            (tmp_path / "hold").touch()
+            await shop.daemon.advance(START + 31 * MINUTES)
+            await until((tmp_path / "held").exists, "the worker to begin to wait")
+            await shop.daemon.advance(START + 61 * MINUTES)
+            (tmp_path / "hold").unlink()
+            await until(lambda: len(shop.jobs("app.tidy")) == 6, "both periodic jobs")
+            worker = shop.daemon.processes[1]
+            await until(lambda: worker.work() == [], "the worker to be idle")
 
     asyncio.run(main())
 
