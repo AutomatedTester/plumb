@@ -160,12 +160,15 @@ pub(crate) fn parse(report: &str, package: &str, dir: &Path) -> ToolResult<Vec<R
     for file in report.test_results {
         let path = Path::new(&file.name);
         // The runner may spell the directory another way, so both are also
-        // compared by their real paths.
-        let real_path = path.canonicalize().ok();
+        // compared by their real paths. The file's own name stays, as it may
+        // be a link to a file elsewhere.
+        let real_path = path
+            .parent()
+            .and_then(|parent| Some(parent.canonicalize().ok()?.join(path.file_name()?)));
         let within = path.strip_prefix(dir).ok().or_else(|| {
             let real = real.as_deref()?;
-            let path = real_path.as_deref().unwrap_or(path);
-            path.strip_prefix(real).ok()
+            let by_real = real_path.as_deref().and_then(|p| p.strip_prefix(real).ok());
+            by_real.or_else(|| path.strip_prefix(real).ok())
         });
         let path = within.unwrap_or(path).to_string_lossy();
         let path = path.replace('\\', "/");
