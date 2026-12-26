@@ -644,3 +644,85 @@ fn the_line_says_a_cause_that_happened_twice_only_once() {
     );
     assert_eq!(first.line.matches(", because ").count(), 2);
 }
+
+/// A shop whose one server answers the page: only its query differs.
+fn basket(run: &str, statement: &str, rows: u64, total: &str) -> Trace {
+    let mut t = Trace::new(run);
+    t.tap("Apply");
+    let step = |phase: &str, method: &str, path: &str| json!({"kind": "request", "phase": phase, "method": method, "path": path});
+    t.push(
+        "service:pricing",
+        Stream::Service,
+        step("received", "GET", "/logo.svg"),
+    );
+    t.push(
+        "service:pricing",
+        Stream::Service,
+        step("received", "POST", "/basket"),
+    );
+    t.query(statement, rows);
+    t.push(
+        "service:pricing",
+        Stream::Service,
+        step("answered", "POST", "/basket"),
+    );
+    for (at, span) in [(2, "logo"), (3, "basket"), (4, "basket"), (5, "basket")] {
+        t.log.events[at].origin.as_mut().unwrap().span_id = Some(format!("{run}-{span}"));
+    }
+    t.screen(total);
+    t
+}
+
+#[test]
+fn a_query_says_which_request_it_was_for() {
+    let a = basket("r9", RULES, 2, "Total £42.00");
+    let z = basket("r7", RULES, 1, "Total £40.00");
+    let causes = check(&a, &z).first.unwrap().causes.unwrap();
+    assert_eq!(causes.len(), 1, "{causes:?}");
+    assert_eq!(
+        causes[0].line,
+        format!("service:pricing's query {RULES} while it answered POST /basket: rows is 2, was 1")
+    );
+}
+
+#[test]
+fn a_request_among_the_causes_is_not_said_again_by_its_query() {
+    let build = |run: &str, rows: u64, body: &str, total: &str| {
+        let mut t = basket(run, RULES, rows, total);
+        let screen = t.log.events.pop().unwrap();
+        t.answer("browser", "POST", "http://pricing/basket", body);
+        let answer = t.log.events.last_mut().unwrap();
+        answer.origin.as_mut().unwrap().span_id = Some(format!("{run}-basket"));
+        t.push("browser", Stream::Tree, screen.body);
+        t
+    };
+    let a = build("r9", 2, "sha256:a", "Total £42.00");
+    let z = build("r7", 1, "sha256:b", "Total £40.00");
+    let causes = check(&a, &z).first.unwrap().causes.unwrap();
+    assert_eq!(causes.len(), 2, "{causes:?}");
+    assert_eq!(
+        causes[1].line,
+        format!("service:pricing's query {RULES}: rows is 2, was 1")
+    );
+}
+
+#[test]
+fn a_long_text_is_shown_where_it_differs() {
+    let ordered = |by: &str| {
+        let columns =
+            r#""discounts"."id", "discounts"."code", "discounts"."minimum", "discounts"."percent""#;
+        format!(
+            r#"SELECT {columns} FROM "discounts" WHERE "discounts"."code" = $1 ORDER BY "discounts"."minimum" {by} LIMIT $2"#
+        )
+    };
+    let a = basket("r9", &ordered("ASC"), 1, "Total £42.00");
+    let z = basket("r7", &ordered("DESC"), 1, "Total £40.00");
+    let causes = check(&a, &z).first.unwrap().causes.unwrap();
+    let line = &causes[0].line;
+    assert!(
+        line.contains("while it answered POST /basket: statement is \"…")
+            && line.contains("ASC LIMIT $2\", was \"…")
+            && line.ends_with("DESC LIMIT $2\""),
+        "{line}"
+    );
+}
