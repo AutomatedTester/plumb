@@ -399,7 +399,9 @@ fn a_syntax_error_fails_the_check() {
     );
     write(t.path(), "b/Gemfile", "");
     write(t.path(), "b/lib/bad.rb", "def f(\n");
-    let items = Ruby::new(t.path()).check().unwrap();
+    let items = Ruby::new(t.path())
+        .check_targets(&["rb:a".into(), "rb:b".into()])
+        .unwrap();
     let got: Vec<_> = items.iter().map(|i| (i.name.as_str(), i.outcome)).collect();
     assert_eq!(
         got,
