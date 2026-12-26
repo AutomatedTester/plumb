@@ -9,6 +9,8 @@ on:
   schedule:
     - cron: "13 5 * * *" # nightly, 05:13 UTC
   workflow_dispatch:
+  push:
+    branches: [claude/project-thread-g776w5-starters-try]
   pull_request:
     branches: [trunk]
     paths: ["starters/**", ".github/workflows/starters.yml"]
