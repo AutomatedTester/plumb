@@ -56,9 +56,9 @@ _real_call_at = asyncio.base_events.BaseEventLoop.call_at
 #: wait on: a timer set from their code is the library's, not the service's.
 LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "gunicorn", "httpcore", "httpx", "procrastinate", "psycopg", "psycopg_pool", "uvicorn", "websockets")
 
-#: Modules of web servers that keep the real clock, since what they time is
-#: themselves and other processes: whether a worker is still alive, and when
-#: to look again for a signal to stop.
+#: Modules that keep the real clock, since what they time is themselves and
+#: other processes: whether a web server's worker is still alive, when to look
+#: again for a signal to stop, how long a database takes to answer.
 SERVERS = (
     "aiohttp.worker",
     "django.utils.autoreload",
@@ -68,6 +68,7 @@ SERVERS = (
     "gunicorn.workers.gasgi",
     "gunicorn.workers.gthread",
     "gunicorn.workers.workertmp",
+    "psycopg.waiting",
     "uvicorn.server",
     "waitress.channel",
     "waitress.server",
@@ -528,6 +529,8 @@ def _keep_real_time(module):
     """Gives a server's module the runtime's own ``time``."""
     if getattr(module, "time", None) is _time:
         module.time = _real_module
+    if getattr(module, "monotonic", None) is _time.monotonic:
+        module.monotonic = _real_monotonic
 
 
 def _keep_dates(server, clock):
@@ -583,7 +586,8 @@ def install(clock, escaped):
 
     threading.Timer.start = timer_start
 
-    for name in SERVERS:
+    # psycopg waits for its server in ``psycopg.waiting``, or in C.
+    for name in SERVERS + ("psycopg_binary._psycopg", "psycopg_c._psycopg"):
         after_import(name, _keep_real_time)
     # The time uvicorn answers with is the service's, not the server's own.
     after_import("uvicorn.server", lambda server: _keep_dates(server, clock))
