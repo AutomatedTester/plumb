@@ -50,8 +50,8 @@ async def during(connecting):
 OPENING = {"kind": "message", "id": "connect shop", "trace_id": "a" * 32}
 
 
-def run(*code):
-    script = PRELUDE + "".join(textwrap.dedent(piece) for piece in code)
+def run(*code, prelude=PRELUDE):
+    script = prelude + "".join(textwrap.dedent(piece) for piece in code)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SPUL_", "PG"))}
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, env=env)
     assert out.returncode == 0, "the script failed:\n" + out.stderr
@@ -217,3 +217,56 @@ def test_a_connection_that_django_opens_is_work_while_it_is_set_up():
     )
     assert seen == [{"kind": "message", "id": "connect shop"}]
     assert after == []
+
+
+CLOCK = """
+import asyncio, json, os, socket, sys, threading
+sys.path.insert(0, %r)
+from spul_probe import _clock
+
+class Hooks:
+    busy = staticmethod(lambda: False)
+    begin = staticmethod(lambda id: lambda: None)
+    changed = staticmethod(lambda: None)
+
+# As in a service, where the clock is there before the driver is.
+clock = _clock.VirtualClock(1000.0, 7, Hooks())
+_clock.install(clock, lambda api, detail=None: None)
+import asyncpg
+
+server = socket.create_server(("127.0.0.1", 0))
+port = server.getsockname()[1]
+URL = "postgresql://postgres@127.0.0.1:%%d/shop?sslmode=disable" %% port
+
+async def move():
+    # From another thread, as the daemon's commands come.
+    await asyncio.to_thread(clock.advance, clock.now + 600_000.0)
+""" % SRC
+
+
+@pytest.mark.parametrize("connecting", ["asyncpg.connect(URL, timeout=2)", "from_pool()"])
+def test_the_wait_for_an_asyncpg_connection_outlives_a_move_of_the_clock(connecting):
+    pytest.importorskip("asyncpg")
+    # How long a server takes is real time: ten minutes that a test moves the
+    # clock are no slow server.
+    code = """
+    async def from_pool():
+        async with asyncpg.create_pool(URL, min_size=0, max_size=1, timeout=30) as pool:
+            await pool.acquire(timeout=2)
+
+    async def main():
+        task = asyncio.ensure_future(CONNECTING)
+        taken = await asyncio.to_thread(server.accept)
+        await move()
+        await asyncio.to_thread(threading.Event().wait, 0.5)
+        moved = task.done()
+        await asyncio.to_thread(threading.Event().wait, 2.5)
+        timed_out = task.done() and isinstance(task.exception(), asyncio.TimeoutError)
+        print(json.dumps([moved, timed_out]), flush=True)
+        os._exit(0)
+
+    asyncio.run(main())
+    """
+    moved, timed_out = run(code.replace("CONNECTING", connecting), prelude=CLOCK)
+    assert not moved, "the move ended it"
+    assert timed_out, "its own timeout still ends it"
