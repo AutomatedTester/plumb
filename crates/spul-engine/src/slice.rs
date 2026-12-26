@@ -47,10 +47,10 @@ use spul_protocol::{
 };
 use spul_service::{
     env::{Environment, ProbeLoad},
-    hub::{Hub, HubEvent, Listener, SessionClock as HubClock},
+    hub::{Admits, Hub, HubEvent, Listener, SessionClock as HubClock},
     otlp,
-    plan::{plan, Planned},
-    run::{start, Running, READY_TIMEOUT, READY_TRACE_ID},
+    plan::{plan, Member, Planned},
+    run::{start, start_worker, Running, READY_TIMEOUT, READY_TRACE_ID},
     token::TokenKey,
     Databases, Postgres,
 };
@@ -84,7 +84,9 @@ const STILL: Duration = Duration::from_millis(100);
 /// The same, when no timer was set since the request it waits on began: the
 /// request is more likely at work that no probe reports (a file, a child
 /// process, a long computation) than waiting for a timer set before it.
-/// Work of that kind that takes longer than this is taken for waiting.
+/// Work of that kind that takes longer than this is taken for waiting. So is
+/// a job no worker has taken in this time, when a worker has a timer or a job
+/// under way.
 const STILL_UNSURE: Duration = Duration::from_secs(3);
 
 /// The same, before a `reorder` that holds fewer answers than its window
@@ -99,6 +101,14 @@ const ANSWER_CEILING: Duration = Duration::from_secs(5);
 /// How long a ready service's probe has to connect: it does so before the
 /// service binds its port, so only its hello can still be on its way.
 const PROBE_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a worker's probe has to connect. Nothing says when a worker is
+/// ready, so it may only just have been started.
+const WORKER_GRACE: Duration = READY_TIMEOUT;
+
+/// How often what a session starts is looked at, to see if it exited, while
+/// a probe is awaited.
+const RUNS_EVERY: Duration = Duration::from_millis(50);
 
 /// How long a service whose probe has gone has to exit.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -508,6 +518,8 @@ pub(crate) struct Live {
     /// The slice's services, and those of them with a probe.
     services: Vec<String>,
     probed: BTreeSet<String>,
+    /// What each service with a probe runs, every one of which loads it.
+    probes: BTreeSet<Member>,
     postgres: Option<Postgres>,
     /// `None` when time is real.
     clock: Option<Arc<Position>>,
@@ -560,29 +572,37 @@ impl Live {
     /// Whether each service has had as many timers set since the slice last
     /// stood idle as it has requests, jobs and pieces of declared work under
     /// way that wait for no other service: one of them each, as far as Spul
-    /// can tell.
+    /// can tell. The same goes for the jobs a process runs and the timers set
+    /// in it: one that the web server set for a request is none that the job
+    /// it queued waits for in a worker.
     fn timers_set(&self, states: &[(String, u64, ProbeClockState)], turn: bool) -> bool {
         let (busy, calls) = self.under_way(turn);
         let before = self.idle_timers.lock().expect("timers lock");
+        let sets = states.iter().map(|(service, pid, state)| {
+            let process = (service.clone(), *pid);
+            let had = before.get(&process).copied().unwrap_or(0);
+            (process, state.pending.saturating_sub(had) as usize)
+        });
+        let sets: BTreeMap<_, _> = sets.collect();
         let set = |service: &str| {
-            let its = states.iter().filter(|(name, _, _)| name == service);
-            let set = its.map(|(name, pid, state)| {
-                let had = before.get(&(name.clone(), *pid)).copied().unwrap_or(0);
-                state.pending.saturating_sub(had)
-            });
-            set.sum::<u64>() as usize
+            let its = sets.iter().filter(|((name, _), _)| name == service);
+            its.map(|(_, set)| set).sum::<usize>()
         };
+        let asking = |service: &str| calls.iter().filter(|c| c.from == service).count();
         let mut work: BTreeMap<&str, usize> = BTreeMap::new();
         for (service, w) in &busy {
             if matches!(w.kind, WorkKind::Request | WorkKind::Job | WorkKind::Other) {
                 *work.entry(service).or_default() += 1;
             }
         }
-        let all = work.into_iter().all(|(service, work)| {
-            let asking = calls.iter().filter(|c| c.from == service).count();
-            set(service) >= work.saturating_sub(asking)
-        });
-        all
+        let all = work
+            .into_iter()
+            .all(|(service, work)| set(service) >= work.saturating_sub(asking(service)));
+        let mut jobs = self.hub.running_jobs(&self.session).into_iter();
+        all && jobs.all(|(process, running)| {
+            let set = sets.get(&process).copied().unwrap_or(0);
+            set >= running.saturating_sub(asking(&process.0))
+        })
     }
 
     pub(crate) fn standing(&self) -> Standing {
@@ -613,6 +633,11 @@ impl Live {
         // left the gate's sight, or one to a service that has no probe or
         // has not yet said it received it.
         let real = busy.iter().any(|(service, w)| match w.kind {
+            // A worker takes it on real time, unless it may wait for the
+            // clock as well.
+            WorkKind::Job if w.queued == Some(true) && self.has_workers(service) => {
+                !self.job_may_wait_for_the_clock(service, &busy)
+            }
             WorkKind::Timer => true,
             WorkKind::Message => {
                 let through_the_gate = calls.iter().filter(|c| c.from == *service).count();
@@ -636,6 +661,56 @@ impl Live {
         } else {
             Standing::Busy(names())
         }
+    }
+
+    /// Whether the clock may be what a waiting job of `service` needs: its
+    /// worker looks for jobs on a timer, or is at one that waits itself.
+    /// Neither is sure, as the timer may be a heartbeat and another worker
+    /// may be free, so [`Live::settle_for`] looks for longer.
+    fn job_may_wait_for_the_clock(&self, service: &str, busy: &[(String, ServiceWork)]) -> bool {
+        let running = |(of, w): &(String, ServiceWork)| {
+            of == service && w.kind == WorkKind::Job && w.queued != Some(true)
+        };
+        busy.iter().any(running) || self.hub.worker_has_timer(&self.session, service)
+    }
+
+    /// Whether a job waits that a worker is to run.
+    fn jobs_wait(&self, turn: bool) -> bool {
+        let (busy, _) = self.under_way(turn);
+        let mut jobs = busy.iter().filter(|(_, w)| w.kind == WorkKind::Job);
+        jobs.any(|(service, w)| w.queued == Some(true) && self.has_workers(service))
+    }
+
+    /// Whether a service with a probe runs workers beside it.
+    fn has_workers(&self, service: &str) -> bool {
+        let mut members = self.probes.iter();
+        members.any(|m| m.service == service && m.worker.is_some())
+    }
+
+    /// A service with a job that waits, when all its workers have exited.
+    fn abandoned(&self, turn: bool) -> Option<String> {
+        let (busy, _) = self.under_way(turn);
+        let waiting = |w: &ServiceWork| w.kind == WorkKind::Job && w.queued == Some(true);
+        let mut waiting = busy.into_iter().filter(|(_, w)| waiting(w));
+        let mut running = self.running.lock().expect("running lock");
+        let mut gone = |service: &str| {
+            let mut its = running
+                .iter_mut()
+                .filter(|r| r.member.service == service && r.member.worker.is_some());
+            its.all(|r| r.exited().is_some())
+        };
+        let found = waiting.find(|(service, _)| self.has_workers(service) && gone(service));
+        found.map(|(service, _)| service)
+    }
+
+    /// How each of a service's workers that has exited did.
+    fn why_workers_exited(&self, service: &str) -> String {
+        let mut running = self.running.lock().expect("running lock");
+        let its = running
+            .iter_mut()
+            .filter(|r| r.member.service == service && r.member.worker.is_some());
+        let whys = its.filter_map(|r| r.how_exited().map(|e| e.to_string()));
+        whys.collect::<Vec<_>>().join("\n")
     }
 
     /// The calls whose answers a `reorder` holds.
@@ -678,7 +753,25 @@ impl Live {
             let was_still = *self.still_at.lock().expect("still lock") == Some(seen);
             let standing = self.standing_for(turn);
             if let Standing::Busy(what) = &standing {
-                if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if self.abandoned(turn).is_some() {
+                    // What it did and wrote last may still be on its way.
+                    tokio::time::sleep(RUNS_EVERY).await;
+                    let Some(service) = self.abandoned(turn) else {
+                        continue;
+                    };
+                    return Err(Error::new(
+                        ErrorKind::NotIdle,
+                        format!(
+                            "nothing is left to run what waits ({}): {}",
+                            what.join(", "),
+                            self.why_workers_exited(&service)
+                        ),
+                    ));
+                }
+                let look = left.min(RUNS_EVERY);
+                let changed = tokio::time::timeout(look, changed).await;
+                if changed.is_err() && look == left {
                     return Err(Error::new(
                         ErrorKind::NotIdle,
                         format!(
@@ -707,7 +800,9 @@ impl Live {
             }
             let still = match standing {
                 Standing::Waiting if was_still => Duration::ZERO,
-                Standing::Waiting if !self.timers_set(&states, turn) => STILL_UNSURE,
+                Standing::Waiting if !self.timers_set(&states, turn) || self.jobs_wait(turn) => {
+                    STILL_UNSURE
+                }
                 // Counted from when it last held another, as a poll may
                 // change something more often than this.
                 Standing::Waiting if short && !more => {
@@ -739,8 +834,10 @@ impl Live {
     fn combined(&self, states: &[(String, u64, ProbeClockState)]) -> (u64, u64, Option<f64>) {
         let fired = states.iter().map(|(_, _, s)| s.fired).sum();
         let pending: u64 = states.iter().map(|(_, _, s)| s.pending).sum();
-        // An answer a fault holds is a timer of the world's own.
-        (fired, pending + self.gate.held() as u64, self.next_due())
+        // An answer a fault holds is a timer of the world's own, and a job
+        // queued for later one of its service's.
+        let ours = self.gate.held() + self.hub.jobs_for_later(&self.session);
+        (fired, pending + ours as u64, self.next_due())
     }
 
     async fn clock_now(&self) -> EngineResult<ClockState> {
@@ -1273,10 +1370,10 @@ impl Live {
     /// closes a moment before the process can be seen to have exited.
     async fn see_exits(&self) {
         let connected = self.hub.connected(&self.session);
-        let gone = |name: &String| self.probed.contains(name) && !connected.contains(name);
+        let gone = |member: &Member| self.probes.contains(member) && !connected.contains(member);
         let going = || {
             let mut running = self.running.lock().expect("running lock");
-            let mut gone = running.iter_mut().filter(|s| gone(&s.name));
+            let mut gone = running.iter_mut().filter(|s| gone(&s.member));
             gone.any(|s| s.exited().is_none())
         };
         let deadline = tokio::time::Instant::now() + EXIT_GRACE;
@@ -1293,13 +1390,21 @@ impl Live {
         }
         self.see_exits().await;
         self.reports.drain();
-        let mut running = self.running.lock().expect("running lock");
-        for service in running.iter_mut() {
+        let mut exited = Vec::new();
+        {
+            let mut running = self.running.lock().expect("running lock");
+            for mut service in std::mem::take(&mut *running) {
+                match service.exited() {
+                    Some(_) => exited.push(service),
+                    None => running.push(service),
+                }
+            }
+        }
+        for gone in &mut exited {
             // Nothing but the service itself ends it while the run goes on.
-            if let Some(status) = service.exited() {
-                let text = format!("the service exited while the test ran: {status}");
-                let body = json!({"level": "error", "text": text});
-                let origin = of(&service.name);
+            if let Some(why) = gone.why_exited("while the test ran").await {
+                let body = json!({"level": "error", "text": why.to_string()});
+                let origin = of(&gone.member.service);
                 self.scribe.write(Stream::Log, None, &origin, body);
                 self.scribe.verdict.fail();
             }
@@ -1309,6 +1414,12 @@ impl Live {
             self.scribe.verdict.fail();
         }
         self.scribe.closed.store(true, Ordering::SeqCst);
+        for gone in exited {
+            // What it started may still run.
+            if let Err(e) = gone.stop().await {
+                self.scribe.tool_error(&e.to_string());
+            }
+        }
     }
 
     /// Ends the slice: its probes, its services, then the calls between
@@ -2028,21 +2139,22 @@ impl Prepared {
             now_ms,
             seed,
         };
-        let mut connecting: BTreeMap<String, _> = planned
-            .iter()
-            .filter(|p| p.service.has_probe())
+        let with_probe = || planned.iter().filter(|p| p.service.has_probe());
+        let probes = with_probe().flat_map(Planned::members).collect();
+        let mut connecting: BTreeMap<String, _> = with_probe()
             .map(|p| {
-                (
-                    p.name.clone(),
-                    p.service.periodic.clone().unwrap_or_default(),
-                )
+                let admits = Admits {
+                    periodic: p.service.periodic.clone().unwrap_or_default(),
+                    workers: p.workers().len(),
+                };
+                (p.name.clone(), admits)
             })
             .collect();
-        connecting.insert(RUNNER.into(), Vec::new());
+        connecting.insert(RUNNER.into(), Admits::default());
         hub.open(session, hub_clock, connecting);
         let probe = ProbeAccess {
             url: url.clone(),
-            token: hub.key().sign(session, RUNNER),
+            token: hub.key().sign(session, &Member::start(RUNNER)),
         };
 
         let mut gated = world.clone();
@@ -2078,6 +2190,7 @@ impl Prepared {
                 services: services.collect(),
                 code,
                 now_ms: clock.as_ref().map(|c| c.now()),
+                outside: None,
             },
             Arc::new(steps),
         )
@@ -2113,19 +2226,26 @@ impl Prepared {
                     .collect(),
                 ..environment.clone()
             };
-            let mut vars = led.clone();
-            vars.retain(|name, _| !spul_service::is_withheld(name));
-            vars.extend(environment.for_service(&planned)?);
-            vars.extend(receiver.variables(&run, &planned.name));
-            starting.spawn(async move { (order, start(&planned, &vars, READY_TIMEOUT).await) });
+            let with_shared = |own: BTreeMap<String, String>| {
+                let mut vars = led.clone();
+                vars.retain(|name, _| !spul_service::is_withheld(name));
+                vars.extend(own);
+                vars.extend(receiver.variables(&run, &planned.name));
+                vars
+            };
+            let vars = with_shared(environment.for_service(&planned)?);
+            let workers = 0..planned.workers().len();
+            let workers = workers.map(|n| environment.for_worker(&planned, n).map(with_shared));
+            let workers = workers.collect::<ToolResult<Vec<_>>>()?;
+            starting.spawn(async move { (order, with_workers(&planned, &vars, &workers).await) });
         }
         let mut running = Vec::new();
         let mut failed = None;
         while let Some(started) = starting.join_next().await {
-            match started.map_err(|e| internal(format!("starting a service: {e}")))? {
-                (order, Ok(service)) => running.push((order, service)),
-                (_, Err(e)) => failed = failed.or(Some(e)),
-            }
+            let started = started.map_err(|e| internal(format!("starting a service: {e}")));
+            let (order, (started, e)) = started?;
+            running.push((order, started));
+            failed = failed.or(e);
         }
         running.sort_by_key(|(order, _)| *order);
         let live = Live {
@@ -2138,9 +2258,10 @@ impl Prepared {
             _receiver: (receiver, open_run),
             probe,
             gate: Arc::new(gate),
-            running: Mutex::new(running.into_iter().map(|(_, service)| service).collect()),
+            running: Mutex::new(running.into_iter().flat_map(|(_, all)| all).collect()),
             services: planned.iter().map(|p| p.name.clone()).collect(),
             probed,
+            probes,
             postgres,
             clock,
             seed,
@@ -2177,29 +2298,118 @@ impl Live {
     /// Waits until every probe is connected and the services have settled
     /// from starting: from here on, what they do is the test's.
     async fn ready(&self) -> EngineResult<()> {
-        let mut changes = self.hub.changes();
-        let missing = || {
-            let connected = self.hub.connected(&self.session);
-            self.probed.difference(&connected).next().cloned()
-        };
-        let all_in = async {
-            while missing().is_some() {
-                let _ = changes.changed().await;
+        let began = Instant::now();
+        // Those whose probe has connected, if only for a while: one that
+        // runs `exec` connects again.
+        let mut seen = BTreeSet::new();
+        loop {
+            self.all_in(began, &mut seen).await?;
+            self.settle().await?;
+            self.see_exits().await;
+            self.all_run().await?;
+            if self.missing().is_empty() {
+                break;
             }
-        };
-        if tokio::time::timeout(PROBE_GRACE, all_in).await.is_err() {
-            let name = missing().unwrap_or_default();
-            return Err(internal(format!(
-                "service {name} is ready but its probe never connected: see its output, or run \
-                 it without one (probe = false in [services.{name}])"
-            ))
-            .into());
         }
-        self.settle().await?;
         self.scribe.ready.store(true, Ordering::SeqCst);
         self.gate.begin_faults();
         Ok(())
     }
+}
+
+impl Live {
+    /// The services and workers whose probe is not connected, though each
+    /// loads one, services first.
+    fn missing(&self) -> Vec<&Member> {
+        let connected = self.hub.connected(&self.session);
+        let missing = self.probes.iter().filter(|m| !connected.contains(m));
+        let mut missing: Vec<_> = missing.collect();
+        missing.sort_by_key(|member| member.worker);
+        missing
+    }
+
+    /// Waits until every probe is connected, or one has had its time.
+    async fn all_in(&self, began: Instant, seen: &mut BTreeSet<Member>) -> EngineResult<()> {
+        let mut changes = self.hub.changes();
+        loop {
+            changes.borrow_and_update();
+            seen.extend(self.hub.connected(&self.session));
+            self.all_run().await?;
+            let missing = self.missing();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for member in missing {
+                let new = !seen.contains(member);
+                let (grace, state) = match member.worker {
+                    Some(_) => (WORKER_GRACE, "started"),
+                    None if new => (PROBE_GRACE, "is ready"),
+                    None => (WORKER_GRACE, "is ready"),
+                };
+                if began.elapsed() > grace {
+                    let what = match new {
+                        true => "its probe never connected",
+                        false => "its probe did not connect again",
+                    };
+                    return Err(internal(format!(
+                        "{member} {state} but {what}: run the service without one (probe = \
+                         false in [services.{}]), or see its output:\n{}",
+                        member.service,
+                        self.output(member)
+                    ))
+                    .into());
+                }
+            }
+            let _ = tokio::time::timeout(RUNS_EVERY, changes.changed()).await;
+        }
+    }
+
+    /// What one of them has written, or that it wrote nothing.
+    fn output(&self, member: &Member) -> String {
+        let running = self.running.lock().expect("running lock");
+        let its = running.iter().find(|r| r.member == *member);
+        let lines = its.map(Running::output).unwrap_or_default();
+        match lines.is_empty() {
+            true => "(no output)".to_owned(),
+            false => lines.join("\n"),
+        }
+    }
+
+    /// Fails if a service or a worker has exited, with what it wrote.
+    async fn all_run(&self) -> EngineResult<()> {
+        let exited = {
+            let mut running = self.running.lock().expect("running lock");
+            let exited = running.iter_mut().position(|r| r.exited().is_some());
+            exited.map(|at| running.remove(at))
+        };
+        let Some(mut gone) = exited else {
+            return Ok(());
+        };
+        let why = gone.why_exited("as the session started").await;
+        // Whatever it started may still run.
+        let _ = gone.stop().await;
+        why.map_or(Ok(()), |why| Err(why.into()))
+    }
+}
+
+/// Starts a service and, once it is ready, its workers. Gives what runs, and
+/// why the rest does not.
+async fn with_workers(
+    planned: &Planned,
+    vars: &BTreeMap<String, String>,
+    workers: &[BTreeMap<String, String>],
+) -> (Vec<Running>, Option<ToolError>) {
+    let mut running = match start(planned, vars, READY_TIMEOUT).await {
+        Ok(service) => vec![service],
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    for (worker, vars) in workers.iter().enumerate() {
+        match start_worker(planned, worker, vars) {
+            Ok(worker) => running.push(worker),
+            Err(e) => return (running, Some(e)),
+        }
+    }
+    (running, None)
 }
 
 /// The databases the slice's services use, each once.
