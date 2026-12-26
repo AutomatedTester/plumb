@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use spul_protocol::{
     protocol::{Cause, DivergenceKind},
     timeline::{Event, Stream},
@@ -13,11 +13,13 @@ const MAX_VALUE: usize = 80;
 /// The longest a path, URL or name runs before it is cut.
 const MAX_PART: usize = 100;
 /// The longest the whole line runs.
-const MAX_LINE: usize = 300;
+const MAX_LINE: usize = 360;
 /// The longest a cause runs.
 const MAX_CAUSE: usize = 300;
-/// How much of a long text is shown before the place where it differs.
-const BEFORE_DIFFERENCE: usize = 40;
+/// How much of a long text is shown before the place where it differs, and
+/// the longest that this part runs.
+const BEFORE_DIFFERENCE: usize = 25;
+const MAX_AROUND: usize = 60;
 /// The longest the whole line runs with its causes.
 const MAX_WITH_CAUSES: usize = 700;
 
@@ -56,11 +58,11 @@ fn value(v: Option<&Value>) -> String {
 fn values(x: Option<&Value>, y: Option<&Value>) -> (String, String) {
     if let (Some(Value::String(a)), Some(Value::String(b))) = (x, y) {
         let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
-        if same + BEFORE_DIFFERENCE / 2 > MAX_VALUE {
+        if same + BEFORE_DIFFERENCE > MAX_VALUE {
             let from = same - BEFORE_DIFFERENCE;
             let around = |s: &str| {
                 let part: String = s.chars().skip(from).collect();
-                value(Some(&Value::String(format!("…{part}"))))
+                cut(&json!(format!("…{part}")).to_string(), MAX_AROUND)
             };
             return (around(a), around(b));
         }
@@ -208,6 +210,14 @@ pub(crate) fn request_of<'a>(e: &Event, events: &[&'a Event]) -> Option<&'a Even
         .copied()
 }
 
+/// Which request a query was for, to say after it.
+fn during(request: Option<&Event>) -> String {
+    request.map_or(String::new(), |r| {
+        let part = |field| text(&r.body, field).unwrap_or_default();
+        format!(" while it answered {} {}", part("method"), part("path"))
+    })
+}
+
 /// A cause in one line: `service:pricing's query SELECT ...: rows is 2, was
 /// 1`. Each side is an event with what the comparison compared of it.
 /// `request` is the one a query was for, when no other cause names it.
@@ -216,10 +226,7 @@ pub(crate) fn cause(
     event: Option<(&Event, &Value)>,
     counterpart: Option<(&Event, &Value)>,
 ) -> String {
-    let during = request.map_or(String::new(), |r| {
-        let part = |field| text(&r.body, field).unwrap_or_default();
-        format!(" while it answered {} {}", part("method"), part("path"))
-    });
+    let during = during(request);
     let named = |e: &Event, words: String| match (e.stream, &e.origin) {
         // A service event's words name its process already.
         (Stream::Service, _) | (_, None) => words + &during,
@@ -274,8 +281,10 @@ pub(crate) fn with_causes(line: String, causes: &[Cause], left_out: usize) -> St
     out + &last
 }
 
+/// The difference in one line. `request` is the one that a query was for.
 pub(crate) fn report(
     kind: DivergenceKind,
+    request: Option<&Event>,
     run: &str,
     baseline: &str,
     event: Option<(&Event, &Value)>,
@@ -285,6 +294,8 @@ pub(crate) fn report(
     // the field that broke the match.
     let (event, compared_e) = (event.map(|(e, _)| e), event.map(|(_, v)| v));
     let (counterpart, compared_c) = (counterpart.map(|(c, _)| c), counterpart.map(|(_, v)| v));
+    let during = during(request);
+    let whole = |e: &Event| describe(e) + &during;
     let line = match (kind, event, counterpart) {
         (DivergenceKind::Changed, Some(e), Some(c)) => {
             let at = format!("event {} ({})", e.seq, stream(e.stream));
@@ -299,7 +310,7 @@ pub(crate) fn report(
             match diff {
                 Some((path, x, y)) => {
                     let path = cut(&path, MAX_PART);
-                    let lead = subject(e).map_or(String::new(), |s| format!("{s}: "));
+                    let lead = subject(e).map_or(String::new(), |s| format!("{s}{during}: "));
                     let (x, y) = values(x, y);
                     format!(
                         "{at}: {lead}{path} is {x}; the baseline {baseline} had {y} at event {}",
@@ -308,7 +319,7 @@ pub(crate) fn report(
                 }
                 None => format!(
                     "{at}: {}; the baseline {baseline} had event {} ({}): {}",
-                    describe(e),
+                    whole(e),
                     c.seq,
                     stream(c.stream),
                     describe(c)
@@ -325,14 +336,14 @@ pub(crate) fn report(
                 "event {} ({}): {}; the baseline {baseline} {never}",
                 e.seq,
                 stream(e.stream),
-                describe(e)
+                whole(e)
             )
         }
         (DivergenceKind::Missing, _, Some(c)) => format!(
             "{run} never had the baseline {baseline}'s event {} ({}): {}",
             c.seq,
             stream(c.stream),
-            describe(c)
+            whole(c)
         ),
         _ => format!("{run} differs from the baseline {baseline}"),
     };

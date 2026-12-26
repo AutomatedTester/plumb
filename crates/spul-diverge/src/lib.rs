@@ -594,15 +594,16 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
         let span = e.origin.as_ref()?.span_id.as_deref()?;
         (!requests.contains(span)).then(|| line::request_of(e, events).cloned())?
     };
+    let asked = |at_a: Option<usize>, at_b: Option<usize>| match (at_a, at_b) {
+        (Some(i), _) => request(a[i], &a),
+        (None, j) => j.and_then(|j| request(b[j], &b)),
+    };
     let causes: Vec<Cause> = behind
         .iter()
         .map(|d| {
             let (x, y) = show(d.run, d.baseline);
             let (e, c) = (d.run.map(|i| a[i]), d.baseline.map(|j| b[j]));
-            let request = match (e, c) {
-                (Some(e), _) => request(e, &a),
-                (None, c) => c.and_then(|c| request(c, &b)),
-            };
+            let request = asked(d.run, d.baseline);
             let of = e.or(c).and_then(|e| e.origin.as_ref());
             Cause {
                 process: of.map_or_else(String::new, |o| o.process.clone()),
@@ -615,6 +616,7 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
     let (shown_a, shown_b) = show(at_a, at_b);
     let line = line::report(
         kind,
+        asked(at_a, at_b).as_ref(),
         &run.run.id,
         &baseline.run.id,
         event.as_ref().zip(shown_a.as_ref()),
