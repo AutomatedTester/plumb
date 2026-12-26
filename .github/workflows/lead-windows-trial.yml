@@ -14,42 +14,19 @@ defaults:
 jobs:
   trial:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3]
+        machine: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with: { ref: claude/project-thread-p6ndi6-all }
+      - uses: ./.github/actions/setup-windows
+        with: { browser: chrome }
       - uses: ./.github/actions/setup-shop
         with: { shop: examples/shop-rails }
-      - name: Have Postgres write down each connection
+      - name: Spul runs the shop's own tests, from no database, then with one
         run: |
-          PATH="$(cygpath -u "$PGBIN"):$PATH"
-          psql -c "alter system set log_connections = on" -c "alter system set log_disconnections = on" -c "alter system set log_min_messages = debug1" -c "select pg_reload_conf()"
-      - run: bundle install --jobs 4
-        working-directory: examples/shop-rails
-      - name: The shop's own tests, again and again
-        working-directory: examples/shop-rails
-        env: { RAILS_ENV: test }
-        run: |
-          bin() { ruby bin/rails "$@"; }
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          bin assets:precompile || true
-          bad=0
-          for i in $(seq 25); do
-            [ $((i % 5)) = 1 ] && { bin db:drop || true; bin db:create; }
-            if ! bin test:all > "$GITHUB_WORKSPACE/out/$i.txt" 2>&1; then
-              bad=$((bad+1)); echo "run $i failed at $(date -u +%T.%N)"; grep -aE -A6 "ConnectionBad|closed the connection|ConnectionNotEstablished" "$GITHUB_WORKSPACE/out/$i.txt" | head -30 || true; tail -3 "$GITHUB_WORKSPACE/out/$i.txt"
-            fi
-          done
-          echo "$bad of 25 runs failed"
-      - name: What Postgres said
-        if: always()
-        run: |
-          D=$("$PGBIN/psql" -Atc "show data_directory" | tr -d "\r"); D=$(cygpath -u "$D"); cp -r "$D/log" out/
-          cat "$D"/log/* | grep -aiE "487|reattach|shared memory|could not|terminated|crash|FATAL|PANIC|exception" | cut -c25-300 | sort | uniq -c | sort -rn | head -40 || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: "out-${{ matrix.machine }}", path: out }
+          "$SPUL_BIN" test run --selection all --filter rb:shop-rails | tail -5
+          "$SPUL_BIN" test run --selection all --filter rb:shop-rails | tail -5
