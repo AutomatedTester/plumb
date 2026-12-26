@@ -95,7 +95,7 @@ export const pythonAiohttp: ProbeUnderTest = {
 export const ruby: ProbeUnderTest = {
   name: "ruby",
   runtime: "ruby",
-  queries: false,
+  queries: true,
   outside: false,
   missing: missingRuby(),
   start: [interpreterOfRuby, fileURLToPath(new URL("ruby/app.rb", fixtures))],
