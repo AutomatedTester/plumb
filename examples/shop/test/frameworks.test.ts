@@ -114,6 +114,11 @@ test("a patch release changes nothing, and a minor release does", () => {
   assert.notEqual(update(doc, [next("linux chrome", "16.6.0")], "change"), doc);
 });
 
+test("a package that is still at 0.0 is named without a version", () => {
+  const fastapi: Ran = { project: "shop-fastapi", place: "linux chrome", previous: false, versions: { fastapi: "0.168.4", sqlmodel: "0.0.51", procrastinate: "3.12.0" } };
+  assert.match(update(EMPTY, [fastapi], "change"), /^\| FastAPI \| 0\.168 \| SQLModel, Procrastinate 3\.12 \|/m);
+});
+
 test("what works in another way on Windows is named under the table", () => {
   assert.match(update(EMPTY, [django("windows chrome")], "change"), /On Windows:\n\n- Django runs behind Uvicorn/);
   assert.doesNotMatch(update(EMPTY, [django("linux chrome")], "change"), /On Windows:/);

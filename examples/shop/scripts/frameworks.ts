@@ -254,7 +254,9 @@ export function update(doc: string, ran: Ran[], when: When, tested: string[] = k
       version,
       with: Object.entries(about.with)
         .filter(([, name]) => versions[name])
-        .map(([label, name]) => `${label} ${short(r.project, versions[name]!)}`)
+        .map(([label, name]) => [label, short(r.project, versions[name]!)])
+        // That a package is at 0.0 tells a reader nothing.
+        .map(([label, version]) => (version === "0.0" ? label : `${label} ${version}`))
         .join(", "),
       tests: about.tests.package && versions[about.tests.package] ? `${about.tests.name} ${short(r.project, versions[about.tests.package]!)}` : about.tests.name,
       places: { ...(row?.places ?? Object.fromEntries(placesOf(r.project).map((p) => [p, NOT_RUN]))), [r.place]: words[when] },
