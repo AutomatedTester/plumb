@@ -105,6 +105,11 @@ jobs:
           # out have a job of their own, below. No other part leaves any out:
           # the checkout's own tests play a sample both ways.
           SPUL_SKILL_REPLAYS: ${{ matrix.part == 'skills' && '0' || '' }}
+      # This part tests the server samples.
+      - if: matrix.part == 'spul ci'
+        uses: ./.github/actions/frameworks-ran
+        with:
+          browser: ${{ matrix.browser }}
       - name: Keep the run's timelines
         if: always()
         uses: actions/upload-artifact@v4
@@ -296,3 +301,14 @@ jobs:
     uses: ./.github/workflows/windows.yml
     with:
       browser: chrome
+
+  frameworks:
+    name: The table of supported frameworks says what ran
+    needs: [spul, shops, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/frameworks-table
+        with:
+          when: change

@@ -79,6 +79,11 @@ jobs:
           # The plays with a step cut out run on Linux.
           SPUL_SKILL_REPLAYS: ${{ startsWith(matrix.part, 'skills') && '0' || '' }}
           NODE_OPTIONS: ${{ matrix.node }}
+      # This part tests the server samples.
+      - if: matrix.part == 'spul ci'
+        uses: ./.github/actions/frameworks-ran
+        with:
+          browser: ${{ env.BROWSER }}
       - name: Keep what each command printed
         if: always()
         uses: actions/upload-artifact@v4
@@ -87,3 +92,17 @@ jobs:
           path: target/spul/logs
           retention-days: 7
           if-no-files-found: ignore
+
+  # For a pull request ci.yml does this, with what its other jobs tested.
+  table:
+    name: The table of supported frameworks says what ran
+    needs: windows
+    if: inputs.browser == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/frameworks-table
+        with:
+          when: night
+          kinds: sample
