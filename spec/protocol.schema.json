@@ -358,10 +358,10 @@
           "additionalProperties": false
         },
         {
-          "description": "Marks an input the page may not have seen as one, such as a hover: the probe reports busy with the single reason \"input\" at once, then idle or busy as usual. Replies null.",
+          "description": "Marks what the page may not have been told of: an input it may not have seen as one, such as a hover (reason input, the default), or a step in the tab's history (reason lifecycle). The probe reports busy with that single reason at once, then idle or busy as usual. Replies null.",
           "type": "object",
           "required": ["type"],
-          "properties": { "type": { "const": "mark" } },
+          "properties": { "type": { "const": "mark" }, "reason": { "enum": ["input", "lifecycle"] } },
           "additionalProperties": false
         },
         {

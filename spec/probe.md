@@ -136,7 +136,8 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   `pageshow` after a reload, or the navigation a link starts), before
   the page's own handlers run. For `back` and `forward` the page may be told
   nothing, when a frame moves or the app refuses to go, so the daemon has
-  the probe send it once the browser has answered. The daemon settles on
+  the probe send it (`mark` with that `reason`) once the browser has
+  answered. The daemon settles on
   the idle after it, as it does after an input's mark. A page that is shown
   in place of the marked one sends `load`, and the daemon settles on that. A push
   runs in a service worker, which has no probe; platforms.md says how Spul settles after one.
