@@ -50,6 +50,7 @@ const LOCKFILES: &[(&str, &[&str])] = &[
         &["uv.lock", "poetry.lock", "pdm.lock", "pylock.toml"],
     ),
     ("Cargo.toml", &["Cargo.lock"]),
+    ("Gemfile", &["Gemfile.lock"]),
 ];
 
 /// What the nodes are made from.
