@@ -66,6 +66,10 @@ pub struct Function {
     pub same: String,
     /// When it returns a value, two more ways for it to be wrong.
     pub silent: Option<Silent>,
+    /// Set for a component whose script changed outside functions. It is
+    /// made to show nothing, and its script still runs: a test that notices
+    /// reads what the component shows, and that none does says nothing.
+    pub only_shown: bool,
 }
 
 /// A function that gives nothing.
@@ -98,7 +102,7 @@ pub struct Found {
 /// around it, a decorator's to what it decorates; blank lines and comments
 /// belong to none. `None` when `source` does not parse.
 pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -> Option<Found> {
-    functions_in(language, source, source, changed)
+    Some(functions_and_lost(language, source, source, changed)?.0)
 }
 
 /// Whether the functions of the file at `path` can be corrupted.
@@ -118,13 +122,14 @@ pub fn functions_of(path: &str, source: &str, changed: &[(usize, usize)]) -> Opt
     functions(Language::of(path)?, source, changed)
 }
 
-/// [`functions`] of `text`, which stands in `source` at the same places.
-fn functions_in(
+/// [`functions`] of `text`, which stands in `source` at the same places, and
+/// each line after which lines went that were in no function.
+fn functions_and_lost(
     language: Language,
     text: &str,
     source: &str,
     changed: &[(usize, usize)],
-) -> Option<Found> {
+) -> Option<(Found, Vec<usize>)> {
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).ok()?;
     let tree = parser.parse(text, None)?;
@@ -142,6 +147,7 @@ fn functions_in(
     named_in(root, source, &mut all);
     let mut found: Vec<Node> = Vec::new();
     let mut outside = None;
+    let mut lost = Vec::new();
     // A class cannot be made without its constructor, so doing nothing
     // is not an output it could have.
     let is_constructor = |f: &Node| match f.kind() {
@@ -172,7 +178,7 @@ fn functions_in(
                 *before -= up;
                 *after = *before;
             }
-            None => {}
+            None => lost.push(*before),
         }
     }
     for (i, line) in text.lines().enumerate() {
@@ -242,13 +248,11 @@ fn functions_in(
         }
         read
     });
-    Some(Found {
-        functions: found
-            .into_iter()
-            .filter_map(|f| corrupt(language, source, f, &code))
-            .collect(),
-        outside,
-    })
+    let functions = found
+        .into_iter()
+        .filter_map(|f| corrupt(language, source, f, &code))
+        .collect();
+    Some((Found { functions, outside }, lost))
 }
 
 /// Whether the code at `node`, outside any function, does something when it
@@ -578,6 +582,7 @@ fn corrupt(
         corrupted,
         same,
         silent,
+        only_shown: false,
     })
 }
 
