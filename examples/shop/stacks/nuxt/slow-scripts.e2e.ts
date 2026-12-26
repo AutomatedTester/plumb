@@ -1,6 +1,6 @@
 // @live spul-daemon: a real Spul daemon runs the Nuxt shop and drives it in a browser.
 // The server sends the page whole, so its button can be tapped long before the
-// scripts that make it work have come (../slow-scripts.ts holds them). A tap
+// scripts that make it work have come (../../slow-scripts holds them). A tap
 // that early sends the bare form, which loads the page again and puts nothing
 // in the basket. Spul waits by itself, so there is no wait here.
 import { expect } from "../../../../client/ts/src/index.ts";
