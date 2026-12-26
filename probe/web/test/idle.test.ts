@@ -1368,6 +1368,29 @@ test("such a chunk waits for the style sheets added with it, as Vite does", asyn
   }
 });
 
+test("a chunk of the first page, whose link is there before the load event, is waited for once", async () => {
+  for (const heard of [true, false]) {
+    const p = withCode();
+    const document = p.win.document as object;
+    const link = viteLink("/page.js");
+    const all = (names: string) => (/link/.test(names) ? [link] : []);
+    Object.assign(document, { querySelectorAll: all });
+    p.add(link);
+    if (heard) p.code.started("/page.js", false);
+    p.fire("load", { target: document });
+    await p.frames(2);
+    assert.notDeepEqual(p.sent.at(-1), QUIET);
+    if (!heard) p.code.started("/page.js", false);
+    p.say("load", link);
+    p.code.ended("/page.js", true);
+    await p.frames(AWAIT_FRAMES + RUN_FRAMES);
+    assert.deepEqual(p.imported, ["/page.js"]);
+    p.runs.get("/page.js")!();
+    await p.frames(2);
+    assert.deepEqual(p.sent.at(-1), QUIET, `heard before the load event: ${heard}`);
+  }
+});
+
 test("what the HTML preloads is waited for once the page has loaded", async () => {
   const link = (more: object = {}) => ({
     localName: "link",
