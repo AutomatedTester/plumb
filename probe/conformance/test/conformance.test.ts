@@ -6,7 +6,7 @@
 import { after, before, test as nodeTest, describe, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders } from "node:http";
-import { Connection, FakeDaemon, type Message, type RecordMessage, type Welcome } from "../src/daemon.ts";
+import { Connection, FakeDaemon, type Message, type RecordMessage, type Welcome, type WorkMessage } from "../src/daemon.ts";
 import { findPostgres, startPostgres, type Postgres } from "../src/postgres.ts";
 import { probes, type ProbeUnderTest } from "../src/probes.ts";
 import { Service } from "../src/service.ts";
@@ -229,16 +229,20 @@ for (const probe of probes) {
             (w) => w.items.some((i) => i.kind === "job") && !w.items.some((i) => i.kind === "request") && w.next_due_ms === START + 100,
             "the job queued, waiting on its timer",
           );
-          // A probe that cannot know where the job will run says that it waits.
           assert.deepEqual(
-            queued.items.filter((i) => i.kind === "job").map(({ queued: _, ...item }) => item),
-            [{ kind: "job", id: "jobs 7", detail: "send-receipt", trace_id: TRACE_ID }],
+            queued.items.filter((i) => i.kind === "job"),
+            [{ kind: "job", id: "jobs 7", detail: "send-receipt", queued: true, trace_id: TRACE_ID }],
           );
           const reply = await conn.command({ type: "clock.advance", to_ms: START + 100 });
           assert.ok(reply.result, `advance: ${JSON.stringify(reply)}`);
           const last = fail ? "failed" : "finished";
           await conn.waitFor((m) => m.type === "record" && (m as RecordMessage).body.phase === last, `the ${last} record`);
           await conn.waitForWork((w) => w.items.filter((i) => !i.periodic).length === 0, "idle again");
+          // Said to run before its start is recorded: from then on the daemon
+          // stops counting the one that waits, wherever that was queued.
+          const started = conn.messages.findIndex((m) => m.type === "record" && (m as RecordMessage).body.phase === "started");
+          const before = conn.messages.slice(0, started).filter((m) => m.type === "work").at(-1) as WorkMessage;
+          assert.ok(before.items.some((i) => i.kind === "job" && !i.queued), `before the start: ${JSON.stringify(before)}`);
           const origin = { process: "service:cart", trace_id: TRACE_ID, span_id: SPAN_ID };
           const records = conn.records();
           assert.deepEqual(

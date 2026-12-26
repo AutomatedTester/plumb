@@ -24,7 +24,7 @@ test("a queued job is work in its trace until it starts, then until it finishes"
   const { records, work, trace, job } = setup();
   trace.run(TRACE, () => job("jobs", "send-receipt", "7").queued());
   const item = { kind: "job", id: "jobs 7", detail: "send-receipt", trace_id: TRACE.trace_id };
-  assert.deepEqual(work.items(), [item]);
+  assert.deepEqual(work.items(), [{ ...item, queued: true }]);
   let seen: unknown;
   const result = await job("jobs", "send-receipt", "7").run(async () => {
     seen = [work.items(), trace.getStore()?.trace_id];
@@ -90,7 +90,7 @@ test("a job queued again after it failed, to be retried, is work again", async (
     }),
   );
   job("jobs", "send-receipt", "7").queued();
-  assert.deepEqual(work.items(), [{ kind: "job", id: "jobs 7", detail: "send-receipt" }]);
+  assert.deepEqual(work.items(), [{ kind: "job", id: "jobs 7", detail: "send-receipt", queued: true }]);
   await job("jobs", "send-receipt", "7").run(() => undefined);
   assert.deepEqual(work.items(), []);
 });
