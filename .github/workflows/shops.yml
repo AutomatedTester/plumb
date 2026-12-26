@@ -3,9 +3,9 @@
 # end-to-end suite on it. A shop is any examples/shop-<stack>, so a new one is
 # tested with no change here. ci.yml calls this for every pull request, on
 # Linux in both browsers and on Windows in Chrome. Firefox on Windows takes
-# far longer to start, so it runs each night, and so do the shops on other
-# versions: the framework's previous major version, for those with a patch in
-# examples/shop/previous, and the newest releases of all that a shop uses.
+# far longer to start, so it runs each night, and so do the shops with a patch
+# in examples/shop/previous, on an earlier version of their framework.
+# shops-newest.yml calls this for the newest releases.
 name: Shops
 
 on:
@@ -15,7 +15,7 @@ on:
   workflow_call:
     inputs:
       when:
-        description: Which places to test in, change's or night's
+        description: Which tests, change's or night's or those of the newest releases
         type: string
         default: change
 
@@ -51,8 +51,9 @@ jobs:
             [ $stacks[]
               | if $when == "night" then
                   on("windows"; "firefox"; "own"),
-                  on("ubuntu"; "chrome"; "newest"),
                   (select(IN($previous[])) | on("ubuntu"; "chrome"; "previous"))
+                elif $when == "newest" then
+                  on("ubuntu"; "chrome"; "newest")
                 else
                   on("ubuntu"; "chrome"; "own"),
                   on("ubuntu"; "firefox"; "own"),
@@ -111,14 +112,18 @@ jobs:
       # have the shop's name in theirs.
       - name: Spul builds and tests the shop
         shell: bash
-        run: '"$SPUL_BIN" ci --filter "shop-$STACK"'
+        run: |
+          mkdir -p target/spul
+          "$SPUL_BIN" ci --filter "shop-$STACK" | tee target/spul/ci.txt
         env:
           STACK: ${{ matrix.stack }}
-      # The newest releases are a warning of what comes, and no claim.
-      - if: matrix.versions != 'newest'
+      # The newest releases are a warning, and no claim. Nor is a shop that the
+      # shared suite does not run on yet.
+      - if: matrix.versions != 'newest' && hashFiles(format('examples/shop/stacks/{0}/package.json', matrix.stack)) != ''
         uses: ./.github/actions/frameworks-ran
         with:
           browser: ${{ matrix.browser }}
+          log: target/spul/ci.txt
           shop: ${{ matrix.stack }}
           previous: ${{ matrix.versions == 'previous' }}
       - name: Keep the run's timelines

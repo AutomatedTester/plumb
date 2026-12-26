@@ -48,6 +48,6 @@ test("the newest versions are those the project's own package manager finds", ()
 
 test("a framework that its starter pins is moved by name", () => {
   shop("next", "pnpm-lock.yaml", (dir) =>
-    assert.deepEqual(commands(dir, "newest", "next")[0]!.command, ["pnpm", "update", "--lockfile-only", "--latest", "next", "eslint-config-next"]),
+    assert.deepEqual(commands(dir, "newest", "next")[0]!.command, ["pnpm", "update", "--lockfile-only", "--latest", "next", "eslint-config-next", "react", "react-dom"]),
   );
 });

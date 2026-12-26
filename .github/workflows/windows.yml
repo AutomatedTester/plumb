@@ -73,16 +73,20 @@ jobs:
           git add --all AGENTS.md CLAUDE.md .agents .claude
           git diff --cached --exit-code -- AGENTS.md CLAUDE.md .agents .claude
       - name: "Stage 1: spul builds and tests its part"
-        run: ./target/stage0/spul ci --filter "$FILTER"
+        run: |
+          mkdir -p target/spul
+          ./target/stage0/spul ci --filter "$FILTER" | tee target/spul/ci.txt
         env:
           FILTER: ${{ matrix.filter }}
           # The plays with a step cut out run on Linux.
           SPUL_SKILL_REPLAYS: ${{ startsWith(matrix.part, 'skills') && '0' || '' }}
           NODE_OPTIONS: ${{ matrix.node }}
-      # This part tests the server samples.
-      - if: matrix.part == 'spul ci'
+      # This part tests the server samples. They have no browser, so the
+      # nightly run has nothing to add to what a pull request's says.
+      - if: matrix.part == 'spul ci' && env.BROWSER == 'chrome'
         uses: ./.github/actions/frameworks-ran
         with:
+          log: target/spul/ci.txt
           browser: ${{ env.BROWSER }}
       - name: Keep what each command printed
         if: always()
@@ -92,17 +96,3 @@ jobs:
           path: target/spul/logs
           retention-days: 7
           if-no-files-found: ignore
-
-  # For a pull request ci.yml does this, with what its other jobs tested.
-  table:
-    name: The table of supported frameworks says what ran
-    needs: windows
-    if: inputs.browser == ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/frameworks-table
-        with:
-          when: night
-          kinds: sample

@@ -7,12 +7,15 @@ inputs:
   browser:
     description: The browser the job tested with
     required: true
+  log:
+    description: The file with what `spul ci` printed
+    required: true
   shop:
     description: The shop's stack, such as rails. Without it, each server sample
     default: ""
 
   previous:
-    description: Whether the shop was on its framework's previous major version
+    description: Whether the shop was on an earlier version of its framework than its own
     default: "false"
 
 runs:
@@ -21,12 +24,13 @@ runs:
     - shell: bash
       env:
         BROWSER: ${{ inputs.browser }}
+        LOG: ${{ inputs.log }}
         SHOP: ${{ inputs.shop }}
         PREVIOUS: ${{ inputs.previous }}
       run: |
         os=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
         if [ "$PREVIOUS" = true ]; then previous=(--previous); else previous=(); fi
-        node examples/shop/scripts/frameworks.ts record --out frameworks-ran --os "$os" --browser "$BROWSER" "${previous[@]}" ${SHOP:+"shop-$SHOP"}
+        node examples/shop/scripts/frameworks.ts record --out frameworks-ran --log "$LOG" --os "$os" --browser "$BROWSER" "${previous[@]}" ${SHOP:+"shop-$SHOP"}
     - uses: actions/upload-artifact@v4
       with:
         name: frameworks-ran-${{ inputs.shop || 'samples' }}-${{ runner.os }}-${{ inputs.browser }}${{ inputs.previous == 'true' && '-previous' || '' }}

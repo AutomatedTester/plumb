@@ -1,12 +1,12 @@
 /**
- * The table of supported frameworks in docs/frameworks.md, from what CI ran.
+ * The tables of supported frameworks in docs/frameworks.md, from what CI ran.
  *
  * Each CI job that tests a shop or the server samples records what it tested
  * once it has passed: the framework, the versions that were installed, the
- * system and the browser. A last job compares those records with the table,
- * so the table claims all that was tested and nothing that was not.
+ * system and the browser. A last job compares those records with the tables,
+ * so that they claim all that was tested and nothing that was not.
  *
- *     node scripts/frameworks.ts record --out DIR --os linux --browser chrome shop-next
+ *     node scripts/frameworks.ts record --out DIR --log FILE --os linux --browser chrome shop-next
  *     node scripts/frameworks.ts check --results DIR --when change
  *     node scripts/frameworks.ts write --results DIR --when change
  */
@@ -58,10 +58,16 @@ export const projects: Record<string, Project> = {
   "sample-flask": { framework: "Flask", package: "flask", with: { SQLAlchemy: "sqlalchemy" }, tests: pytest },
 };
 
-const systems = ["linux", "windows"] as const;
-const browsers = ["chrome", "firefox"] as const;
-type Place = `${(typeof systems)[number]} ${(typeof browsers)[number]}`;
-const places = systems.flatMap((os) => browsers.map((b): Place => `${os} ${b}`));
+/** The columns of where: a shop is tested in a browser, a sample has none. */
+const places = {
+  shop: ["linux chrome", "linux firefox", "windows chrome", "windows firefox"],
+  sample: ["linux", "windows"],
+} as const;
+type Kind = keyof typeof places;
+type Place = (typeof places)[Kind][number];
+const kinds = Object.keys(places) as Kind[];
+const kindOf = (project: string): Kind => (project.startsWith("sample-") ? "sample" : "shop");
+const placesOf = (project: string): readonly Place[] => places[kindOf(project)];
 
 export type When = "change" | "night";
 const words: Record<When, string> = { change: "each change", night: "each night" };
@@ -71,7 +77,7 @@ const NOT_RUN = "not tested";
 export interface Ran {
   project: string;
   place: Place;
-  /** An older major version than the project's own. */
+  /** On an earlier version that is still supported, not the project's own. */
   previous: boolean;
   /** Installed versions by package. */
   versions: Record<string, string>;
@@ -115,7 +121,7 @@ export function installed(dir: string, name: string): string | undefined {
 export function record(root: string, project: string, place: Place, previous: boolean): Ran {
   const about = projects[project];
   if (!about) throw new Error(`scripts/frameworks.ts does not know ${project}: add it to \`projects\``);
-  if (!places.includes(place)) throw new Error(`the table has no column for ${place}`);
+  if (!placesOf(project).includes(place)) throw new Error(`the table has no column for ${place}`);
   const dir = join(root, directory(project));
   const versions: Record<string, string> = {};
   for (const name of [about.package, ...Object.values(about.with), about.tests.package].filter((n) => n !== undefined)) {
@@ -127,9 +133,25 @@ export function record(root: string, project: string, place: Place, previous: bo
   return { project, place, previous, versions };
 }
 
-/** A version as the table gives it, so that a patch release changes nothing. */
-function short(version: string): string {
-  return version.split(".").slice(0, 2).join(".");
+/**
+ * Throws unless the shared suite ran whole, by what `spul ci` printed. A test
+ * that Spul could not decide is no failure of the app, so the job may pass
+ * with it, and yet it shows nothing about the framework.
+ */
+export function suiteRan(log: string, project: string): void {
+  const suite = kindOf(project) === "sample" ? "@spul/samples" : `@spul/${project}`;
+  const outcomes = [...log.matchAll(/^(pass|skipped) +(\S+?)::(.*)$/gm)].filter((m) => m[2] === suite);
+  const undecided = outcomes.filter((m) => m[1] === "skipped").map((m) => m[3]);
+  if (undecided.length) throw new Error(`not every test of ${suite} was decided, so ${project} is not shown to work: ${undecided.join("; ")}`);
+  if (!outcomes.length) throw new Error(`no test of ${suite} ran, so nothing shows that ${project} works`);
+}
+
+/**
+ * A version as the table gives it, so that a patch release changes nothing.
+ * The samples have ranges in place of a lockfile, so only the major is theirs.
+ */
+function short(project: string, version: string): string {
+  return version.split(".").slice(0, kindOf(project) === "sample" ? 1 : 2).join(".");
 }
 
 interface Row {
@@ -141,12 +163,12 @@ interface Row {
   places: Record<string, string>;
 }
 
-const columns = ["Framework", "Version", "With", "Its own tests", ...places.map(title)];
+const columns = ["Framework", "Version", "With", "Its own tests"];
 const PREVIOUS = " (previous)";
 
 function title(place: Place): string {
-  const [os, browser] = place.split(" ").map((w) => w[0]!.toUpperCase() + w.slice(1));
-  return `${os}, ${browser}`;
+  const words = place.split(" ").map((w) => w[0]!.toUpperCase() + w.slice(1));
+  return words.join(", ");
 }
 
 const id = (row: { project: string; previous: boolean }) => `${row.project}${row.previous ? PREVIOUS : ""}`;
@@ -161,82 +183,90 @@ function between(doc: string): [string, string, string] {
 }
 
 function parse(table: string): Row[] {
-  const lines = table.split("\n").filter((l) => l.startsWith("|"));
-  return lines.slice(2).map((line) => {
+  const lines = table.split("\n").filter((l) => /^\| (?!Framework \||--- \|)/.test(l));
+  return lines.flatMap((line) => {
     const cells = line.split("|").slice(1, -1).map((c) => c.trim());
     const [framework, version, others, tests, ...where] = cells;
     const project = Object.keys(projects).find((p) => projects[p]!.framework === framework);
-    if (!project || where.length !== places.length) throw new Error(`docs/frameworks.md has a row this script did not write: ${line}`);
+    // A framework that is no longer a project here has no place in the table.
+    if (!project || where.length !== placesOf(project).length) return [];
     return {
       project,
       previous: version!.endsWith(PREVIOUS),
       version: version!.replace(PREVIOUS, ""),
       with: others!,
       tests: tests!,
-      places: Object.fromEntries(places.map((p, i) => [p, where[i]!])),
+      places: Object.fromEntries(placesOf(project).map((p, i) => [p, where[i]!])),
     };
   });
 }
 
-const onWindows = (row: Row) => places.some((p) => p.startsWith("windows") && row.places[p] !== NOT_RUN);
+const onWindows = (row: Row) => placesOf(row.project).some((p) => p.startsWith("windows") && row.places[p] !== NOT_RUN);
 
 function print(rows: Row[]): string {
   const order = Object.keys(projects);
   const sorted = rows.toSorted((a, b) => order.indexOf(a.project) - order.indexOf(b.project) || Number(a.previous) - Number(b.previous));
   const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
-  const table = [
-    line(columns),
-    line(columns.map(() => "---")),
-    ...sorted.map((r) =>
-      line([projects[r.project]!.framework, r.version + (r.previous ? PREVIOUS : ""), r.with, r.tests, ...places.map((p) => r.places[p]!)]),
-    ),
-  ];
+  const tables = kinds.map((kind) => {
+    const all = [...columns, ...places[kind].map(title)];
+    const mine = sorted.filter((r) => kindOf(r.project) === kind);
+    const cells = mine.map((r) => [projects[r.project]!.framework, r.version + (r.previous ? PREVIOUS : ""), r.with, r.tests, ...places[kind].map((p) => r.places[p]!)]);
+    return [all, all.map(() => "---"), ...cells].map(line).join("\n");
+  });
   const windows = [...new Set(sorted.filter(onWindows).map((r) => projects[r.project]!.windows))].filter((w) => w !== undefined);
   const notes = windows.length ? ["", "On Windows:", "", ...windows.map((w) => `- ${w}`)] : [];
-  return `\n\n${[...table, ...notes].join("\n")}\n\n`;
+  return `\n\n${[tables.join("\n\n"), ...notes].join("\n")}\n\n`;
 }
 
 /**
  * The document with its table brought to what `ran` says. `when` says how
- * often the jobs run that wrote it, and `kinds` which projects they test:
- * what other jobs vouch for stays as it is.
+ * often the jobs run that wrote it, and `tested` which kinds of project they
+ * test: what other jobs vouch for stays as it is.
  */
-export function update(doc: string, ran: Ran[], when: When, kinds: string[] = ["shop", "sample"]): string {
-  if (ran.length === 0) throw new Error("no job recorded what it tested, so there is nothing to compare the table with");
+export function update(doc: string, ran: Ran[], when: When, tested: string[] = kinds): string {
   const [before, table, after] = between(doc);
   const rows = new Map(parse(table).map((r) => [id(r), r]));
   for (const row of rows.values()) {
-    if (!kinds.some((k) => row.project.startsWith(`${k}-`))) continue;
-    for (const place of places) if (row.places[place] === words[when]) row.places[place] = NOT_RUN;
+    if (!tested.includes(kindOf(row.project))) continue;
+    for (const place of placesOf(row.project)) if (row.places[place] === words[when]) row.places[place] = NOT_RUN;
   }
   // The words of a row come from its first column that was tested, as systems
   // differ in what they install. Last column first, so that the first wins.
-  for (const r of ran.toSorted((a, b) => places.indexOf(b.place) - places.indexOf(a.place))) {
+  const column = (r: Ran) => placesOf(r.project).indexOf(r.place);
+  for (const r of ran.toSorted((a, b) => column(b) - column(a))) {
     const about = projects[r.project];
     if (!about) throw new Error(`a job recorded ${r.project}, which scripts/frameworks.ts does not know`);
     const row = rows.get(id(r));
     const versions = r.versions;
-    if (row && places.findIndex((p) => row.places[p] !== NOT_RUN) < places.indexOf(r.place) && places.some((p) => row.places[p] !== NOT_RUN)) {
+    const version = short(r.project, versions[about.package]!);
+    const claimed = placesOf(r.project).findIndex((p) => row && row.places[p] !== NOT_RUN);
+    // One row has one version: two that differ would claim what never ran.
+    // Only a change can move it, and then the next night follows.
+    if (row && claimed >= 0 && row.version !== version && (when === "night" || Object.values(row.places).includes(words[when])))
+      throw new Error(`${about.framework} was tested in two versions, ${row.version} and ${version} (${r.place}): a row can claim only one`);
+    if (row && claimed >= 0 && claimed < column(r)) {
       row.places[r.place] = words[when];
       continue;
     }
     rows.set(id(r), {
       project: r.project,
       previous: r.previous,
-      version: short(versions[about.package]!),
+      version,
       with: Object.entries(about.with)
         .filter(([, name]) => versions[name])
-        .map(([label, name]) => `${label} ${short(versions[name]!)}`)
+        .map(([label, name]) => `${label} ${short(r.project, versions[name]!)}`)
         .join(", "),
-      tests: about.tests.package && versions[about.tests.package] ? `${about.tests.name} ${short(versions[about.tests.package]!)}` : about.tests.name,
-      places: { ...(row?.places ?? Object.fromEntries(places.map((p) => [p, NOT_RUN]))), [r.place]: words[when] },
+      tests: about.tests.package && versions[about.tests.package] ? `${about.tests.name} ${short(r.project, versions[about.tests.package]!)}` : about.tests.name,
+      places: { ...(row?.places ?? Object.fromEntries(placesOf(r.project).map((p) => [p, NOT_RUN]))), [r.place]: words[when] },
     });
   }
-  const tested = [...rows.values()].filter((r) => places.some((p) => r.places[p] !== NOT_RUN));
-  return before + print(tested) + after;
+  const claims = [...rows.values()].filter((r) => Object.values(r.places).some((p) => p !== NOT_RUN));
+  return before + print(claims) + after;
 }
 
 function results(dir: string): Ran[] {
+  // No job recorded anything: that is right only for tables without a row.
+  if (!existsSync(dir)) return [];
   return readdirSync(dir, { recursive: true, encoding: "utf8" })
     .filter((f) => f.endsWith(".json"))
     .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as Ran);
@@ -248,23 +278,27 @@ function main(args: string[]): number {
     allowPositionals: true,
     options: {
       out: { type: "string" },
+      log: { type: "string" },
       os: { type: "string" },
       browser: { type: "string" },
       previous: { type: "boolean", default: false },
       results: { type: "string" },
       when: { type: "string", default: "change" },
-      kind: { type: "string", multiple: true, default: ["shop", "sample"] },
+      kind: { type: "string", multiple: true, default: kinds },
     },
   });
   const root = fileURLToPath(new URL("../../..", import.meta.url));
   const [command, ...names] = positionals;
-  if (command === "record" && values.out) {
+  if (command === "record" && values.out && values.log) {
     // The server samples are tested together, so no names mean each that is there.
     const tested = names.length ? names : Object.keys(projects).filter((p) => p.startsWith("sample-") && existsSync(join(root, directory(p))));
+    const log = readFileSync(values.log, "utf8").replaceAll("\r\n", "\n");
     mkdirSync(values.out, { recursive: true });
     for (const name of tested) {
-      const ran = record(root, name, `${values.os} ${values.browser}` as Place, values.previous);
-      writeFileSync(join(values.out, `${name}-${values.os}-${values.browser}${values.previous ? "-previous" : ""}.json`), JSON.stringify(ran, null, 2));
+      suiteRan(log, name);
+      const place = (kindOf(name) === "sample" ? values.os : `${values.os} ${values.browser}`) as Place;
+      const ran = record(root, name, place, values.previous);
+      writeFileSync(join(values.out, `${name}-${place.replace(" ", "-")}${values.previous ? "-previous" : ""}.json`), JSON.stringify(ran, null, 2));
       console.log(`${name}: ${Object.entries(ran.versions).map((v) => v.join(" ")).join(", ")}`);
     }
     return 0;
@@ -280,7 +314,7 @@ function main(args: string[]): number {
     }
     return 0;
   }
-  console.error("usage: frameworks.ts record --out DIR --os OS --browser BROWSER [--previous] [NAME...]\n       frameworks.ts check|write --results DIR --when change|night [--kind shop|sample]");
+  console.error("usage: frameworks.ts record --out DIR --log FILE --os OS --browser BROWSER [--previous] [NAME...]\n       frameworks.ts check|write --results DIR --when change|night [--kind shop|sample]");
   return 2;
 }
 
