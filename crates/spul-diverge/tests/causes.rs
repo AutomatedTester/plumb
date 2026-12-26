@@ -9,7 +9,7 @@ use common::{run, Log};
 use serde_json::{json, Value};
 use spul_diverge::{compare, compare_with, Options, Side};
 use spul_protocol::{
-    protocol::{DivergeOutcome, DivergeResult, DivergenceKind},
+    protocol::{DivergeOutcome, DivergeResult, DivergenceKind, FrameRef},
     timeline::{Origin, RunOutcome, Stream},
 };
 
@@ -688,10 +688,67 @@ fn a_services_own_work_can_stand_anywhere_in_a_moment() {
 
 #[test]
 fn what_an_action_did_is_reported_before_a_services_own_work() {
-    let a = tap_with_background("r9", 0, "SELECT id FROM jobs", "42");
-    let z = tap_with_background("r7", 3, LOST_JOBS, "40");
+    // Nothing but the screen and the service's own query differ, so no trace
+    // leads from the one to the other.
+    let build = |run: &str, own: &str, total: &str| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        background(&mut t, own, 0);
+        t.screen(total);
+        t
+    };
+    let a = build("r9", "SELECT id FROM jobs", "42");
+    let z = build("r7", LOST_JOBS, "40");
     let first = check(&a, &z).first.expect("a divergence");
     assert_eq!(first.process.as_deref(), Some("browser"), "{first:?}");
+}
+
+#[test]
+fn a_services_own_call_keeps_no_two_trees_apart() {
+    let build = |run: &str, early: bool| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        for screen in ["Working", "40"] {
+            if (screen == "Working") == early {
+                t.answer("service:pricing", "GET", "http://hook.test/", "sha256:a");
+                let e = t.log.events.last_mut().unwrap();
+                e.cause = None;
+                e.origin = Some(Origin::process("service:pricing"));
+            }
+            t.screen(screen);
+        }
+        t
+    };
+    let result = check(&build("r9", false), &build("r7", true));
+    assert_eq!(result.outcome, DivergeOutcome::Same, "{result:?}");
+}
+
+#[test]
+fn a_services_own_work_does_not_move_the_frames() {
+    let build = |run: &str, last: bool| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        background(&mut t, LOST_JOBS, 0);
+        t.push("spul", Stream::Frame, json!({"blob": "sha256:early"}));
+        t.query("SELECT 1", 1);
+        t.screen("40");
+        t.push("spul", Stream::Frame, json!({"blob": "sha256:late"}));
+        if last {
+            t.push("browser", Stream::Log, json!({"text": "done"}));
+        }
+        t
+    };
+    let first = check(&build("r9", false), &build("r7", true))
+        .first
+        .unwrap();
+    let blob = |f: Option<FrameRef>| f.map(|f| f.blob);
+    assert_eq!(
+        blob(first.frames.before).as_deref(),
+        Some("sha256:late"),
+        "{:?}",
+        first.line
+    );
+    assert_eq!(blob(first.frames.after), None);
 }
 
 #[test]
