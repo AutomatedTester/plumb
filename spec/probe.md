@@ -480,8 +480,9 @@ without a probe.
   world's seed, the service's name and the worker's place in `workers`, so
   that two of them do not make the same random ids. Processes that a
   service starts by itself are sent the same seed. Python's and Ruby's probes
-  mix in which fork a process is. Node.js's does not, so the forks of a
-  cluster draw the same numbers.
+  mix in which fork a process is. Node.js's does not, so the Node.js
+  processes a service starts, such as the forks of a cluster, draw the same
+  numbers as it.
 - A `reply` with `error` instead of `result` is a tool error, never a pass
   or a fail.
 
