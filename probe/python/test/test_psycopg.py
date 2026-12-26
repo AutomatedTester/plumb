@@ -172,13 +172,22 @@ def test_a_query_that_fails_is_not_recorded_nor_left_as_work():
     assert out == ["gone", [], []]
 
 
-@pytest.mark.parametrize("kind", ["Connection", "AsyncConnection"])
-def test_a_connection_that_is_being_opened_outlives_a_move_of_the_clock(kind):
+CONNECT = {
+    "Connection": "psycopg.Connection.connect(conninfo)",
+    "AsyncConnection": "run(psycopg.AsyncConnection.connect(conninfo))",
+    # Until one of a pool's connections is free.
+    "ConnectionPool": "psycopg_pool.ConnectionPool(conninfo, open=True).getconn(timeout=2)",
+    "AsyncConnectionPool": "run(from_pool())",
+}
+
+
+@pytest.mark.parametrize("kind", CONNECT)
+def test_the_wait_for_a_connection_outlives_a_move_of_the_clock(kind):
     # The server answers in real time, so how long to wait for it is real
     # time too: a minute that a test moves the clock is no slow server.
     moved, error, took = run(
         """
-        import asyncio, json, socket, sys, threading
+        import asyncio, json, os, socket, sys, threading
         sys.path.insert(0, SRC)
         from spul_probe import _clock
 
@@ -190,20 +199,24 @@ def test_a_connection_that_is_being_opened_outlives_a_move_of_the_clock(kind):
         # As in a service, where the clock is there before psycopg is.
         clock = _clock.VirtualClock(1000.0, 7, Hooks())
         _clock.install(clock, lambda api, detail=None: None)
-        import psycopg
+        import psycopg, psycopg_pool
 
         server = socket.create_server(("127.0.0.1", 0))
         conninfo = "host=127.0.0.1 port=%d user=postgres sslmode=disable connect_timeout=2" % server.getsockname()[1]
         ended = []
 
+        def run(connecting):
+            asyncio.SelectorEventLoop().run_until_complete(connecting)
+
+        async def from_pool():
+            pool = psycopg_pool.AsyncConnectionPool(conninfo, open=False)
+            await pool.open()
+            await pool.getconn(timeout=2)
+
         def connect():
             began = _clock._real_monotonic()
             try:
-                if KIND == "Connection":
-                    psycopg.Connection.connect(conninfo)
-                else:
-                    loop = asyncio.SelectorEventLoop()
-                    loop.run_until_complete(psycopg.AsyncConnection.connect(conninfo))
+                CONNECT
             except psycopg.OperationalError as e:
                 ended.append(type(e).__name__)
             ended.append(_clock._real_monotonic() - began)
@@ -215,10 +228,11 @@ def test_a_connection_that_is_being_opened_outlives_a_move_of_the_clock(kind):
         thread.join(0.5)
         moved = list(ended)
         thread.join(10)
-        print(json.dumps([moved, *(ended or ["still connecting", 0])]))
-        """.replace("KIND", repr(kind)).replace("SRC", repr(SRC)),
+        print(json.dumps([moved, *(ended or ["still connecting", 0])]), flush=True)
+        os._exit(0)  # Without waiting for the pool's own threads.
+        """.replace("CONNECT", CONNECT[kind]).replace("SRC", repr(SRC)),
         prelude="",
     )
     assert moved == [], "the move ended it"
-    assert error == "ConnectionTimeout"
+    assert error == ("PoolTimeout" if "Pool" in kind else "ConnectionTimeout")
     assert 1.5 < took < 9
