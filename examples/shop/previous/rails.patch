@@ -1,0 +1,127 @@
+diff --git a/examples/shop-rails/Gemfile b/examples/shop-rails/Gemfile
+index fce2083..3369f75 100644
+--- a/examples/shop-rails/Gemfile
++++ b/examples/shop-rails/Gemfile
+@@ -1,7 +1,9 @@
+ source "https://rubygems.org"
+ 
+ # Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
+-gem "rails", "~> 8.1.4", ">= 8.1.4.1"
++gem "rails", "~> 8.0.0"
++# Rails 8.0 passes options that json 3 no longer takes.
++gem "json", "< 3"
+ # The modern asset pipeline for Rails [https://github.com/rails/propshaft]
+ gem "propshaft"
+ # Use postgresql as the database for Active Record
+diff --git a/examples/shop-rails/app/models/checkout.rb b/examples/shop-rails/app/models/checkout.rb
+index bdc6515..d8fec55 100644
+--- a/examples/shop-rails/app/models/checkout.rb
++++ b/examples/shop-rails/app/models/checkout.rb
+@@ -2,7 +2,6 @@
+ class Checkout
+   include ActiveModel::Model
+   include ActiveModel::Attributes
+-  include ActiveModel::Attributes::Normalization
+ 
+   POSTCODE = /\A[A-Z]{1,2}\d[A-Z\d]? \d[A-Z]{2}\z/
+ 
+@@ -16,16 +15,29 @@ class Checkout
+   # The total that was on screen when it was agreed to.
+   attribute :agreed_total_cents, :integer
+ 
+-  normalizes :name, :address, :town, with: ->(text) { text.squish }
+-  # As it is written on an envelope, however it was typed.
+-  normalizes :postcode, with: ->(postcode) { postcode.upcase.delete(" ").sub(/(?=\d[A-Z]{2}\z)/, " ") }
+-
+   validates :name, :address, :town, :postcode, presence: true
+   validates :postcode, format: { with: POSTCODE, allow_blank: true }
+   validates :card, presence: true
+   validate :card_has_not_expired, if: :card
+   validate :total_is_the_agreed_one
+ 
++  def name=(text)
++    super(text&.squish)
++  end
++
++  def address=(text)
++    super(text&.squish)
++  end
++
++  def town=(text)
++    super(text&.squish)
++  end
++
++  # As it is written on an envelope, however it was typed.
++  def postcode=(postcode)
++    super(postcode&.upcase&.delete(" ")&.sub(/(?=\d[A-Z]{2}\z)/, " "))
++  end
++
+   def card = customer.cards.find_by(id: card_id)
+ 
+   # The order, or nil if there is something to put right first. A basket that
+diff --git a/examples/shop-rails/config/application.rb b/examples/shop-rails/config/application.rb
+index bc4677d..e14394f 100644
+--- a/examples/shop-rails/config/application.rb
++++ b/examples/shop-rails/config/application.rb
+@@ -21,7 +21,7 @@ Bundler.require(*Rails.groups)
+ module Shop
+   class Application < Rails::Application
+     # Initialize configuration defaults for originally generated Rails version.
+-    config.load_defaults 8.1
++    config.load_defaults 8.0
+ 
+     # Please, add to the `ignore` list any other `lib` subdirectories that do
+     # not contain `.rb` files, or that should not be reloaded or eager loaded.
+diff --git a/examples/shop-rails/db/migrate/20261225094841_create_catalogue.rb b/examples/shop-rails/db/migrate/20261225094841_create_catalogue.rb
+index 38bb1ec..5127da2 100644
+--- a/examples/shop-rails/db/migrate/20261225094841_create_catalogue.rb
++++ b/examples/shop-rails/db/migrate/20261225094841_create_catalogue.rb
+@@ -1,4 +1,4 @@
+-class CreateCatalogue < ActiveRecord::Migration[8.1]
++class CreateCatalogue < ActiveRecord::Migration[8.0]
+   def change
+     create_table :products do |t|
+       t.string :slug, null: false, index: { unique: true }
+diff --git a/examples/shop-rails/db/migrate/20261225094842_create_customers.rb b/examples/shop-rails/db/migrate/20261225094842_create_customers.rb
+index d022a38..345ff67 100644
+--- a/examples/shop-rails/db/migrate/20261225094842_create_customers.rb
++++ b/examples/shop-rails/db/migrate/20261225094842_create_customers.rb
+@@ -1,4 +1,4 @@
+-class CreateCustomers < ActiveRecord::Migration[8.1]
++class CreateCustomers < ActiveRecord::Migration[8.0]
+   def change
+     create_table :customers do |t|
+       t.string :name, null: false
+diff --git a/examples/shop-rails/db/migrate/20261225094843_create_baskets.rb b/examples/shop-rails/db/migrate/20261225094843_create_baskets.rb
+index bdd8766..abf5e04 100644
+--- a/examples/shop-rails/db/migrate/20261225094843_create_baskets.rb
++++ b/examples/shop-rails/db/migrate/20261225094843_create_baskets.rb
+@@ -1,4 +1,4 @@
+-class CreateBaskets < ActiveRecord::Migration[8.1]
++class CreateBaskets < ActiveRecord::Migration[8.0]
+   def change
+     create_table :baskets do |t|
+       t.string :discount_code
+diff --git a/examples/shop-rails/db/migrate/20261225094845_create_orders.rb b/examples/shop-rails/db/migrate/20261225094845_create_orders.rb
+index cf3d1f9..51bcf1b 100644
+--- a/examples/shop-rails/db/migrate/20261225094845_create_orders.rb
++++ b/examples/shop-rails/db/migrate/20261225094845_create_orders.rb
+@@ -1,4 +1,4 @@
+-class CreateOrders < ActiveRecord::Migration[8.1]
++class CreateOrders < ActiveRecord::Migration[8.0]
+   def change
+     create_table :orders do |t|
+       t.integer :number, null: false, index: { unique: true }
+diff --git a/examples/shop-rails/db/schema.rb b/examples/shop-rails/db/schema.rb
+index 61119b5..6cf6e9a 100644
+--- a/examples/shop-rails/db/schema.rb
++++ b/examples/shop-rails/db/schema.rb
+@@ -10,7 +10,7 @@
+ #
+ # It's strongly recommended that you check this file into your version control system.
+ 
+-ActiveRecord::Schema[8.1].define(version: 2026_12_25_094845) do
++ActiveRecord::Schema[8.0].define(version: 2026_12_25_094845) do
+   # These are extensions that must be enabled in order to support this database
+   enable_extension "pg_catalog.plpgsql"
+ 
