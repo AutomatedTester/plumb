@@ -52,7 +52,8 @@ LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "gunicorn", "httpcore", "
 
 #: Modules that keep the real clock, since what they time is themselves and
 #: other processes: whether a web server's worker is still alive, when to look
-#: again for a signal to stop, how long a database takes to answer.
+#: again for a signal to stop, how long a database takes
+#: to answer, how old a pooled connection is.
 SERVERS = (
     "aiohttp.worker",
     "django.utils.autoreload",
@@ -63,6 +64,12 @@ SERVERS = (
     "gunicorn.workers.gthread",
     "gunicorn.workers.workertmp",
     "psycopg.waiting",
+    "psycopg_pool._acompat",
+    "psycopg_pool.base",
+    "psycopg_pool.pool",
+    "psycopg_pool.pool_async",
+    "psycopg_pool.sched",
+    "psycopg_pool.sched_async",
     "uvicorn.server",
     "waitress.channel",
     "waitress.server",
