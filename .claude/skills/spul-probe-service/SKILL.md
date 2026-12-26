@@ -1,7 +1,7 @@
 ---
-# spul:generated sha256:33c7cd51939e274dc6d13d8b5d0c6a1b9fe1f968ceb985e32bb3371318b6067f
+# spul:generated sha256:5ad9446029e3b562ac87a435117ba04b4051b9491fa0a4fd9f00e742f094083f
 name: spul-probe-service
-description: "Give a service its Spul probe, so that runs record what it does and tests wait until it is done. Use when a run says a service has no probe, when Spul refuses a check because nothing records what a service does, or when you add a Node.js or Python service to spul.toml."
+description: "Give a service its Spul probe, so that runs record what it does and tests wait until it is done. Use when a run says a service has no probe, when Spul refuses a check because nothing records what a service does, or when you add a Node.js, Python or Ruby service or web framework to spul.toml."
 license: Apache-2.0
 ---
 
@@ -12,15 +12,15 @@ jobs or when it is done, and its clock is the real one. So checks on it are
 refused, and two runs on the same inputs can differ. Spul loads the probe
 when it starts the service, whose code does not change. Here it is `pricing`.
 
-The service must be in `[services]` in `spul.toml`. What its probe sees:
+The service must be in `[services]` in `spul.toml`: `spul init` prints
+the tables for the web apps it finds. Its probe sees this, and no more:
 
-| Runtime | Clock and random numbers | Requests served | Queries |
+| Runtime | Requests served | Queries | Jobs |
 | --- | --- | --- | --- |
-| Node.js 20.6 or later | yes | `http` and `https`, and so Express and the like | `pg` |
-| Python 3.10 or later | yes | aiohttp, `http.server`, `wsgiref`; not ASGI servers or gunicorn | asyncpg |
+| Node.js 20.6 or later | `http` and `https`, and so Next.js, Nuxt, Express and NestJS | `pg`, ioredis, node-redis | pg-boss, BullMQ |
+| Python 3.10 or later | uvicorn, gunicorn and waitress, and so Django, FastAPI and Flask; aiohttp; `http.server` | asyncpg, psycopg 3 | Django's tasks in its database, Procrastinate |
+| Ruby 3.3 or later | Puma, and so Rails | `pg` | Active Job's, on Solid Queue and others |
 | any other | no probe | | |
-
-What it does not see, check on the `network` stream, and tell the person.
 
 A session lives as long as its daemon. Start one with `spul up` in the
 background, and add `--daemon` with the address it prints to every command
@@ -48,8 +48,10 @@ variable: it reads both once.
    `runtime` to what the service runs on, and take out `probe = false`:
 
    ```toml
-   runtime = "python" # or "node"; "other" has no probe
+   runtime = "python" # or "node" or "ruby"; "other" has no probe
    ```
+
+   A job runner of its own goes in `workers`, such as `[["bin/jobs"]]`.
 
    If a comment says why it is off, ask before you change it.
 
@@ -77,8 +79,8 @@ variable: it reads both once.
 
    - A `clock` event of kind `escaped` names what stays on real time. Tell
      the person.
-   - A job from a queue, or a message the service waits on, is missing until
-     the service's code reports it. See "Work the probe cannot see".
+   - Any other queue's job, or a message it waits on, is missing until the
+     service reports it. See "Work the probe cannot see".
    - Work on a schedule needs a name in `periodic` in `spul.toml`, and the
      service has to declare it under that name. Then no test waits for it.
 
@@ -111,12 +113,12 @@ variable: it reads both once.
 
 | Spul says | Why | Do |
 | --- | --- | --- |
-| "its probe never connected" | The start command drops the variable that loads the probe: `NODE_OPTIONS` for Node.js, `PYTHONPATH` for Python. `python -E` does, and so does a script that sets it again | Change `start`, or have the script add to the variable |
-| the same, and `start` is fine | `SPUL_PROBE_PYTHON` names a directory with no probe | Correct it or unset it |
-| "needs the Node.js probe" or "needs the Python probe" | Spul cannot find its probe | Set `SPUL_PROBE_NODE` to the built `dist/probe.js`, or `SPUL_PROBE_PYTHON` to the directory that holds `spul_probe` |
+| "its probe never connected" | The start command drops the variable that loads the probe: `NODE_OPTIONS` for Node.js, `PYTHONPATH` for Python, `RUBYOPT` for Ruby. `python -E` does, and so does a script that sets it again | Change `start`, or have the script add to the variable |
+| the same, and `start` is fine | `SPUL_PROBE_PYTHON` or `SPUL_PROBE_RUBY` names a directory with no probe | Correct it or unset it |
+| "needs the Node.js probe", or the Python or Ruby one | Spul cannot find its probe | Set `SPUL_PROBE_NODE` to the built `dist/probe.js`, or `SPUL_PROBE_PYTHON` or `SPUL_PROBE_RUBY` to the directory that holds `spul_probe` |
 | "exited (…) before it was ready" | The service failed, and its output is in the message. If that says the probe's file was not found, `SPUL_PROBE_NODE` is wrong | Fix that first |
 
-Those two variables are read where Spul starts, not from the service's `env`.
+Those variables are read where Spul starts, not from the service's `env`.
 
 ## Work the probe cannot see
 
@@ -133,9 +135,8 @@ done?.(); // when it ends
 ```
 
 Python has the same two in `spul_probe`, with `async with job(...).run():`.
-There the module exists only under Spul, so import it in a `try` with a
-fallback that does nothing. In both, call `queued()` only where the same
-process runs the job. Otherwise the service never settles.
+Import it in a `try`, since only Spul has it. Ruby has
+`SpulProbe.job(...).run { }`. Queue and run a job by the same queue, kind and id. One that never runs never settles.
 
 ## Never
 
@@ -145,5 +146,5 @@ process runs the job. Otherwise the service never settles.
 
 ## Done when
 
-The check of step 3 passes, step 5 has no findings and the tests pass. In your
-report, name what escaped and which tapes are stale.
+The check of step 3 passes, step 5 has no findings and the tests pass. Report
+what escaped and which tapes are stale.
