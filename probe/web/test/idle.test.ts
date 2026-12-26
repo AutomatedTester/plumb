@@ -1286,8 +1286,8 @@ test("such a chunk is pending from when its link is added, however late the daem
   p.add(link);
   await p.frames(10);
   assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["preload GET /page.js"] });
-  // It has come, and the daemon has yet to say that it was asked for.
-  p.fetched.push("/page.js");
+  // It has come, and the daemon has yet to say that it was asked for. The
+  // browser may have no room left to list what it fetched.
   p.say("load", link);
   await p.frames(10);
   assert.notDeepEqual(p.sent.at(-1), QUIET);
@@ -1300,6 +1300,16 @@ test("such a chunk is pending from when its link is added, however late the daem
   p.runs.get("/page.js")!();
   await p.frames(1);
   assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("such a chunk is only an import once the daemon has told of it", async () => {
+  // One whose answer waits for the clock must not hold the page up.
+  const p = withCode();
+  p.add(viteLink("/page.js"));
+  await p.frames(2);
+  p.code.started("/page.js", false);
+  await p.frames(1);
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["import GET /page.js"] });
 });
 
 test("a link for such a chunk is let go once it is there, taken out or silent", async () => {
