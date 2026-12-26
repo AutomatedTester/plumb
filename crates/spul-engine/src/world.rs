@@ -315,6 +315,13 @@ pub(crate) fn admit(
     if browser && world.as_ref().is_some_and(faults_a_browser) {
         return Err(ToolError::NotImplemented("faults on the requests a browser makes").into());
     }
+    if world
+        .iter()
+        .flat_map(|w| w.faults.iter().flatten())
+        .any(|f| matches!(f, Fault::Answer { .. }))
+    {
+        return Err(ToolError::NotImplemented("[world] faults: answer").into());
+    }
     let granted = |c: Capability| session.capabilities.contains(&c);
     let open = world
         .as_ref()

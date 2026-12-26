@@ -137,6 +137,26 @@ pub enum Fault {
     Partition { between: [String; 2] },
 }
 
+impl Fault {
+    /// What is wrong with how the fields are put together, which the schema
+    /// refuses too.
+    pub fn problem(&self) -> Option<&'static str> {
+        let Fault::Answer {
+            status, body, json, ..
+        } = self
+        else {
+            return None;
+        };
+        if !(200..=599).contains(status) {
+            return Some("an answer's status is from 200 to 599");
+        }
+        if body.is_some() && json.is_some() {
+            return Some("an answer has at most one of body and json");
+        }
+        None
+    }
+}
+
 /// Values Spul replaces with [`REDACTED`] at capture: header values by
 /// name, URL query parameters by name, and JSON and form body fields (a
 /// name anywhere, or a dotted path from the root). See `spec/world.md`.
