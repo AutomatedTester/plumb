@@ -1788,16 +1788,20 @@ pub enum Lifecycle {
     OpenLink,
     Push,
     InstallOver,
+    Back,
+    Forward,
 }
 
 impl Lifecycle {
-    pub const ALL: [Lifecycle; 6] = [
+    pub const ALL: [Lifecycle; 8] = [
         Lifecycle::Background,
         Lifecycle::Foreground,
         Lifecycle::Terminate,
         Lifecycle::OpenLink,
         Lifecycle::Push,
         Lifecycle::InstallOver,
+        Lifecycle::Back,
+        Lifecycle::Forward,
     ];
 }
 
