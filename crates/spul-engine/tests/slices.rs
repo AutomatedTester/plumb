@@ -349,11 +349,16 @@ fn daemon(dir: &Path) -> Daemon {
     Daemon::new(Wired::new(Driver::new(dir), dir.join(".spul/timelines")).unwrap())
 }
 
+const LIMIT: Duration = Duration::from_secs(180);
+
+/// Asks the daemon. The limit only keeps a call that hangs from holding up the
+/// suite: GitHub's Windows machines can stand nearly still for most of a
+/// minute, while a session starts a whole Postgres server.
 async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
     let what = format!("{method:?} {params}");
-    tokio::time::timeout(Duration::from_secs(60), daemon.call(method, params))
+    tokio::time::timeout(LIMIT, daemon.call(method, params))
         .await
-        .unwrap_or_else(|_| panic!("no answer in 60 s: {what}"))
+        .unwrap_or_else(|_| panic!("no answer in {LIMIT:?}: {what}"))
 }
 
 #[tokio::test]

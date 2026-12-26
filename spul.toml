@@ -75,9 +75,12 @@ env = [
 ]
 
 # The service probe conformance suite runs its aiohttp service in the
-# Python probe's environment (probe/python/.venv), and the samples as built.
+# Python probe's environment (probe/python/.venv), the samples as built, and
+# the Ruby probe's own tests.
 [build.targets."npm:@spul/probe-conformance"]
+inputs = ["probe/ruby"]
 deps = ["py:spul-probe", "npm:@spul/sample-express", "npm:@spul/sample-nest"]
+env = ["SPUL_RUBY", "SPUL_REQUIRE_RUBY"]
 
 # Its test measures the spul binary, with a browser too where there is one, and
 # runs the outcome badge's tests with it.
