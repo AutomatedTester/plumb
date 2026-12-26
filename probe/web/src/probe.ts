@@ -10,6 +10,9 @@ export interface ProbeGlobal {
   version?: number;
   /** Not part of the contract: how the clock and idle probes meet. */
   clock?: ClockLink;
+  /** Not part of the contract: the window's own, before the idle probe
+   * tracked the page's. The probes' tasks are not the page's work. */
+  MessageChannel?: typeof MessageChannel;
 }
 
 /** The window's own timers, before the clock probe replaced them. */
@@ -72,7 +75,8 @@ interface TaskWindow {
  * back-forward cache, so they are posted again when the page is shown.
  */
 export function taskQueue(win: TaskWindow): (cb: () => void) => void {
-  const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+  const { __spulProbe: probe } = win as { __spulProbe?: ProbeGlobal };
+  const Channel = probe?.MessageChannel ?? win.MessageChannel ?? globalThis.MessageChannel;
   const channel = new Channel();
   const queue: Array<() => void> = [];
   channel.port1.onmessage = () => queue.shift()?.();

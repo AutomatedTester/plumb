@@ -1,87 +1,32 @@
-# Spul builds and tests Spul on Windows, in much the parts ci.yml has on Linux:
-# how processes stop and how paths are spelled differ there, which any of
-# the tests may run into. ci.yml calls it with Chrome. Firefox takes three
-# times as long to start, so it runs each night.
 name: Windows try 2
-
 on:
   push:
     branches: [claude/project-thread-kjbvg5-try2]
-
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  # Nothing here reads debug information, and writing it takes long.
-  CARGO_PROFILE_DEV_DEBUG: 0
-  BROWSER: ${{ 'chrome' }}
-
 jobs:
   windows:
-    name: ${{ matrix.part }}, ${{ 'chrome' }}
+    name: warm ${{ matrix.at }}
     runs-on: windows-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { part: replay, filter: "none" }
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 45
+    strategy: { fail-fast: false, matrix: { at: [port, pipe] } }
+    defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v4
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      # One cache for every job, as on Linux.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: spul-windows
-          save-if: false
-      - uses: taiki-e/install-action@nextest
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install the npm packages
-        run: npm ci && npm ci --prefix crates/spul-browser/tests/wdio
-      # Git Bash keeps the case of the runner's variables, which here are
-      # not in capitals as they are on Linux and macOS.
-      - name: Tell Spul and its tests what they run with
-        run: |
-          {
-            if [ "$BROWSER" = chrome ]; then
-              echo 'SPUL_CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe'
-              echo "SPUL_CHROMEDRIVER=$ChromeWebDriver\\chromedriver.exe"
-              echo 'CHROME_BIN=C:\Program Files\Google\Chrome\Application\chrome.exe'
-              echo "CHROMEDRIVER_PATH=$ChromeWebDriver\\chromedriver.exe"
-            else
-              echo 'SPUL_FIREFOX=C:\Program Files\Mozilla Firefox\firefox.exe'
-              echo "SPUL_GECKODRIVER=$GeckoWebDriver\\geckodriver.exe"
-            fi
-            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\stage0\\spul.exe"
-            echo "SPUL_BROWSER=$BROWSER"
-            echo "SPUL_REQUIRE_BROWSER=1"
-            echo "SPUL_REQUIRE_POSTGRES=1"
-            echo "SPUL_POSTGRES_BIN=$PGBIN"
-            echo "SPUL_TIMINGS=1"
-            echo "SPUL_LOG_DIR=$GITHUB_WORKSPACE\\target\\spul\\logs"
-          } >> "$GITHUB_ENV"
-      # Not a release build, which takes minutes more: most of this one is
-      # used again when spul builds everything. That writes over the program,
-      # which Windows does not allow while it runs, so a copy of it runs.
+      - uses: ./.github/actions/setup-windows
+        with: { browser: chrome }
+      # Chrome as it was driven before pull request 464.
+      - if: matrix.at == 'port'
+        run: sed -i 's/if cfg!(windows) {$/if false {/' crates/spul-browser/src/browser.rs && git diff --stat
       - name: Loop
         run: |
-          cargo test -p spul-world --test replay --no-run
-          exe=$(cargo test -p spul-world --test replay --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))/\1/p' | tr '\\' '/'); echo "exe $exe"; test -f "$exe"
-          cd crates/spul-world
-          for at in 1 4; do
-            end=$((SECONDS+540))
+          exe=$(cargo test -p spul-engine --test warm_start --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\))/\1/p' | tr '\\' '/'); echo "exe $exe"; test -f "$exe"
+          exe="$PWD/$exe"; cd crates/spul-engine
+          for at in 1 4 10; do
+            end=$((SECONDS+420))
             for w in $(seq $at); do (
               n=0; bad=0
-              while [ $SECONDS -lt $end ]; do n=$((n+1)); "../../$exe" --nocapture > "$RUNNER_TEMP/o$w" 2>&1 || { bad=$((bad+1)); grep -E "TRY|panicked|left|right|FAILED|Unreach|rror" "$RUNNER_TEMP/o$w" | cut -c1-500; echo ----; }; done
+              while [ $SECONDS -lt $end ]; do n=$((n+1)); "$exe" --nocapture > "$RUNNER_TEMP/o$w" 2>&1 || { bad=$((bad+1)); grep -E "TRY|panicked|no tab|left|right|rror" "$RUNNER_TEMP/o$w" | cut -c1-400; echo ----; }; done
               echo "AT $at worker $w runs $n bad $bad" ) & done
             wait
           done

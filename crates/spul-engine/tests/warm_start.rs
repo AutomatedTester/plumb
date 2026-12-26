@@ -63,7 +63,9 @@ async fn an_idle_browser_has_the_next_sessions_tab_ready() {
     assert_eq!(asked, TAB + SESSION);
 
     // Left alone for a moment, the browser opens the next one's.
+    let (at, zero) = (std::time::Instant::now(), made_ahead());
     call(&daemon, Method::SessionEnd, second).await;
+    eprintln!("TRY ended in {:?}, ahead {} to {}, launches {}", at.elapsed(), zero, made_ahead(), launches.count());
     let (ended, ahead) = (round_trips(), made_ahead());
     let ready = async {
         while made_ahead() < ahead + TAB {
@@ -72,7 +74,7 @@ async fn an_idle_browser_has_the_next_sessions_tab_ready() {
     };
     tokio::time::timeout(Duration::from_secs(20), ready)
         .await
-        .expect("no tab was opened ahead");
+        .unwrap_or_else(|_| panic!("no tab was opened ahead: from {ahead} to {}, launches {}", made_ahead(), launches.count()));
     // Nobody asked for it, so it is not counted until a session takes it: a
     // session asks for as much however long the browser was idle.
     assert_eq!(round_trips(), ended);

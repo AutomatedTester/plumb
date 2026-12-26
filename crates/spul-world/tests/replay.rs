@@ -56,14 +56,12 @@ async fn serve() -> String {
                         break i + 4;
                     }
                     match socket.read(&mut buf[read..]).await {
-                        Ok(0) => return,
-                        Err(e) => { eprintln!("TRY read {e}"); return }
+                        Ok(0) | Err(_) => return,
                         Ok(n) => read += n,
                     }
                 };
                 let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                 if !head.starts_with("GET ") && !head.starts_with("HEAD ") {
-                    eprintln!("TRY ended by {head:?}");
                     let _ = acted.send(());
                     return;
                 }
@@ -98,9 +96,8 @@ async fn serve() -> String {
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let w = socket.write_all(reply.as_bytes()).await;
-                let d = socket.shutdown().await;
-                if w.is_err() || d.is_err() { eprintln!("TRY write {path} {w:?} {d:?}"); }
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
             });
         }
     });

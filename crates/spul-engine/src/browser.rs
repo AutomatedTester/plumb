@@ -533,7 +533,11 @@ impl Spare {
         let mut opening = tokio::task::JoinSet::new();
         opening.spawn(async move {
             let _ = tokio::time::timeout(IDLE_FOR, asked.notified()).await;
-            counts::ahead(Blank::open(&browser)).await
+            let at = std::time::Instant::now();
+            eprintln!("TRY opening");
+            let r = counts::ahead(Blank::open(&browser)).await;
+            eprintln!("TRY opened {:?} trips {} in {:?}", r.0.as_ref().err().map(ToString::to_string), r.1, at.elapsed());
+            r
         });
         Spare { opening, wanted }
     }
@@ -1175,6 +1179,7 @@ impl Browsers {
                     && closed.is_ok()
                     && served < retire_after(browser.kind())
                     && !gone(&browser).await;
+                eprintln!("TRY end clean {clean} closed {:?} reusable {reusable}", closed.as_ref().err().map(ToString::to_string));
                 let kept = reusable && {
                     // Under the lock that shutdown takes the idle list with.
                     let mut idle = self.idle.lock().expect("idle browsers lock");
@@ -1657,7 +1662,7 @@ async fn mount(
                 )
             })?;
             // Not the app's origin: an app opened later keeps its own.
-            gate.serve(built.fixtures());
+            gate.serve(built.fixtures(&origin));
         }
         live.opened.store(true, Ordering::SeqCst);
         let mut mounted = live.mounted.lock().await;
