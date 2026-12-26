@@ -1,6 +1,7 @@
 // Jobs on a queue, as the application reports them: the probe cannot tell
 // a job queue from any other table or list. A job is work from when it is
-// queued until it starts, and while it runs; each step is recorded in the
+// queued until it starts, here or in another process of the service (the
+// daemon sees that it did), and while it runs; each step is recorded in the
 // trace the job was queued in, which the job also runs in, so the calls it
 // makes carry that trace on.
 
@@ -21,7 +22,7 @@ export interface JobProbe {
 
 /** One job, as the application reports it. */
 export interface Job {
-  /** The job is queued: work until it starts here. */
+  /** The job is queued: work until it starts, in any process of the service. */
   queued(): void;
   /** Runs the job: recorded started, then finished, or failed with what `fn` threw, which is thrown on. */
   run<T>(fn: () => T | Promise<T>): Promise<T>;
@@ -57,8 +58,9 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
     const [queue, job, id] = checkJob(q, k, i);
     const key = `${queue}\0${id}`;
     const body = { kind: "job", queue, job, id } as const;
-    const item = (trace: Trace | undefined): Parameters<Work["add"]>[0] => {
+    const item = (trace: Trace | undefined, waits = false): Parameters<Work["add"]>[0] => {
       const it: Parameters<Work["add"]>[0] = { kind: "job", id: `${queue} ${id}`, detail: job };
+      if (waits) it.queued = true;
       if (trace) it.trace_id = trace.trace_id;
       return it;
     };
@@ -68,7 +70,7 @@ export function jobs(probe: JobProbe): (queue: string, job: string, id: string) 
         if (!running.has(key)) {
           // Queued again: the latest trace is the one it runs in.
           const before = queued.get(key);
-          queued.set(key, { end: probe.work.add(item(trace)), trace });
+          queued.set(key, { end: probe.work.add(item(trace, true)), trace });
           before?.end();
         }
         probe.record({ ...body, phase: "queued" }, trace);
