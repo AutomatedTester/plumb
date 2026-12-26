@@ -124,6 +124,8 @@ test("a job sent in a transaction is queued once that commits, and runs in its r
   await idle(conn);
   assert.equal(conn.lastWork()!.next_due_ms, null);
   assert.deepEqual(await rows("SELECT id, receipt_sent FROM orders"), [{ id: order, receipt_sent: true }]);
+  // pg-boss looks after its tables meanwhile.
+  for (const it of [web.conn, conn]) await it.command({ type: "clock.advance", to_ms: START + HOUR });
   // Only what the application asked of the database is recorded.
   assert.deepEqual(statements(conn), ["UPDATE orders SET receipt_sent = true WHERE id = $1"]);
   assert.deepEqual(statements(web.conn), ["BEGIN", "INSERT INTO orders (email) VALUES ($1) RETURNING id", "COMMIT"]);
