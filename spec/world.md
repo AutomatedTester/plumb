@@ -326,6 +326,12 @@ by `browser` or one service):
 - `drop`: the call fails as a reset connection before it reaches the
   receiver, so a `POST` it drops never ran. `times` counts calls in one
   test; without it every matching call is dropped.
+- `answer`: the call gets the `status` given here, with `headers` and a
+  `body` or `json`, before it reaches the receiver, as from a server that
+  refuses it or fails. A `POST` it answers never ran. `times` counts as for
+  `drop`, so `times = 1` is a call that fails once and works when it is made
+  again. A fixture answers for what is not there; this answers for something
+  that is, a service of the slice too.
 - `reorder`: matching responses are held until `window` of them are held
   or the world is otherwise settled, then released in an order drawn from
   the seed. A lone matching call is released when the world settles.
@@ -334,11 +340,13 @@ by `browser` or one service):
   unreachable before it reaches the receiver.
 
 Several faults can apply to one call, in list order: the first `partition`
-or `drop` that applies ends it; otherwise each `latency` adds its delay and
-a `reorder` then holds the response. A faulted call's network event lists
-every fault applied to it (`FaultRef`: its kind and its index in the test's
-list). A faulted call is never written to a tape. A fault is part of the
-world, so the same seed and faults replay the same timeline.
+or `drop` that applies ends it; otherwise the first `answer` that applies
+answers it, each `latency` adds its delay and a `reorder` then holds the
+response, whoever gave it. A later `answer` does not count a call that an
+earlier one answered. A faulted call's network event lists every fault
+applied to it (`FaultRef`: its kind and its index in the test's list). A
+faulted call is never written to a tape. A fault is part of the world, so the
+same seed and faults replay the same timeline.
 
 ### Redaction
 
