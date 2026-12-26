@@ -3,6 +3,7 @@
 require_relative "constants"
 require_relative "wrapping"
 require_relative "trace"
+require_relative "work"
 
 module SpulProbe
   # The queries a service runs through pg, which Active Record uses too. Each
@@ -53,38 +54,51 @@ module SpulProbe
       end
     end
 
-    # Runs the block, which opens a connection to a database.
+    # Runs the block, which opens a connection to a database, and gives it what
+    # to call once that is open, if it goes on to do more.
     def connecting(database)
       probe = Service.current
-      return yield if Thread.current[QUIET] || !probe&.connected?
+      return yield(-> {}) if Thread.current[QUIET] || !probe&.connected?
 
-      probe.work.during("message", ["connect", database].compact.join(" "), trace_id: Trace.current&.trace_id) { yield }
+      opened = nil
+      begin
+        Work.uninterrupted do
+          opened = probe.work.add("message", ["connect", database].compact.join(" "), trace_id: Trace.current&.trace_id)
+        end
+        yield opened
+      ensure
+        opened&.call
+      end
     end
 
-    # The database that these arguments of PG.connect name, if it is known
-    # before there is a connection.
-    def named(connection, args)
-      given = connection.conninfo_parse(connection.parse_connect_args(*args))
-      given = (connection.conndefaults + given).filter_map { |option| option.values_at(:keyword, :val) if option[:val] }.to_h
-      name = given["dbname"] || given["user"]
-      # Older libraries take a whole URL there, with its password.
-      name unless name&.match?(%r{=|://})
-    rescue PG::Error, ArgumentError
-      nil # Connecting says what is wrong with them.
+    NAME = /[\w.-]+/
+    # A URL whose password holds a `/` or `?` that is not escaped has part of it
+    # where the name would be, and an `@` after that.
+    URL = %r{\A\w+://(?:[^/?#@]*@)?[^/?#@:]*(?::\d+)?/(#{NAME})(?:\?[^@]*)?\z}
+    OPTIONS = /\A[^']*?(?<!\S)dbname\s*=\s*(#{NAME})(?!\S)[^']*\z/
+
+    # The database that these arguments of PG.connect name, or nil where that
+    # is not plain. It may be shown, and a password may not.
+    def named(args, options)
+      options = args.last if args.last.is_a?(Hash)
+      name = options[:dbname] || options["dbname"]
+      return name.to_s[/\A#{NAME}\z/] if name
+
+      text = args.first.to_s
+      text[URL, 1] || text[OPTIONS, 1] if args.one?
     end
 
     # PG::Connection's own methods that open a connection.
     module Opening
       %i[new connect open setdb setdblogin async_connect sync_connect].each do |name|
         define_method(name) do |*args, **options, &block|
-          args << options unless options.empty?
-          opened = Postgres.connecting(Postgres.named(self, args)) { super(*args, &nil) }
-          next opened unless block
-
-          begin
-            block.call(opened)
-          ensure
-            opened.finish
+          Postgres.connecting(Postgres.named(args, options)) do |opened|
+            # What the block does with the connection is not opening it.
+            using = block && lambda do |connection|
+              opened.call
+              block.call(connection)
+            end
+            super(*args, **options, &using)
           end
         end
       end
@@ -100,7 +114,7 @@ module SpulProbe
       end
 
       %i[reset async_reset sync_reset].each do |name|
-        define_method(name) { Postgres.connecting(db) { super() } }
+        define_method(name) { Postgres.connecting((db unless finished?)) { super() } }
       end
 
       %i[exec_prepared async_exec_prepared sync_exec_prepared].each do |name|
