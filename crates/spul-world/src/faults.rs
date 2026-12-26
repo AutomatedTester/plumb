@@ -37,25 +37,35 @@ pub struct Applied {
     pub latency_ms: u64,
     /// The index of the `reorder` that then holds its response.
     pub reorder: Option<usize>,
+    /// The index of the `answer` that answers it in its receiver's place.
+    pub answer: Option<usize>,
 }
 
-/// One test's faults, and how many calls each `drop` has dropped.
+impl Applied {
+    /// Whether its response is held back.
+    pub fn held(&self) -> bool {
+        self.latency_ms > 0 || self.reorder.is_some()
+    }
+}
+
+/// One test's faults, and how many calls each `drop` has dropped and each
+/// `answer` has answered.
 #[derive(Debug)]
 pub struct Faults {
     list: Vec<Fault>,
-    dropped: Vec<u64>,
+    counts: Vec<u64>,
 }
 
 impl Faults {
     pub fn new(list: Vec<Fault>) -> Self {
         Faults {
-            dropped: vec![0; list.len()],
+            counts: vec![0; list.len()],
             list,
         }
     }
 
-    /// The faults a call from `from` to `to` meets. Counts it against each
-    /// `drop` that ends it.
+    /// The faults a call from `from` to `to` meets. Counts it against the
+    /// `drop` that ends it or the `answer` that answers it.
     pub fn apply(&mut self, from: &str, to: &str, method: &str, url: &str) -> Applied {
         let meets = |m: &FaultMatch| {
             m.from.as_deref().map_or(true, |f| f == from)
@@ -64,46 +74,72 @@ impl Faults {
                     .map_or(true, |m| m.eq_ignore_ascii_case(method))
                 && glob::matches(&m.url, url)
         };
-        let mut applied = Applied::default();
+        let counts = &mut self.counts;
+        let mut left = |index: usize, times: Option<u64>| {
+            let left = times.map_or(true, |t| counts[index] < t);
+            counts[index] += u64::from(left);
+            left
+        };
+        let applies = |kind, index| FaultRef {
+            kind,
+            index: index as u64,
+        };
+        // The first that ends it, wherever it is in the list: it never gets
+        // as far as an answer, or one to hold.
         for (index, fault) in self.list.iter().enumerate() {
             let (kind, ending) = match fault {
                 Fault::Partition { between: [a, b] }
                     if (a == from && b == to) || (b == from && a == to) =>
                 {
-                    (FaultKind::Partition, Some(Ending::Unreachable))
+                    (FaultKind::Partition, Ending::Unreachable)
                 }
-                Fault::Drop { matches, times }
-                    if meets(matches) && times.map_or(true, |t| self.dropped[index] < t) =>
-                {
-                    self.dropped[index] += 1;
-                    (FaultKind::Drop, Some(Ending::Dropped))
+                Fault::Drop { matches, times } if meets(matches) && left(index, *times) => {
+                    (FaultKind::Drop, Ending::Dropped)
                 }
+                Fault::Partition { .. }
+                | Fault::Drop { .. }
+                | Fault::Latency { .. }
+                | Fault::Answer { .. }
+                | Fault::Reorder { .. } => continue,
+            };
+            return Applied {
+                refs: vec![applies(kind, index)],
+                ending: Some(ending),
+                ..Applied::default()
+            };
+        }
+        let mut applied = Applied::default();
+        for (index, fault) in self.list.iter().enumerate() {
+            let kind = match fault {
                 Fault::Latency { matches, ms } if meets(matches) => {
                     applied.latency_ms = applied.latency_ms.saturating_add(*ms);
-                    (FaultKind::Latency, None)
+                    FaultKind::Latency
+                }
+                Fault::Answer { matches, times, .. }
+                    if applied.answer.is_none() && meets(matches) && left(index, *times) =>
+                {
+                    applied.answer = Some(index);
+                    FaultKind::Answer
                 }
                 // One hold is enough to give it a place in an order.
                 Fault::Reorder { matches, .. } if applied.reorder.is_none() && meets(matches) => {
                     applied.reorder = Some(index);
-                    (FaultKind::Reorder, None)
+                    FaultKind::Reorder
                 }
-                _ => continue,
+                Fault::Partition { .. }
+                | Fault::Drop { .. }
+                | Fault::Latency { .. }
+                | Fault::Answer { .. }
+                | Fault::Reorder { .. } => continue,
             };
-            let fault = FaultRef {
-                kind,
-                index: index as u64,
-            };
-            if ending.is_some() {
-                // It never got as far as an answer to hold.
-                return Applied {
-                    refs: vec![fault],
-                    ending,
-                    ..Applied::default()
-                };
-            }
-            applied.refs.push(fault);
+            applied.refs.push(applies(kind, index));
         }
         applied
+    }
+
+    /// The fault at `index`.
+    pub fn get(&self, index: usize) -> Option<&Fault> {
+        self.list.get(index)
     }
 
     /// How many responses the `reorder` at `index` holds at once.
@@ -178,6 +214,30 @@ mod tests {
         assert_eq!((dropped.latency_ms, dropped.reorder), (0, None));
         assert_eq!(dropped.refs[0].index, 3);
         assert_eq!(f.window(1), 2);
+    }
+
+    #[test]
+    fn an_answer_stands_in_for_the_receiver_and_is_held_like_any_other() {
+        let any = json!({"url": "*"});
+        let refusal = |status: u16| json!({"kind": "answer", "status": status, "match": any});
+        let mut once = refusal(503);
+        once["times"] = json!(1);
+        let mut f = faults(json!([
+            once,
+            refusal(502),
+            {"kind": "latency", "ms": 100, "match": any},
+            {"kind": "drop", "times": 1, "match": {"url": "*", "from": "web"}},
+        ]));
+        // The drop wins, and the answer before it has not been used up.
+        let dropped = quote(&mut f, "web");
+        assert_eq!(dropped.ending, Some(Ending::Dropped));
+        assert_eq!((dropped.answer, dropped.refs.len()), (None, 1));
+        for answer in [0, 1, 1] {
+            let answered = quote(&mut f, "cart");
+            assert_eq!((answered.answer, answered.latency_ms), (Some(answer), 100));
+            let indexes: Vec<u64> = answered.refs.iter().map(|r| r.index).collect();
+            assert_eq!(indexes, [answer as u64, 2]);
+        }
     }
 
     #[test]
