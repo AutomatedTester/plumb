@@ -623,7 +623,9 @@ function trackCode(
       const applies =
         (!link.media || win.matchMedia?.(link.media).matches !== false) &&
         (!link.type || /(java|ecma)script/i.test(link.type));
-      if (heardOf.has(link) || !bare(link.href) || !applies) continue;
+      // One that Vite's build added is waited for already.
+      const known = heardOf.has(link) || preloads.has(link);
+      if (known || !bare(link.href) || !applies) continue;
       preloads.set(link, tracker.begin(`preload GET ${bare(link.href)}`));
       after(PRELOAD_FRAMES, () => isPreloaded(link));
     }
