@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { projects, record, update, type Ran } from "../scripts/frameworks.ts";
+import { projects, record, suiteRan, update, type Ran } from "../scripts/frameworks.ts";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const EMPTY = readFileSync(join(root, "docs/frameworks.md"), "utf8")
   .replaceAll("\r\n", "\n")
-  .replace(/(\| --- [^\n]*\n)[^]*?(\n<!-- The end)/, "$1$2");
+  .replace(/^\| (?!Framework \||--- \|)[^\n]*\n/gm, "")
+  .replace(/\nOn Windows:[^]*?(?=\n<!-- The end)/, "");
 
 function repository(files: Record<string, string>, run: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "spul-frameworks-"));
@@ -33,7 +34,7 @@ function django(place: Ran["place"], version = "6.1.4", previous = false): Ran {
   return { project: "shop-django", place, previous, versions: { django: version, "django-htmx": "1.29.0", ...server } };
 }
 
-const rows = (doc: string) => doc.split("\n").filter((l) => /^\| (?!Framework|---)/.test(l));
+const rows = (doc: string) => doc.split("\n").filter((l) => /^\| (?!Framework \||---)/.test(l));
 
 test("a Node.js project's versions are those installed, in it or above it", () => {
   repository(
@@ -101,9 +102,10 @@ test("the nightly run speaks for its own places and versions only", () => {
 });
 
 test("a run of the shops says nothing about the samples", () => {
-  const express: Ran = { project: "sample-express", place: "linux chrome", previous: false, versions: { express: "5.3.0", pg: "8.20.1" } };
+  const express: Ran = { project: "sample-express", place: "linux", previous: false, versions: { express: "5.3.0", pg: "8.20.1" } };
   const doc = update(EMPTY, [express, next("linux chrome")], "change");
   assert.equal(rows(update(doc, [next("linux chrome")], "change", ["shop"])).length, 2);
+  assert.deepEqual(rows(update(doc, [express], "change", ["sample"])).at(-1), "| Express | 5 | pg 8 | node:test | each change | not tested |");
 });
 
 test("a patch release changes nothing, and a minor release does", () => {
@@ -117,8 +119,28 @@ test("what works in another way on Windows is named under the table", () => {
   assert.doesNotMatch(update(EMPTY, [django("linux chrome")], "change"), /On Windows:/);
 });
 
-test("without any record there is nothing to go by", () => {
-  assert.throws(() => update(EMPTY, [], "change"), /no job recorded/);
+test("without any record, only tables without a row are right", () => {
+  assert.equal(update(EMPTY, [], "change"), EMPTY);
+  assert.notEqual(update(update(EMPTY, [next("linux chrome")], "change"), [], "change"), update(EMPTY, [next("linux chrome")], "change"));
+});
+
+test("a row never claims a version that ran elsewhere", () => {
+  assert.throws(() => update(EMPTY, [next("linux chrome"), next("windows chrome", "16.6.0")], "change"), /two versions, 16\.6 and 16\.5/);
+  const doc = update(EMPTY, [next("linux chrome")], "change");
+  assert.throws(() => update(doc, [next("windows firefox", "16.6.0")], "night"), /two versions/);
+});
+
+test("a framework that is a project here no more loses its row", () => {
+  const doc = update(EMPTY, [next("linux chrome")], "change").replace("| Next.js |", "| Remix |");
+  assert.equal(rows(update(doc, [next("linux chrome")], "change")).length, 1);
+});
+
+test("a job shows nothing when a test of the suite was not decided, or none ran", () => {
+  const passed = "pass       @spul/shop-next::the catalogue lists every product\n";
+  suiteRan(passed, "shop-next");
+  assert.throws(() => suiteRan(`${passed}skipped    @spul/shop-next::an order: tool_error: the browser went away\n`, "shop-next"), /not every test/);
+  assert.throws(() => suiteRan("pass       shop-next::pounds.test.ts > formats\n", "shop-next"), /no test of @spul\/shop-next ran/);
+  suiteRan("pass       @spul/samples::express: a return is booked\nskipped    npm:@spul/shop: no build script\n", "sample-express");
 });
 
 test("every shop and sample in the repository has a place in the table", () => {

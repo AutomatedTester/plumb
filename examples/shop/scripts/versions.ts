@@ -5,11 +5,12 @@
  *     node scripts/versions.ts previous django
  *     node scripts/versions.ts newest django
  *
- * `previous` is the framework's major version before the shop's own, while it
- * is still supported. What a team on that version writes in another way is in
+ * `previous` is an earlier version of the framework that is still supported,
+ * as many teams are on one. What such a team writes in another way is in
  * `previous/<stack>.patch`: an app is not only its lockfile. `newest` is what
- * someone who installs the shop's dependencies today would get, so that a
- * release that breaks Spul is known the night after.
+ * someone who installs the shop's dependencies today would get. It stays in
+ * the ranges that the shop's manifest gives, so a new major version of the
+ * framework is no part of it: a person moves the shop to that.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
@@ -18,7 +19,7 @@ import { fileURLToPath } from "node:url";
 
 export const patches = fileURLToPath(new URL("../previous/", import.meta.url));
 
-/** The stacks whose previous major version is tested. */
+/** The stacks that are tested on a previous version too. */
 export function withPrevious(): string[] {
   return readdirSync(patches)
     .filter((f) => f.endsWith(".patch"))
@@ -36,8 +37,8 @@ const managers: Record<string, { lock: string[]; newest: string[] }> = {
   "Gemfile.lock": { lock: ["bundle", "lock"], newest: ["bundle", "lock", "--update"] },
 };
 
-/** What `next` starters pin exactly, so that no update within it moves them. */
-const pinned: Record<string, string[]> = { next: ["next", "eslint-config-next"] };
+/** What a starter pins exactly, so that no update moves it but by name. */
+const pinned: Record<string, string[]> = { next: ["next", "eslint-config-next", "react", "react-dom"] };
 
 /** The commands for a stack, each with the directory it runs in, from the
  * root of the repository. */
