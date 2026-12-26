@@ -19,7 +19,7 @@ jobs:
       - run: powershell -Command 'Get-Service postgresql* | Set-Service -StartupType Manual -PassThru | Start-Service'
       - name: Connect again and again
         run: |
-          export PGUSER=postgres PGPASSWORD=root PATH="$PGBIN:$PATH"
+          export PGUSER=postgres PGPASSWORD=root PATH="$(cygpath -u "$PGBIN"):$PATH"
           mkdir -p out
           psql -Atc "select version()" -c "show log_directory" -c "show data_directory" -c "show logging_collector"
           powershell -Command "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled" || true
@@ -30,7 +30,7 @@ jobs:
       - name: What Postgres said
         if: always()
         run: |
-          D=$(PGUSER=postgres PGPASSWORD=root "$PGBIN/psql" -Atc "show data_directory"); cat "$D"/log/* | grep -aiE "487|shared memory|could not|terminated|crash|FATAL|PANIC|exception" | sort | cut -c25-300 | uniq -c | head -60; mkdir -p out; cp -r "$D/log" out/
+          D=$(PGUSER=postgres PGPASSWORD=root "$PGBIN/psql" -Atc "show data_directory" | tr -d "\r"); D=$(cygpath -u "$D"); ls -la "$D" "$D"/log || true; cat "$D"/log/* | grep -aiE "487|shared memory|could not|terminated|crash|FATAL|PANIC|exception" | sort | cut -c25-300 | uniq -c | head -60 || true; mkdir -p out; cp -r "$D/log" out/
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: out, path: out }
