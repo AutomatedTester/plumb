@@ -17,6 +17,8 @@ test("a receipt that could not be sent is sent ten minutes later", async (t) => 
   await shop.card("Visa ending 4242, expires 12/2030").tap();
   await shop.pay("£14.40").tap();
   await expect(shop.heading("Order 1001")).toBeVisible();
+  // Read again: the job has had its first try by now, and this page may be older.
+  await shop.visit("/orders/1001");
   await expect(shop.says("A receipt is on its way to sam@example.com.")).toBeVisible();
 
   const { session } = shop;
