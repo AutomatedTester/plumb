@@ -81,10 +81,15 @@ fn what_a_vue_component_shows_is_the_components_own() {
         // It shows nothing, and is there all the same.
         let (script, _) = LINE_VUE.split_once("<template>").unwrap();
         let (_, style) = LINE_VUE.rsplit_once("</template>").unwrap();
+        let (_, shown) = LINE_VUE.split_once("<template>").unwrap();
+        let (shown, _) = shown.rsplit_once("</template>").unwrap();
+        let hidden = format!("<template v-if=\"Number('0')\">{shown}</template>");
         assert_eq!(
             component.corrupted,
-            format!("{script}<template><!-- --></template>{style}")
+            format!("{script}<template>{hidden}</template>{style}")
         );
+        // With the script changed, that no test sees it says nothing.
+        assert_eq!(component.only_shown, text.starts_with(['c', 'd']), "{text}");
         // What it shows is as it was.
         let squeezed = |s: &str| s.split_whitespace().collect::<String>();
         assert_ne!(component.same, LINE_VUE);
@@ -195,8 +200,11 @@ fn a_svelte_component_is_read_too() {
         assert_eq!(component.name, "Line", "{text}");
         let corrupted = &component.corrupted;
         assert!(corrupted.contains("<svelte:options runes={true} />"));
-        assert!(corrupted.contains("return 99") && corrupted.contains("color: red"));
-        assert!(!corrupted.contains("{#if") && !corrupted.contains("£{total}"));
+        let (_, shown) = LINE_SVELTE.rsplit_once("</script>").unwrap();
+        let (shown, style) = shown.split_once("<style>").unwrap();
+        let hidden = format!("{{#if Number('0')}}{shown}{{/if}}<style>{style}");
+        assert!(corrupted.ends_with(&hidden), "{corrupted}");
+        assert_eq!(corrupted.matches("Number('0')").count(), 1);
     }
     assert_eq!(found(path, LINE_SVELTE, &line("let made")).outside, Some(2));
 }
@@ -209,4 +217,78 @@ fn only_what_can_be_corrupted_is_read() {
     for path in ["a.rs", "a.d.ts", "a.html", "vue", "a.css"] {
         assert!(!can_read(path), "{path}");
     }
+}
+
+#[test]
+fn lines_that_went_from_a_components_script_were_its_own() {
+    let source = "<script setup>\nimport a from './a'\na.b()\n\nfunction f() {\n  return 1\n}\n</script>\n\n<template>\n  <p />\n\n\n  <b />\n</template>\n";
+    // After `a.b()`, and right at the start.
+    for (line, only_shown) in [(3, true), (1, true), (12, false), (10, false)] {
+        let [component] = &found("A.vue", source, &[(line + 1, line)]).functions[..] else {
+            panic!("{line}");
+        };
+        let got = (
+            component.name.as_str(),
+            component.line,
+            component.only_shown,
+        );
+        assert_eq!(got, ("A", line, only_shown));
+    }
+    assert_eq!(names("A.vue", source, &[(6, 5)]), [("f".into(), 5)]);
+    let between = found("A.vue", source, &[(9, 8)]);
+    assert_eq!((between.functions.len(), between.outside), (0, None));
+}
+
+#[test]
+fn text_that_looks_like_a_tag_or_a_comment_is_none() {
+    let source = "<template>\n  <p :title=\"'<!--'\" v-if=\"a < b && b > 2\">I <3 {{ a <b ? '</template>' : 1 }}</p>\n</template>\n<script setup>\nconst a = 1\n</script>\n<docs>\n<template> <b>\n</docs>\n";
+    assert_eq!(names("A.vue", source, &[(2, 2)]), [("A".into(), 2)]);
+    assert_eq!(found("A.vue", source, &[(8, 8)]).functions, []);
+}
+
+/// Where the break of a Svelte component's markup is put, as `[...]`.
+fn hidden_svelte(source: &str) -> String {
+    let last = source.lines().count();
+    let functions = found("A.svelte", source, &[(last, last)]).functions;
+    let component = functions.iter().find(|f| f.name == "A").expect("itself");
+    let text = component.corrupted.replace("{#if Number('0')}", "[");
+    text.strip_suffix("{/if}")
+        .map(|t| format!("{t}]"))
+        .unwrap_or(text)
+}
+
+#[test]
+fn only_what_is_at_the_top_of_a_svelte_file_is_apart_from_its_markup() {
+    for (source, hidden) in [
+        (
+            "<div>\n<br><script src=\"/a.js\"></script></div>\n<p>a</p>",
+            "[<div>\n<br><script src=\"/a.js\"></script></div>\n<p>a</p>]",
+        ),
+        (
+            "<svelte:head><style>p {}</style></svelte:head><p>{'<script>'}</p>",
+            "<svelte:head><style>p {}</style></svelte:head>[<p>{'<script>'}</p>]",
+        ),
+        (
+            "{#if a < 1}<style>p {}</style>{/if}<img src=\"a\"><p>1</p><style>p {}</style>",
+            "[{#if a < 1}<style>p {}</style>{/if}<img src=\"a\"><p>1</p>]<style>p {}</style>",
+        ),
+    ] {
+        let shown =
+            hidden_svelte(source).replace("{/if}<style>p {}</style>", "]<style>p {}</style>");
+        let hidden = hidden.replace("{/if}<style>p {}</style>", "]<style>p {}</style>");
+        assert_eq!(shown, hidden);
+    }
+    // What stays there is not hidden, so nothing says whether it is checked.
+    let source = "<svelte:head><title>A</title></svelte:head>\n<p>a</p>\n";
+    let head = found("A.svelte", source, &[(1, 1)]);
+    assert_eq!((head.functions.len(), head.outside), (0, Some(1)));
+}
+
+#[test]
+fn a_snippet_its_script_names_cannot_be_hidden() {
+    let exported = "<script module>\nexport { row }\n</script>\n{#snippet row(n)}<p>{n}</p>{/snippet}\n<p>a</p>\n";
+    let found = found("A.svelte", exported, &[(5, 5)]);
+    assert_eq!((found.functions.len(), found.outside), (0, Some(5)));
+    let own = exported.replace("export { row }", "let a = 1");
+    assert_eq!(names("A.svelte", &own, &[(5, 5)]), [("A".into(), 5)]);
 }

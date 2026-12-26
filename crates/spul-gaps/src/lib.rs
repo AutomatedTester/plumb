@@ -256,6 +256,12 @@ pub fn check(
                     }
                 }
             });
+            let verdict = match verdict {
+                Verdict::Unnoticed { .. } if function.only_shown => {
+                    unknown("no test reads what the component shows, and its script does more")
+                }
+                verdict => verdict,
+            };
             say(&function.name, function.line, returns, verdict);
         }
         if let Some(line) = found.outside {

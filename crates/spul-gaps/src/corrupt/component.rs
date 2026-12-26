@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use super::{functions_in, Found, Function, Language};
+use super::{functions_and_lost, Found, Function, Language};
 
 /// Whose file it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,20 +89,24 @@ fn tag_end(source: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// The name of the tag that `source` starts with, after its `<`.
+/// The name of the tag that `source` starts with, after its `<`. Empty when
+/// that starts none, as in `1 <3`.
 fn tag_name(source: &str) -> &str {
+    if !source.starts_with(char::is_alphabetic) {
+        return "";
+    }
     let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | ':' | '.' | '_');
     &source[..source.find(|c| !part(c)).unwrap_or(source.len())]
 }
 
 /// Where the block `tag` that was opened before `from` is closed: the place
-/// of its last tag, and past it. A template holds templates; what is in a
-/// script or a style is only text.
+/// of its last tag, and past it. A template holds templates; what is in any
+/// other block is only text.
 fn closed(source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
     let mut depth = 1;
     let mut at = from;
     loop {
-        at += source[at..].find('<')?;
+        at += source[at..].find(['<', '{'])?;
         let rest = &source[at..];
         if rest.strip_prefix("</").is_some_and(|r| tag_name(r) == tag) {
             let end = tag_end(source, at)?;
@@ -111,11 +115,15 @@ fn closed(source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
                 return Some((at, end));
             }
             at = end;
-        } else if tag == "template" && rest.starts_with("<!--") {
+        } else if tag != "template" {
+            at += 1;
+        } else if rest.starts_with("<!--") {
             at += rest.find("-->")? + 3;
-        } else if tag == "template" && tag_name(&rest[1..]) == tag {
+        } else if rest.starts_with("{{") {
+            at += rest.find("}}").map_or(2, |end| end + 2);
+        } else if rest.starts_with('<') && !tag_name(&rest[1..]).is_empty() {
             let end = tag_end(source, at)?;
-            if !source[..end].ends_with("/>") {
+            if tag_name(&rest[1..]) == tag && !source[..end].ends_with("/>") {
                 depth += 1;
             }
             at = end;
@@ -125,10 +133,24 @@ fn closed(source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// The blocks of a file, in order. In Svelte what is in none of them is what
-/// the component shows, so only those that show nothing are blocks there.
-/// `None` when one is not closed.
-fn blocks(framework: Framework, source: &str) -> Option<Vec<Block<'_>>> {
+/// The block that starts with a tag at `at`.
+fn block(source: &str, at: usize) -> Option<Block<'_>> {
+    let tag = tag_name(&source[at + 1..]);
+    let start = tag_end(source, at)?;
+    let (end, past) = match source[..start].ends_with("/>") {
+        true => (start, start),
+        false => closed(source, tag, start)?,
+    };
+    Some(Block {
+        tag,
+        attributes: &source[at + 1 + tag.len()..start - 1],
+        whole: at..past,
+        inner: start..end,
+    })
+}
+
+/// The blocks of a Vue file, in order. `None` when one is not closed.
+fn vue_blocks(source: &str) -> Option<Vec<Block<'_>>> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(next) = source[at..].find('<') {
@@ -136,31 +158,104 @@ fn blocks(framework: Framework, source: &str) -> Option<Vec<Block<'_>>> {
         let rest = &source[at..];
         if rest.starts_with("<!--") {
             at += rest.find("-->")? + 3;
-            continue;
-        }
-        let tag = tag_name(&rest[1..]);
-        let is_block = match framework {
-            Framework::Vue => !tag.is_empty(),
-            Framework::Svelte => matches!(tag, "script" | "style" | "svelte:options"),
-        };
-        if !is_block {
+        } else if tag_name(&rest[1..]).is_empty() {
             at += 1;
-            continue;
+        } else {
+            let block = block(source, at)?;
+            at = block.whole.end;
+            out.push(block);
         }
-        let start = tag_end(source, at)?;
-        let (end, past) = match source[..start].ends_with("/>") {
-            true => (start, start),
-            false => closed(source, tag, start)?,
-        };
-        out.push(Block {
-            tag,
-            attributes: &source[at + 1 + tag.len()..start - 1],
-            whole: at..past,
-            inner: start..end,
-        });
-        at = past;
     }
     Some(out)
+}
+
+/// Elements of HTML that hold nothing and are not closed.
+const VOID: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// What stands in a Svelte file outside its markup: its scripts, its style,
+/// and what has to stay where it is, such as `<svelte:head>`. Only at the
+/// top: a script in an element is one the page gets. With the names of the
+/// snippets at the top. `None` when one is not closed.
+fn svelte_blocks(source: &str) -> Option<(Vec<Block<'_>>, Vec<&str>)> {
+    let (mut out, mut snippets) = (Vec::new(), Vec::new());
+    // The elements and `{#if ...}`s that are open.
+    let mut open: Vec<&str> = Vec::new();
+    let close = |open: &mut Vec<&str>, name: &str| {
+        if let Some(at) = open.iter().rposition(|o| *o == name) {
+            open.truncate(at);
+        }
+    };
+    let mut at = 0;
+    while let Some(next) = source[at..].find(['<', '{']) {
+        at += next;
+        let rest = &source[at..];
+        if let Some(inside) = rest.strip_prefix('{') {
+            match inside.chars().next() {
+                Some('#') => {
+                    if let Some(name) = rest.strip_prefix("{#snippet").filter(|_| open.is_empty()) {
+                        let name = name.trim_start();
+                        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+                        snippets.push(&name[..name.find(|c| !word(c)).unwrap_or(name.len())]);
+                    }
+                    open.push(tag_name(&inside[1..]));
+                }
+                Some('/') => close(&mut open, tag_name(&inside[1..])),
+                _ => {}
+            }
+            at = braces_end(source, at)?;
+        } else if rest.starts_with("<!--") {
+            at += rest.find("-->")? + 3;
+        } else if let Some(name) = rest.strip_prefix("</") {
+            close(&mut open, tag_name(name));
+            at += 2;
+        } else {
+            let tag = tag_name(&rest[1..]);
+            let apart = matches!(tag, "script" | "style")
+                || matches!(
+                    tag.strip_prefix("svelte:"),
+                    Some("options" | "head" | "window" | "document" | "body")
+                );
+            if tag.is_empty() {
+                at += 1;
+            } else if matches!(tag, "script" | "style") || (apart && open.is_empty()) {
+                let block = block(source, at)?;
+                at = block.whole.end;
+                if open.is_empty() {
+                    out.push(block);
+                }
+            } else {
+                at = tag_end(source, at)?;
+                if !source[..at].ends_with("/>") && !VOID.contains(&tag) {
+                    open.push(tag);
+                }
+            }
+        }
+    }
+    Some((out, snippets))
+}
+
+/// Where the braces that open at `from` close, past the last. One in quotes
+/// is not counted.
+fn braces_end(source: &str, from: usize) -> Option<usize> {
+    let mut quote = None;
+    let mut depth = 0usize;
+    let mut bytes = source.bytes().enumerate().skip(from);
+    while let Some((i, b)) = bytes.next() {
+        match (quote, b) {
+            (Some(_), b'\\') => drop(bytes.next()),
+            (Some(q), _) if b == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'' | b'`') => quote = Some(b),
+            (None, b'{') => depth += 1,
+            (None, b'}') if depth == 1 => return Some(i + 1),
+            (None, b'}') => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `source` with only what is in `kept` left: the rest is spaces, so that
@@ -189,19 +284,29 @@ fn without_comments(source: &str) -> String {
     only(source, &kept)
 }
 
-/// The first line that changed and has something of `text` on it. Where
-/// lines went, one of the two around them.
+/// The first line that changed and has something of `text` on it.
 fn first_changed(text: &str, changed: &[(usize, usize)]) -> Option<usize> {
-    let lines: Vec<&str> = text.lines().collect();
-    let has = |n: usize| n > 0 && lines.get(n - 1).is_some_and(|l| !l.trim().is_empty());
-    let within = |&(from, to): &(usize, usize)| match from <= to {
-        true => (from..=to.min(lines.len())).find(|&n| has(n)),
-        false => Some(to)
-            .filter(|&n| has(n))
-            .or(Some(from))
-            .filter(|&n| has(n)),
+    let is_changed = |n: usize| changed.iter().any(|(a, b)| (*a..=*b).contains(&n));
+    let mut lines = text.lines().zip(1..);
+    let found = lines.find(|(line, n)| !line.trim().is_empty() && is_changed(*n));
+    found.map(|(_, n)| n)
+}
+
+/// The first of `lost`, the lines after which lines went, that is in one of
+/// `ranges` of `source`.
+fn first_lost(source: &str, ranges: &[Range<usize>], lost: &[usize]) -> Option<usize> {
+    let line = |at: usize| {
+        source.as_bytes()[..at]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count()
+            + 1
     };
-    changed.iter().filter_map(within).min()
+    let within = |n: &&usize| {
+        let holds = |r: &Range<usize>| (line(r.start)..line(r.end)).contains(*n);
+        ranges.iter().any(holds)
+    };
+    lost.iter().filter(within).min().copied()
 }
 
 /// As [`super::functions`], of a component. `name` is its own.
@@ -211,20 +316,25 @@ pub(super) fn functions(
     source: &str,
     changed: &[(usize, usize)],
 ) -> Option<Found> {
-    let blocks = blocks(framework, source)?;
+    let (blocks, snippets) = match framework {
+        Framework::Vue => (vue_blocks(source)?, vec![]),
+        Framework::Svelte => svelte_blocks(source)?,
+    };
     let mut functions = Vec::new();
-    // The first line that changed of the component's own code, and of what
-    // runs once for all of them.
-    let (mut own, mut outside) = (None::<usize>, None::<usize>);
+    // The first line that changed of what the script does for each one, and
+    // of what runs once for all of them.
+    let (mut made, mut outside) = (None::<usize>, None::<usize>);
     let first = |line: Option<usize>, other: Option<usize>| line.into_iter().chain(other).min();
-    for script in blocks.iter().filter(|b| b.tag == "script") {
+    let scripts = || blocks.iter().filter(|b| b.tag == "script");
+    for script in scripts() {
         let language = match script.attribute("lang") {
             Some("ts") => Language::TypeScript,
             Some("tsx") => Language::Tsx,
             _ => Language::JavaScript,
         };
-        let code = only(source, std::slice::from_ref(&script.inner));
-        let found = functions_in(language, &code, source, changed)?;
+        let inner = std::slice::from_ref(&script.inner);
+        let code = only(source, inner);
+        let (found, lost) = functions_and_lost(language, &code, source, changed)?;
         functions.extend(found.functions);
         let once = match framework {
             Framework::Vue => script.attribute("setup").is_none(),
@@ -235,7 +345,10 @@ pub(super) fn functions(
         };
         match once {
             true => outside = first(outside, found.outside),
-            false => own = first(own, found.outside),
+            false => {
+                made = first(made, found.outside);
+                made = first(made, first_lost(source, inner, &lost));
+            }
         }
     }
     let shown: Vec<Range<usize>> = match framework {
@@ -254,36 +367,69 @@ pub(super) fn functions(
         }
     };
     let text = without_comments(&only(source, &shown));
-    own = first(own, first_changed(&text, changed));
-    // Only HTML can be emptied with a comment.
+    let lost = changed.iter().filter(|(after, before)| after > before);
+    let lost: Vec<usize> = lost.map(|(_, before)| *before).collect();
+    let template = first(
+        first_changed(&text, changed),
+        first_lost(source, &shown, &lost),
+    );
+    // What stays where it is, such as `<svelte:head>`, is not hidden.
+    let stays = blocks.iter().filter(|b| b.tag.starts_with("svelte:"));
+    let stays: Vec<_> = stays.map(|b| b.whole.clone()).collect();
+    outside = first(outside, first_changed(&only(source, &stays), changed));
     let is_html =
         |b: &Block| b.tag != "template" || matches!(b.attribute("lang"), None | Some("html"));
-    let can_empty = !text.trim().is_empty() && blocks.iter().all(is_html);
-    match own {
-        Some(line) if can_empty => functions.push(emptied(name, line, source, &shown)),
-        _ => outside = first(outside, own),
+    // A script cannot name a snippet that is hidden.
+    let named = |snippet: &str| {
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let mut words = scripts().flat_map(|b| source[b.inner.clone()].split(|c| !word(c)));
+        words.any(|w| w == snippet)
+    };
+    let can_hide =
+        !text.trim().is_empty() && blocks.iter().all(is_html) && !snippets.iter().any(|s| named(s));
+    match first(template, made) {
+        Some(line) if can_hide => {
+            let mut component = hidden(framework, name, line, source, &shown);
+            component.only_shown = template.is_none();
+            functions.push(component);
+        }
+        own => outside = first(outside, own),
     }
     functions.sort_by_key(|f| f.line);
     Some(Found { functions, outside })
 }
 
-/// The component, showing nothing. What it is changed to that does the same
-/// differs in space alone.
-fn emptied(name: &str, line: usize, source: &str, shown: &[Range<usize>]) -> Function {
-    let with = |made: &dyn Fn(&str) -> String| {
+/// The component, showing nothing. What it holds stays, or a compiler may
+/// say that a name in the script is not used. What it is changed to that
+/// does the same differs in space alone.
+fn hidden(
+    framework: Framework,
+    name: &str,
+    line: usize,
+    source: &str,
+    shown: &[Range<usize>],
+) -> Function {
+    let with = |from: &str, to: &str| {
         let mut out = source.to_owned();
-        let some = |r: &&Range<usize>| !source[(*r).clone()].trim().is_empty();
-        for range in shown.iter().rev().filter(some) {
-            out.replace_range(range.clone(), &made(&source[range.clone()]));
+        for range in shown.iter().rev() {
+            let text = &source[range.clone()];
+            if !text.trim().is_empty() {
+                out.replace_range(range.clone(), &format!("{from}{text}{to}"));
+            }
         }
         out
+    };
+    let (from, to) = match framework {
+        Framework::Vue => ("<template v-if=\"Number('0')\">", "</template>"),
+        Framework::Svelte => ("{#if Number('0')}", "{/if}"),
     };
     Function {
         name: name.to_owned(),
         line,
         returns: false,
-        corrupted: with(&|_| "<!-- -->".into()),
-        same: with(&|text| format!("\n\n{text}\n")),
+        corrupted: with(from, to),
+        same: with("\n\n", "\n"),
         silent: None,
+        only_shown: false,
     }
 }
