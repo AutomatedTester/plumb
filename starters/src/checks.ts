@@ -46,3 +46,16 @@ export function checkTests(reply: Reply, expected: readonly string[] | { none: s
   if (reply.outcome === "pass" && same && names.length > 0 && tests.every((t) => t.outcome === "pass")) return { says };
   return { problem: `spul test did not pass with just these tests, ${JSON.stringify(expected)}: ${shown(reply)}`, says };
 }
+
+/**
+ * What tests there are in a project that is said to have none, by the names of
+ * its files and scripts. Spul answers the same for a JavaScript project with no
+ * tests and for one with tests and no script to run them.
+ */
+export function unseenTests(files: readonly string[], scripts: Record<string, string>): string | undefined {
+  const found = [
+    ...files.filter((f) => /\.(test|spec)\.\w+$|_test\.\w+$|(^|\/)test_(?!helper\.)\w+\.(py|rb)$/.test(f)),
+    ...Object.keys(scripts).filter((s) => /^test\b/.test(s)).map((s) => `the script ${s}`),
+  ];
+  return found.length > 0 ? `it was said to have no tests, and has ${found.join(", ")}` : undefined;
+}

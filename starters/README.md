@@ -22,13 +22,16 @@ SPUL_BIN=$PWD/target/debug/spul node starters/src/main.ts run vite-react --manag
 Django and FastAPI need `uv`, and Rails needs Ruby and installs its gem there.
 
 - **No tests.** Many starters write none. The result then says so and why, and
-  a starter that begins to write one fails until its entry names it. Rails
+  a starter that begins to write one fails until its entry names it, even when
+  Spul does not see the test. Rails
   runs a second time with a scaffold, the next step in its guide, whose tests
   are Rails' own.
 - **Versions.** The starters have fixed versions, so a new one is tried when
   someone changes `src/starters.ts`. What a starter installs is the newest it
-  allows, as it is for anyone who runs it. When a step fails the result says
-  whether the same command works without Spul.
+  allows, as it is for anyone who runs it. When a build fails, or the tests of
+  a starter that has some, the result says whether the same command works
+  without Spul. Yarn is Yarn 1, which `npm install -g yarn` gives; later ones are
+  not tried here.
 - **FastAPI** has `fastapi-new`, by its own makers. It writes what FastAPI's
   tutorial has people do by hand.
 - **Django**'s `startproject` writes no build file, so the project is made with

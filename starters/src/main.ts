@@ -8,14 +8,16 @@
  * `SPUL_BIN` names the `spul` that runs, or else it is the one on the path.
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { parseArgs } from "node:util";
-import { type Reply, checkBuild, checkRebuild, checkTests } from "./checks.ts";
+import { type Reply, checkBuild, checkRebuild, checkTests, unseenTests } from "./checks.ts";
 import { type Manager, type Starter, managers, starters } from "./starters.ts";
 
 const windows = process.platform === "win32";
+/** How long any one command may take, so that one that hangs is named. */
+const timeout = 8 * 60_000;
 
 /** A step that failed. Its message says whether Spul or the starter did. */
 class Failed extends Error {}
@@ -33,7 +35,7 @@ function runs(dir: string, [program, ...args]: string[]): boolean {
   console.log(`\n$ ${[program, ...args].join(" ")}`);
   // On Windows npm and its like are scripts, which only a shell runs. No
   // argument of a starter has a character that means something to it.
-  const { status, error } = spawnSync(program!, args, { cwd: dir, env, stdio: ["ignore", "inherit", "inherit"], shell: windows });
+  const { status, error } = spawnSync(program!, args, { cwd: dir, env, stdio: ["ignore", "inherit", "inherit"], shell: windows, timeout });
   if (error) console.log(String(error));
   return status === 0;
 }
@@ -51,8 +53,9 @@ function spul(dir: string, ...args: string[]): Reply {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],
     maxBuffer: 1 << 28,
+    timeout,
   });
-  if (error) throw error;
+  if (error) throw new Failed(`spul ${args.join(" ")} did not run to its end: ${error.message}`);
   console.log(stdout.trim());
   try {
     return JSON.parse(stdout) as Reply;
@@ -74,6 +77,20 @@ const pnpmLock = (app: string) => {
   return existsSync(file) ? readFileSync(file, "utf8") : undefined;
 };
 
+/** The project's own files, and not what was installed or built. */
+function filesOf(app: string, below = ""): string[] {
+  return readdirSync(join(app, below), { withFileTypes: true }).flatMap((e) => {
+    if (e.name.startsWith(".") || e.name === "node_modules") return [];
+    const path = `${below}${e.name}`;
+    return e.isDirectory() ? filesOf(app, `${path}/`) : [path];
+  });
+}
+
+function scriptsOf(app: string): Record<string, string> {
+  const file = join(app, "package.json");
+  return existsSync(file) ? ((JSON.parse(readFileSync(file, "utf8")) as { scripts?: Record<string, string> }).scripts ?? {}) : {};
+}
+
 /** Runs one starter with one package manager, and says what came of it. */
 function run(starter: Starter, manager: Manager): string {
   const dir = mkdtempSync(join(tmpdir(), "spul-starter-"));
@@ -91,19 +108,29 @@ function run(starter: Starter, manager: Manager): string {
     const app = join(work, "app");
     for (const command of starter.then?.(manager) ?? []) must(app, command);
 
+    if ("none" in starter.tests) expect(app, unseenTests(filesOf(app), scriptsOf(app)));
+
     const own = starter.own(manager);
     const before = pnpmLock(app);
     expect(app, checkBuild(spul(app, "build", "run"), starter.target), own.build);
     // The first script pnpm runs in a project that asks for a version of pnpm
     // has it write that version to the lockfile, which is an input.
-    if (pnpmLock(app) !== before) spul(app, "build", "run");
+    if (pnpmLock(app) !== before) {
+      console.log("\nThe build changed pnpm-lock.yaml, so another has to run before one can be skipped.");
+      spul(app, "build", "run");
+    }
     expect(app, checkRebuild(spul(app, "build", "run"), starter.target));
     const { problem, says } = checkTests(spul(app, "test", "run", "--selection", "all"), starter.tests);
     expect(app, problem, own.test);
     return says;
   } finally {
-    // A program that is still ending can hold a file open on Windows.
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // A program that is still ending can hold a file open on Windows. What is
+    // left behind is no reason to lose the result.
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (e) {
+      console.log(`could not remove ${dir}: ${String(e)}`);
+    }
   }
 }
 
