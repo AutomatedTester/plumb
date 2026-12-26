@@ -299,7 +299,9 @@ impl Imports {
     pub(crate) fn hold(&mut self, idle: Option<BidiEvent>) {
         self.held = idle;
         self.past_store = false;
-        self.told_more = false;
+        // The page is asked now, but what a frame says once it is told can
+        // come to the page after that.
+        self.told_more = !self.told();
     }
 
     /// What to ask next while it is kept, or `None` once its word counts.
