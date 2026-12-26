@@ -12,7 +12,7 @@ import timers from "node:timers";
 import timersPromises from "node:timers/promises";
 import workerThreads from "node:worker_threads";
 import nodeCrypto from "node:crypto";
-import { installClock, installRandom, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
+import { bytesRandom, installClock, installRandom, installRandomBytes, natives, VirtualClock, type ClockState, type Natives } from "./clock.ts";
 import { instrumentClient, instrumentFetch, instrumentServer, type HttpProbe, type RequestBody, type Trace } from "./http.ts";
 import { onModule } from "./modules.ts";
 import { idleJob, jobs, type Job, type JobBody, type JobProbe } from "./jobs.ts";
@@ -213,6 +213,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
     });
     installClock(clock, own.Date, timers as unknown as Record<string, unknown>);
     installRandom(clock.next, globalThis.crypto, nodeCrypto as unknown as Record<string, unknown>);
+    installRandomBytes(bytesRandom(welcome.seed), nodeCrypto as unknown as Record<string, unknown>);
     installTimerPromises(clock, escaped);
     installEscapes(escaped);
     syncBuiltinESMExports();
