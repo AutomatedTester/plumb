@@ -11,7 +11,8 @@ status (``UPDATE 2``), which counts the rows a statement changed. An
 ``execute`` without arguments runs a simple query, which answers its
 status.
 
-Each query is work, a message sent and not yet answered, while it runs.
+Each query is work, a message sent and not yet answered, while it runs, and
+so is opening a connection, which a first query waits for.
 Not yet seen, of asyncpg: ``executemany``, cursors and ``copy_*``, which take
 other paths, and of psycopg: server-side cursors, pipelines the application
 opens, ``stream`` and ``copy``.
@@ -23,6 +24,7 @@ set a connection up or check that it works, are neither work nor recorded.
 import contextlib
 import contextvars
 import functools
+import os
 import re
 import sys
 
@@ -70,6 +72,21 @@ def _database(conn):
     return getattr(params, "database", None) or "postgres"
 
 
+def _item(id, t):
+    item = {"kind": "message", "id": id}
+    if t is not None:
+        item["trace_id"] = t.trace_id
+    return item
+
+
+def _opening(probe, database):
+    """Opening a connection is work until the function this returns is
+    called, unless it is a library's own."""
+    if _internal.get():
+        return lambda: None
+    return probe.work.add(_item("connect %s" % (database or "postgres"), _http.trace.get()))
+
+
 class _Query:
     """A query sent: work until it is answered, and then recorded."""
 
@@ -79,10 +96,7 @@ class _Query:
         self.statement = statement
         self.trace = _http.trace.get()
         self.started = probe.now()
-        item = {"kind": "message", "id": "query %s: %s" % (database, statement)}
-        if self.trace is not None:
-            item["trace_id"] = self.trace.trace_id
-        self.end = probe.work.add(item)
+        self.end = probe.work.add(_item("query %s: %s" % (database, statement), self.trace))
 
     def answered(self, rows):
         try:
@@ -139,6 +153,22 @@ def instrument_asyncpg_connection(probe, connection):
             setattr(Connection, name, _its_own(method))
 
 
+def _instrument_asyncpg_connect(probe, connect_utils):
+    """Wraps what connects to one of the servers it was given, once the
+    options, the URL and the environment have said which database."""
+    connect_addr = connect_utils._connect_addr
+
+    @functools.wraps(connect_addr)
+    async def _connect_addr(**kwargs):
+        end = _opening(probe, getattr(kwargs.get("params"), "database", None))
+        try:
+            return await connect_addr(**kwargs)
+        finally:
+            end()
+
+    connect_utils._connect_addr = _connect_addr
+
+
 def instrument_asyncpg_prepared(probe, prepared_stmt):
     """Wraps what runs a prepared statement, which is how SQLAlchemy runs
     every statement."""
@@ -172,6 +202,7 @@ def _its_own(method):
 
 def instrument_asyncpg(probe):
     """Instruments asyncpg once it is imported."""
+    after_import("asyncpg.connect_utils", lambda module: _instrument_asyncpg_connect(probe, module))
     after_import("asyncpg.connection", lambda module: instrument_asyncpg_connection(probe, module))
     after_import("asyncpg.prepared_stmt", lambda module: instrument_asyncpg_prepared(probe, module))
 
@@ -182,16 +213,73 @@ def instrument_asyncpg(probe):
 def instrument_psycopg(probe):
     """Instruments psycopg (version 3) once it is imported."""
     after_import("psycopg.connection", _instrument_psycopg_connection)
+    after_import("psycopg.connection", lambda module: _instrument_psycopg_connect(probe, module.Connection))
+    after_import("psycopg.connection_async", lambda module: _instrument_psycopg_connect_async(probe, module.AsyncConnection))
     after_import("psycopg.cursor", lambda module: _instrument_psycopg_cursors(probe, module))
     after_import("psycopg.cursor_async", lambda module: _instrument_psycopg_many_async(probe, module.AsyncCursor))
     # What its pools check a connection with.
     after_import("psycopg_pool.pool", lambda module: _own_check(module.ConnectionPool, _its_own_sync))
     after_import("psycopg_pool.pool_async", lambda module: _own_check(module.AsyncConnectionPool, _its_own))
-    after_import("django.db.backends.base.base", lambda module: _own_methods(module.BaseDatabaseWrapper, "connect"))
+    after_import("django.db.backends.base.base", lambda module: _instrument_django_connect(probe, module.BaseDatabaseWrapper))
     after_import(
         "django.db.backends.postgresql.base",
         lambda module: _own_methods(module.DatabaseWrapper, "_configure_connection", "is_usable"),
     )
+
+
+def _instrument_django_connect(probe, Wrapper):
+    """Opening one of Django's connections is work, and the queries it sets
+    the connection up with are its own."""
+    connect = _its_own_sync(Wrapper.connect)
+
+    @functools.wraps(connect)
+    def connect_(self, *args, **kwargs):
+        end = _opening(probe, str(self.settings_dict.get("NAME") or ""))
+        try:
+            return connect(self, *args, **kwargs)
+        finally:
+            end()
+
+    Wrapper.connect = connect_
+
+
+def _psycopg_database(conninfo, kwargs):
+    if kwargs.get("dbname"):
+        return str(kwargs["dbname"])
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+
+        return conninfo_to_dict(conninfo).get("dbname") or os.environ.get("PGDATABASE")
+    except Exception:  # noqa: BLE001 - psycopg itself reports what it cannot read
+        return None
+
+
+def _instrument_psycopg_connect(probe, Connection):
+    connect = Connection.connect.__func__
+
+    @functools.wraps(connect)
+    def connect_(cls, conninfo="", **kwargs):
+        end = _opening(probe, _psycopg_database(conninfo, kwargs))
+        try:
+            return connect(cls, conninfo, **kwargs)
+        finally:
+            end()
+
+    Connection.connect = classmethod(connect_)
+
+
+def _instrument_psycopg_connect_async(probe, AsyncConnection):
+    connect = AsyncConnection.connect.__func__
+
+    @functools.wraps(connect)
+    async def connect_(cls, conninfo="", **kwargs):
+        end = _opening(probe, _psycopg_database(conninfo, kwargs))
+        try:
+            return await connect(cls, conninfo, **kwargs)
+        finally:
+            end()
+
+    AsyncConnection.connect = classmethod(connect_)
 
 
 def _own_methods(Wrapper, *names):
