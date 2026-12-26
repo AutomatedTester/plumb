@@ -1,6 +1,7 @@
 // What the shop does in the background: it sends the mail the web server queues, and packs.
 
 import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { DelayedError, QueueEvents, WaitingChildrenError, Worker } from "bullmq";
 import { connection, orders } from "./queue.mjs";
@@ -32,8 +33,7 @@ async function packGift(job, token) {
   }
   if (await job.moveToWaitingChildren(token)) throw new WaitingChildrenError();
 }
-// From the first event on: one that comes just before BullMQ begins to listen is lost otherwise.
-const wrapped = new QueueEvents("orders", { connection, lastEventId: "0" });
+const wrapped = new QueueEvents("orders", { connection });
 const packer = new Worker(
   "orders",
   async (job, token) => {
@@ -50,5 +50,5 @@ const films = new Worker("films", () => program(2_500), {
 });
 // Stock is counted again once for all the changes made while it is being counted.
 const counter = new Worker("stock", () => program(300), { connection });
-const teller = new Worker("teller", new URL("teller.cjs", import.meta.url), { connection });
+const teller = new Worker("teller", fileURLToPath(new URL("teller.cjs", import.meta.url)), { connection });
 for (const worker of [mailer, packer, films, counter, teller]) worker.on("error", (error) => console.error(error));

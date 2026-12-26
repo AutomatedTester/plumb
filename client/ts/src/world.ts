@@ -48,11 +48,16 @@ export interface TapesDecl {
   varies?: string[];
 }
 
+/** The default of ClockDecl.soon_ms. */
+export const SOON_MS = 300;
+
 export interface ClockDecl {
   /** "virtual" by default. */
   mode?: "virtual" | "real";
   /** RFC 3339; defaults to 2000-01-01T00:00:00Z. */
   start?: string;
+  /** How soon a timer the page sets must fall due for an action to run it before it settles; 300 by default. */
+  soon_ms?: number;
 }
 
 export interface Viewport {
@@ -185,7 +190,7 @@ export async function snapshotInputs(
     `locale=${device.locale ?? ""}`,
     `timezone=${device.timezone ?? ""}`,
     `viewport=${viewport}`,
-    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}`,
+    `clock=${world.clock?.mode ?? "virtual"}@${world.clock?.start ?? DEFAULT_CLOCK_START}+${world.clock?.soon_ms ?? SOON_MS}`,
     `seed=${world.seed ?? 0}`,
   ].join("\n");
   return sha256(text);
@@ -199,11 +204,6 @@ async function sha256(text: string): Promise<string> {
 /** A database's inputs: its migrations' and seed's dependency hashes. The same as Rust's database_inputs; see spec/world.md. */
 export function databaseInputs(migrationsHash: string, seedHash?: string): Promise<string> {
   return sha256(["spul.database-inputs.v1", `migrations=${migrationsHash}`, `seed=${seedHash ?? ""}`].join("\n"));
-}
-
-/** The inputs of a Redis database, which starts empty. The same as Rust's redis_inputs; see spec/world.md. */
-export function redisInputs(): Promise<string> {
-  return sha256("spul.database-inputs.v1\nengine=redis");
 }
 
 /** A snapshot's inputs with its databases' inputs folded in, by name. The same as Rust's fold_databases. */

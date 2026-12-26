@@ -345,63 +345,6 @@ fn a_database_table_that_contradicts_itself_or_another_is_a_tool_error() {
     }
 }
 
-#[test]
-fn two_places_that_set_one_variable_are_a_tool_error_that_names_both() {
-    let postgres = |more: &str| format!(r#"{{ "engine": "postgres", {more} }}"#);
-    let files = postgres(r#""migrations": "db""#);
-    let redis = |more: &str| format!(r#"{{ "engine": "redis" {more} }}"#);
-    let named = |var: &str| redis(&format!(r#", "variable": "{var}""#));
-    let command = r#""migrate": { "command": ["m"], "inputs": ["db"], "env": { "STAGE": "x" } }"#;
-    for (a, b, wanted) in [
-        (redis(""), redis(""), vec!["REDIS_URL", "a", "b"]),
-        (files.clone(), files.clone(), vec!["DATABASE_URL", "a", "b"]),
-        (named("QUEUE_URL"), named("QUEUE_URL"), vec!["QUEUE_URL"]),
-        (
-            postgres(r#""migrations": "db", "also": { "CACHE_URL": "cache" }"#),
-            named("CACHE_URL"),
-            vec!["CACHE_URL", "a", "b"],
-        ),
-        (redis(""), named("LOG"), vec!["LOG", "service x", "env"]),
-        (
-            postgres(&format!(r#"{command}, "variable": "STAGE""#)),
-            redis(""),
-            vec!["STAGE", "database a", "migrate"],
-        ),
-        (
-            postgres(r#""variable": "SHOP_URL", "migrations": "db", "also": { "SHOP_URL": "b" }"#),
-            redis(""),
-            vec!["SHOP_URL", "database a", "its URL and also"],
-        ),
-    ] {
-        let c = config(&format!(
-            r#"{{ "services": {{ "x": {{ "start": ["a"], "runtime": "other", "port": 1,
-                 "database": ["a", "b"], "env": {{ "LOG": "1" }} }} }},
-                 "databases": {{ "a": {a}, "b": {b} }} }}"#
-        ));
-        let e = plan(&c, None, Path::new("/")).unwrap_err().to_string();
-        assert!(
-            wanted.iter().all(|word| e.contains(word)),
-            "{wanted:?}: {e}"
-        );
-        assert!(e.contains("variable"), "{e}");
-    }
-    // Each in a variable of its own, and one that the service sets for itself.
-    for (databases, own) in [
-        (r#"["a", "b", "c"]"#, "LOG"),
-        (r#""a""#, "REDIS_URL"),
-        (r#""b""#, "CACHE_URL"),
-    ] {
-        let c = config(&format!(
-            r#"{{ "services": {{ "x": {{ "start": ["a"], "runtime": "other", "port": 1,
-                 "database": {databases}, "env": {{ "{own}": "1" }} }} }},
-                 "databases": {{ "a": {files}, "b": {}, "c": {} }} }}"#,
-            redis(""),
-            named("CACHE_URL")
-        ));
-        plan(&c, None, Path::new("/")).unwrap();
-    }
-}
-
 fn migrate_env(name: &str) -> String {
     format!(
         r#""a": {{ "engine": "postgres", "migrate": {{ "command": ["m"], "inputs": ["db"], "env": {{ "{name}": "x" }} }} }}"#
@@ -779,49 +722,4 @@ async fn a_poll_until_ready_carries_the_trace_that_marks_what_it_causes() {
     let trace: Vec<&str> = output[1].split('-').collect();
     assert_eq!(trace[1], spul_service::run::READY_TRACE_ID, "{output:?}");
     assert_eq!((trace.len(), trace[1].len(), trace[2].len()), (4, 32, 16));
-}
-
-#[test]
-fn a_redis_database_may_have_the_name_of_one_beside_another() {
-    let c = config(
-        r#"{ "services": { "x": { "start": ["a"], "runtime": "other", "port": 1,
-             "database": ["shop", "shop_cache"] } },
-             "databases": { "shop_cache": { "engine": "redis" },
-                 "shop": { "engine": "postgres", "migrations": "db",
-                           "also": { "CACHE_URL": "cache" } } } }"#,
-    );
-    plan(&c, None, Path::new("/")).unwrap();
-}
-
-/// How long a server answers after `stop` said that it was gone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn how_long_a_stopped_server_answers() {
-    let one = |nth: usize| async move {
-        let port = free_port();
-        let wrapper = "import subprocess, sys\nsubprocess.call([sys.executable, 'child.py'])\n";
-        let (dir, planned) = python_service(port, None, wrapper);
-        std::fs::write(dir.path().join("child.py"), SERVER).unwrap();
-        let vars = Environment::default().for_service(&planned).unwrap();
-        let running = start(&planned, &vars, Duration::from_secs(60)).await.unwrap();
-        let mut held = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        running.stop().await.unwrap();
-        let at = std::time::Instant::now();
-        let mut answered = 0;
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && at.elapsed().as_secs() < 5 {
-            answered += 1;
-        }
-        let gone = at.elapsed();
-        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let read = std::io::Read::read(&mut held, &mut [0; 8]);
-        if answered > 0 {
-            println!("LATE {nth}: {answered} connections in {gone:?}, held one: {read:?} after {:?}", at.elapsed());
-        }
-        answered > 0
-    };
-    let mut late = 0;
-    for round in 0..25 {
-        let all = futures_util::future::join_all((0..8).map(|i| one(round * 8 + i))).await;
-        late += all.into_iter().filter(|l| *l).count();
-    }
-    println!("LATE IN ALL {late} of 200");
 }

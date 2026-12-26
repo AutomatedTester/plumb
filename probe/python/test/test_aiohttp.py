@@ -347,9 +347,10 @@ class TestClock:
             print(asyncio.run_coroutine_threadsafe(get("/hello"), loop).result(10))
             states.append(clock.state())
             pending = asyncio.run_coroutine_threadsafe(get("/later"), loop)
+            import time
             deadline = _clock._real_monotonic() + 10
             while clock.state()["next_due_ms"] is None and _clock._real_monotonic() < deadline:
-                _clock._real_sleep(0.01)
+                time.sleep(0.01)
             states.append(clock.state())
             clock.advance(START + 1000)
             print(pending.result(10))
@@ -367,14 +368,3 @@ class TestClock:
         assert states[1] == {"now_ms": start, "fired": 0, "pending": 1, "next_due_ms": start + 1000}
         assert states[2] == {"now_ms": start + 1000, "fired": 0, "pending": 0, "next_due_ms": None}
 
-
-
-def test_every_hook_on_one_module_runs():
-    out = run(
-        """
-        _http.after_import("csv", lambda module: print("one"))
-        _http.after_import("csv", lambda module: print("two"))
-        import csv
-        """
-    )
-    assert out.split("\n") == ["one", "two"]

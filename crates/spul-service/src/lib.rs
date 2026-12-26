@@ -15,7 +15,6 @@ pub mod otlp;
 pub mod plan;
 pub mod postgres;
 mod program;
-pub mod redis;
 pub mod run;
 pub mod token;
 
@@ -24,6 +23,5 @@ pub use env::{env_name, Environment, ProbeLoad, Probes};
 pub use hub::{Admits, Hub, HubEvent, SessionClock};
 pub use plan::{plan, Member, Planned};
 pub use postgres::{DatabaseClock, Postgres};
-pub use redis::Redis;
 pub use run::{is_withheld, start, start_worker, Running, READY_TIMEOUT};
 pub use token::TokenKey;

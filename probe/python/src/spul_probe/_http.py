@@ -64,41 +64,6 @@ def parse_traceparent(value):
     return Trace(header, trace_id, span_id)
 
 
-def is_events(content_type):
-    """Whether a response is a stream of server-sent events, which stays
-    open: it is answered once its headers have gone."""
-    return (content_type or "").split(";")[0].strip().lower() == "text/event-stream"
-
-
-def _finish_request(handler):
-    """Finishes with the request ``handler`` is serving, if any."""
-    served, handler._spul = getattr(handler, "_spul", None), None
-    if served is not None:
-        trace.reset(handler._spul_token)
-        served.finish(handler._spul_status)
-
-
-def _finishing(serve):
-    """``serve``, a handler's method that serves one request, which then
-    ends the request."""
-
-    def served(self):
-        self._spul = None
-        try:
-            return serve(self)
-        finally:
-            _finish_request(self)
-
-    return served
-
-
-def instrument_django_server(basehttp):
-    """Django's development server parses requests with ``wsgiref``'s handler,
-    but serves them its own way, several on one connection."""
-    Handler = basehttp.WSGIRequestHandler
-    Handler.handle_one_request = _finishing(Handler.handle_one_request)
-
-
 def instrument_server(probe):
     """Wraps ``BaseHTTPRequestHandler`` so each request is work, recorded
     and served in its trace. ``probe`` has ``work``, ``record(body, trace)``
@@ -106,45 +71,92 @@ def instrument_server(probe):
     Handler = http.server.BaseHTTPRequestHandler
     parse_request = Handler.parse_request
     send_response_only = Handler.send_response_only
+    handle_one_request = Handler.handle_one_request
 
     def parse(self):
         ok = parse_request(self)
         if ok:
             t = parse_traceparent(self.headers.get("traceparent"))
-            self._spul = Served(probe, t, self.command or "GET", path_of(self.path))
-            self._spul_token = trace.set(t)
-            self._spul_status = None
+            method = self.command or "GET"
+            path = self.path if self.path.startswith("/") else "/" + self.path
+            item = {"kind": "request", "id": "%s %s" % (method, path)}
+            if t:
+                item["trace_id"] = t.trace_id
+            self._spul = {
+                "trace": t,
+                "token": trace.set(t),
+                "method": method,
+                "path": path,
+                "started": probe.now(),
+                "status": None,
+                "end": probe.work.add(item),
+            }
+            probe.record({"kind": "request", "phase": "received", "method": method, "path": path}, t)
         return ok
 
     def send_only(self, code, message=None):
-        if getattr(self, "_spul", None) is not None and self._spul_status is None:
-            self._spul_status = code
+        state = getattr(self, "_spul", None)
+        if state is not None and state["status"] is None:
+            state["status"] = code
         return send_response_only(self, code, message)
+
+    def finish_request(self):
+        """Ends the request's work, and records it answered if it was."""
+        state, self._spul = getattr(self, "_spul", None), None
+        if state is None:
+            return
+        trace.reset(state["token"])
+        status = state["status"]
+        if status is not None:
+            probe.record(
+                {
+                    "kind": "request",
+                    "phase": "answered",
+                    "method": state["method"],
+                    "path": state["path"],
+                    "status": min(599, max(100, int(status))),
+                    "duration_ms": max(0.0, probe.now() - state["started"]),
+                },
+                state["trace"],
+            )
+        state["end"]()
+
+    def handle_one(self):
+        self._spul = None
+        try:
+            return handle_one_request(self)
+        finally:
+            finish_request(self)
 
     # wsgiref's handler parses the request itself in handle(), and its
     # status goes out through its ServerHandler.
     WSGIHandler = wsgiref.simple_server.WSGIRequestHandler
+    wsgi_handle = WSGIHandler.handle
+
+    def handle_wsgi(self):
+        self._spul = None
+        try:
+            return wsgi_handle(self)
+        finally:
+            finish_request(self)
+
     ServerHandler = wsgiref.simple_server.ServerHandler
     send_preamble = ServerHandler.send_preamble
 
     def preamble(self):
-        handler = getattr(self, "request_handler", None)
-        served = getattr(handler, "_spul", None)
-        if served is not None and handler._spul_status is None and self.status:
+        state = getattr(getattr(self, "request_handler", None), "_spul", None)
+        if state is not None and state["status"] is None and self.status:
             try:
-                handler._spul_status = int(str(self.status).split(" ", 1)[0])
+                state["status"] = int(str(self.status).split(" ", 1)[0])
             except ValueError:
                 pass
-        sent = send_preamble(self)
-        if served is not None and is_events(self.headers.get("content-type") if self.headers else None):
-            served.finish(handler._spul_status)
-        return sent
+        return send_preamble(self)
 
-    WSGIHandler.handle = _finishing(WSGIHandler.handle)
+    WSGIHandler.handle = handle_wsgi
     ServerHandler.send_preamble = preamble
     Handler.parse_request = parse
     Handler.send_response_only = send_only
-    Handler.handle_one_request = _finishing(Handler.handle_one_request)
+    Handler.handle_one_request = handle_one
 
 
 def instrument_client(probe):
@@ -216,7 +228,7 @@ def instrument_client(probe):
     Conn.close = close_
 
 
-def path_of(path):
+def _path(path):
     return path if path.startswith("/") else "/" + path
 
 
@@ -227,10 +239,10 @@ def instrument_aiohttp(probe):
     after_import("aiohttp.client", lambda module: _instrument_aiohttp_client(probe, module))
 
 
-class Served:
-    """One request a server is serving: work until it is finished with."""
+class _Served:
+    """One request an aiohttp server is serving: work until it is answered."""
 
-    __slots__ = ("probe", "trace", "method", "path", "started", "end", "in_handler", "recorded")
+    __slots__ = ("probe", "trace", "method", "path", "started", "end", "in_handler")
 
     def __init__(self, probe, t, method, path):
         self.probe = probe
@@ -243,33 +255,26 @@ class Served:
             item["trace_id"] = t.trace_id
         self.end = probe.work.add(item)
         self.in_handler = True
-        self.recorded = False
         probe.record({"kind": "request", "phase": "received", "method": method, "path": path}, t)
 
     def answered(self, status):
-        """Records it answered with ``status``, once."""
-        if self.recorded or status is None:
-            return
-        self.recorded = True
-        self.probe.record(
-            {
-                "kind": "request",
-                "phase": "answered",
-                "method": self.method,
-                "path": self.path,
-                "status": min(599, max(100, int(status))),
-                "duration_ms": max(0.0, self.probe.now() - self.started),
-            },
-            self.trace,
-        )
-
-    def finish(self, status):
-        """Ends its work, once, recording it answered with ``status`` if it
-        was (``None`` if not) and that is not recorded yet."""
+        """Records it answered with ``status`` (or not, for ``None``) and
+        ends its work, once."""
         end, self.end = self.end, None
         if end is None:
             return
-        self.answered(status)
+        if status is not None:
+            self.probe.record(
+                {
+                    "kind": "request",
+                    "phase": "answered",
+                    "method": self.method,
+                    "path": self.path,
+                    "status": min(599, max(100, int(status))),
+                    "duration_ms": max(0.0, self.probe.now() - self.started),
+                },
+                self.trace,
+            )
         end()
 
 
@@ -288,7 +293,7 @@ def _instrument_aiohttp_server(probe, web_protocol):
 
     async def handle(self, request, *args, **kwargs):
         t = parse_traceparent(request.headers.get("traceparent"))
-        served = Served(probe, t, request.method or "GET", path_of(request.raw_path or "/"))
+        served = _Served(probe, t, request.method or "GET", _path(request.raw_path or "/"))
         token = trace.set(t)
         args = list(args)
         if len(args) >= 2 and callable(args[1]):
@@ -313,13 +318,13 @@ def _instrument_aiohttp_server(probe, web_protocol):
             return result
         finally:
             trace.reset(token)
-            served.finish(status)
+            served.answered(status)
 
     async def prepare_(self, request):
         result = await prepare(self, request)
         served = getattr(request, "_spul", None)
         if served is not None and (served.in_handler or self.status == 101):
-            served.finish(self.status)
+            served.answered(self.status)
         return result
 
     Handler._handle_request = handle

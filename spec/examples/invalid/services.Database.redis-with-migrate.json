@@ -1,1 +1,0 @@
-{"engine": "redis", "migrate": {"command": ["x"], "inputs": ["y"]}}

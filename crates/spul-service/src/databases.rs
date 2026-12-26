@@ -69,8 +69,6 @@ impl std::fmt::Debug for Shuts {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recipe {
     how: How,
-    /// The variable that carries its URL.
-    variable: String,
     /// The databases beside it, by the variable that carries each one's URL.
     also: BTreeMap<String, String>,
 }
@@ -109,12 +107,7 @@ impl Recipe {
             None => return Err(ToolError::Internal(unbuilt(name))),
         };
         let also = database.also.clone().unwrap_or_default();
-        let variable = database.url_variable().to_owned();
-        Ok(Recipe {
-            how,
-            variable,
-            also,
-        })
+        Ok(Recipe { how, also })
     }
 
     /// The variables that carry the URLs of this database, called `name`, and
@@ -122,7 +115,7 @@ impl Recipe {
     pub fn urls(&self, name: &str, postgres: &Postgres) -> BTreeMap<String, String> {
         let also = self.also.iter();
         let also = also.map(|(var, other)| (var.clone(), postgres.url(&beside(name, other))));
-        also.chain([(self.variable.clone(), postgres.url(name))])
+        also.chain([("DATABASE_URL".to_owned(), postgres.url(name))])
             .collect()
     }
 
@@ -347,7 +340,6 @@ fn hash(databases: &BTreeMap<String, Recipe>) -> ToolResult<Option<[u8; 32]>> {
             how @ How::Command { inputs, .. } => {
                 add(name.as_bytes());
                 add(format!("{how:?}").as_bytes());
-                add(recipe.variable.as_bytes());
                 for input in inputs {
                     hash_input(input, &mut add).map_err(|(path, e)| {
                         ToolError::Internal(format!(
@@ -535,7 +527,6 @@ mod tests {
         std::fs::write(dir.path().join("1.sql"), "CREATE TABLE t (n int);").unwrap();
         let recipe = Recipe {
             how: How::Files(dir.path().to_path_buf()),
-            variable: "DATABASE_URL".into(),
             also: BTreeMap::new(),
         };
         let from = BTreeMap::from([("cart".to_owned(), recipe)]);

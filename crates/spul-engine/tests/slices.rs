@@ -85,6 +85,11 @@ const both = () => { order(); fetch('/remind'); };
 <button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
 <button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>"""
 
+def on_loop(call, *args):
+    """Calls this on the loop. It is done once this returns, so before the answer."""
+    async def do(): call(*args)
+    asyncio.run_coroutine_threadsafe(do(), loop).result()
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def answer(self, status, body, kind="application/json"):
@@ -136,13 +141,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/databases":
             named = {k: v.rsplit("/", 1)[1] for k, v in os.environ.items() if k.endswith("DATABASE_URL")}
             return self.answer(200, named)
-        if self.path == "/ping":
-            # Whether each of its databases answers: Postgres, then Redis.
-            read = subprocess.run([os.environ["PSQL"], "-XAt", "-c", "SELECT 1", os.environ["DATABASE_URL"]], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-            queue = urllib.parse.urlsplit(os.environ["QUEUE_URL"])
-            with socket.create_connection((queue.hostname, queue.port)) as redis:
-                redis.sendall(b"PING\r\n")
-                return self.answer(200, {"orders": read.stdout.strip() or read.stderr, "queue": redis.recv(99).decode().strip()})
         if self.path == "/orders":
             # What a timer due in a second finds in its database.
             asyncio.run_coroutine_threadsafe(asyncio.sleep(1), loop).result()
@@ -172,7 +170,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/crash":
             os._exit(3)
         if self.path == "/doom":
-            loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
+            on_loop(loop.call_later, 1, os._exit, 3)
             return self.answer(200, {})
         if self.path == "/fade":
             # As a loaded machine does it: its connections first.
@@ -180,10 +178,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os.closerange(3, 1000)
                 time.sleep(0.3)
                 os._exit(3)
-            loop.call_soon_threadsafe(loop.call_later, 1, fade)
+            on_loop(loop.call_later, 1, fade)
             return self.answer(200, {})
         if self.path == "/remind":
-            loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
+            on_loop(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
         if self.path == "/quick":
             return self.answer(200, {})
@@ -249,7 +247,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 return self.answer(502, {"error": type(e).__name__})
         if self.path == "/publish":
-            loop.call_soon_threadsafe(news.set)
+            on_loop(news.set)
         self.answer(200, {"total": 40})
 
 def stopping(*args):
@@ -352,9 +350,35 @@ fn daemon(dir: &Path) -> Daemon {
 }
 
 async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
-    tokio::time::timeout(Duration::from_secs(60), daemon.call(method, params))
-        .await
-        .expect("timed out")
+    let what = format!("{method:?} {params}");
+    let began = std::time::Instant::now();
+    let answer = daemon.call(method, params);
+    tokio::pin!(answer);
+    let first = tokio::time::timeout(Duration::from_secs(20), &mut answer).await;
+    let answer = match first {
+        Ok(answer) => answer,
+        Err(_) => {
+            eprintln!("STUCK {what}");
+            for (program, args) in [("netstat", vec!["-ano"]), ("tasklist", vec![])] {
+                let out = std::process::Command::new(program).args(args).output();
+                let out = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+                let out = out.unwrap_or_default();
+                for l in out.lines().filter(|l| {
+                    l.contains("127.0.0.1")
+                        || l.contains("node")
+                        || l.contains("postgres")
+                        || l.contains("[::1]")
+                }) {
+                    eprintln!("DUMP {l}");
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(40), answer)
+                .await
+                .unwrap_or_else(|_| panic!("no answer in 60 s: {what}"))
+        }
+    };
+    eprintln!("TIME {:?} {what}", began.elapsed());
+    answer
 }
 
 #[tokio::test]
@@ -1227,180 +1251,6 @@ async fn a_pg_boss_job_for_later_runs_when_the_clock_gets_there() {
     let clock = api.call(Method::ClockNow, json!({})).await.unwrap();
     assert!(clock["next_due"].is_null(), "{clock:#}");
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
-}
-
-/// A shop whose jobs are in Redis, through BullMQ, and whose orders are in
-/// Postgres. It and its worker know nothing of Spul.
-fn shop_on_bullmq() -> tempfile::TempDir {
-    let dir = shop_on_pg_boss();
-    let shop =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../probe/conformance/fixtures/bullmq");
-    let toml = std::fs::read_to_string(dir.path().join("spul.toml")).unwrap();
-    let toml = toml
-        .replace("database = \"shop\"", "database = \"jobs\"")
-        .replace(
-            "[databases.shop]\nengine = \"postgres\"\nmigrations = \"db\"",
-            "[databases.jobs]\nengine = \"redis\"",
-        )
-        .replace("fixtures/pg-boss", "fixtures/bullmq");
-    assert!(
-        toml.contains(&*shop.join("web.mjs").to_string_lossy()),
-        "{toml}"
-    );
-    std::fs::write(dir.path().join("spul.toml"), toml).unwrap();
-    dir
-}
-
-/// Passes over a test, once it is clear that this machine has no Redis.
-fn cannot_run_redis(e: &Error) {
-    let required = std::env::var("SPUL_REQUIRE_REDIS").as_deref() == Ok("1");
-    let cannot = e.message.contains("no Redis found");
-    assert!(cannot && !required, "{}", e.message);
-    eprintln!("skipped: {}", e.message);
-}
-
-#[tokio::test]
-async fn a_bullmq_job_runs_before_its_request_settles_or_when_the_clock_gets_there() {
-    let dir = shop_on_bullmq();
-    let api = match start(dir.path()).await {
-        Ok(api) => api,
-        Err(e) => return cannot_run_redis(&e),
-    };
-    let done = |step: &str| (format!("{step} mail"), 0);
-    let now = [done("queued"), done("started"), done("finished")];
-    let ada = json!({"email": "ada@example.com"});
-    let first = api.post("/orders", ada.clone()).await;
-    assert_eq!(on_queues(&api), now);
-
-    let later = json!({"email": "ada@example.com", "hours": 2});
-    api.post("/reminders", later).await;
-    assert_eq!(on_queues(&api).len(), 4);
-    let clock = api.call(Method::ClockNow, json!({})).await.unwrap();
-    let due = clock["next_due"].as_u64().unwrap() - clock["t"].as_u64().unwrap();
-    assert_eq!(due / 1_000_000_000, 7200, "{clock:#}");
-    let params = json!({"ms": 3 * 3_600_000});
-    api.call(Method::ClockAdvance, params).await.unwrap();
-    let step = |step: &str, at: u64| (format!("{step} mail"), at);
-    let then = [
-        step("queued", 0),
-        step("started", 7200),
-        step("finished", 7200),
-    ];
-    assert_eq!(on_queues(&api)[3..], then);
-
-    // Another session has a server of its own, which is empty: its first job
-    // is the first there is.
-    let dir = shop_on_bullmq();
-    let other = start(dir.path()).await.unwrap();
-    assert_eq!(other.post("/orders", ada).await, first);
-    assert_eq!(other.end().await.outcome, RunOutcome::Pass);
-    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
-}
-
-#[tokio::test]
-async fn a_shops_own_commands_to_redis_are_recorded_and_wait_by_the_clock() {
-    let dir = shop_on_bullmq();
-    let config = dir.path().join("spul.toml");
-    let toml = std::fs::read_to_string(&config).unwrap();
-    let toml = toml
-        .replace("fixtures/bullmq", "fixtures/redis")
-        .replace("web.mjs", "ioredis.mjs");
-    let toml: Vec<&str> = toml.lines().filter(|l| !l.contains("workers")).collect();
-    std::fs::write(&config, toml.join("\n")).unwrap();
-    let mut runs = Vec::new();
-    for _ in 0..2 {
-        let api = match start(dir.path()).await {
-            Ok(api) => api,
-            Err(e) => return cannot_run_redis(&e),
-        };
-        api.post("/carts", json!({"cart": 1, "items": {"cup": 2}}))
-            .await;
-        api.post("/checkout", json!({"cart": 1})).await;
-        api.post("/parcels/wait", json!({"seconds": 90})).await;
-        let params = json!({"ms": 90_000});
-        api.call(Method::ClockAdvance, params).await.unwrap();
-        let events = api.events(Stream::Service);
-        let asked = events.iter().filter(|e| e.body["kind"] == "query");
-        let asked: Vec<_> = asked
-            .map(|e| {
-                let [database, statement] = ["database", "statement"].map(|it| &e.body[it]);
-                format!("{database} {statement} {}", e.body["rows"]).replace('"', "")
-            })
-            .collect();
-        let wanted = [
-            "jobs HSET cart:1 1",
-            "jobs HGETALL cart:1 2",
-            "jobs WATCH cart:1 1",
-            "jobs RPUSH orders 1",
-            "jobs DEL cart:1 1",
-            "jobs BLPOP parcels 0",
-        ];
-        assert_eq!(asked, wanted);
-        assert_eq!(api.end().await.outcome, RunOutcome::Pass);
-        let run = api.store.run_info(&api.run).unwrap();
-        runs.push((run, api.store.events(&api.run, &Query::default()).unwrap()));
-    }
-    let side = |i: usize| spul_diverge::Side {
-        run: &runs[i].0,
-        events: &runs[i].1,
-    };
-    let result = spul_diverge::compare(side(0), side(1));
-    assert!(result.first.is_none(), "{result:?}");
-}
-
-#[tokio::test]
-async fn a_service_has_databases_on_postgres_and_redis_at_once() {
-    let bin = std::env::var_os("SPUL_POSTGRES_BIN").unwrap_or_default();
-    let psql = Path::new(&bin).join("psql");
-    let psql = psql.display();
-    let dir = repo(
-        BOTH,
-        &format!(
-            "database = [\"orders\", \"queue\"]\nenv = {{ PSQL = '{psql}' }}\n\n\
-             [databases.orders]\nengine = \"postgres\"\nmigrations = \"db\"\n\n\
-             [databases.queue]\nengine = \"redis\"\nvariable = \"QUEUE_URL\""
-        ),
-    );
-    std::fs::create_dir(dir.path().join("db")).unwrap();
-    let api = match start(dir.path()).await {
-        Ok(api) => api,
-        Err(e) if e.message.contains("no Redis found") => return cannot_run_redis(&e),
-        Err(e) => return cannot_run_postgres(&e),
-    };
-    let reply = api.send("pricing", "GET", "/ping").await;
-    assert_eq!(reply["body"], json!({"orders": "1", "queue": "+PONG"}));
-    assert_eq!(api.end().await.outcome, RunOutcome::Pass);
-}
-
-#[tokio::test]
-async fn two_runs_with_bullmq_jobs_record_the_same_timeline() {
-    let dir = shop_on_bullmq();
-    let mut runs = Vec::new();
-    for _ in 0..2 {
-        let api = match start(dir.path()).await {
-            Ok(api) => api,
-            Err(e) => return cannot_run_redis(&e),
-        };
-        for email in ["ada@example.com", "bounces@example.com"] {
-            api.post("/orders", json!({ "email": email })).await;
-        }
-        api.post("/packages", json!({"parts": ["cup", "saucer"]}))
-            .await;
-        let ada = json!({"email": "ada@example.com", "hours": 1});
-        api.post("/reminders", ada).await;
-        let params = json!({"ms": 7_200_000});
-        api.call(Method::ClockAdvance, params).await.unwrap();
-        assert_eq!(api.end().await.outcome, RunOutcome::Pass);
-        let run = api.store.run_info(&api.run).unwrap();
-        let events = api.store.events(&api.run, &Query::default()).unwrap();
-        runs.push((run, events));
-    }
-    let side = |i: usize| spul_diverge::Side {
-        run: &runs[i].0,
-        events: &runs[i].1,
-    };
-    let result = spul_diverge::compare(side(0), side(1));
-    assert!(result.first.is_none(), "{result:?}");
 }
 
 #[tokio::test]

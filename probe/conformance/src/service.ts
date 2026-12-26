@@ -2,7 +2,7 @@
 // to it over HTTP. The fixture listens on a port of its own choosing and
 // prints `listening <port>` once it does.
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { request } from "node:http";
 import { createInterface } from "node:readline";
 import type { ProbeUnderTest } from "./probes.ts";
@@ -11,35 +11,6 @@ export interface Response {
   status: number;
   body: string;
 }
-
-const windows = process.platform === "win32";
-
-/** The services that were started and not stopped yet. */
-const running = new Set<ChildProcess>();
-
-/**
- * Ends a service and every process that it started, as Spul does. One that
- * BullMQ runs a job in never ends by itself once its parent is gone.
- */
-function end(child: ChildProcess): void {
-  if (!running.delete(child) || child.pid === undefined) return;
-  if (windows) {
-    // Found by their parent, so while the service still runs.
-    if (spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" }).status !== 0) child.kill();
-    return;
-  }
-  try {
-    process.kill(-child.pid, "SIGKILL");
-  } catch (error) {
-    // None is left, or on macOS only some that have ended already.
-    const { code } = error as NodeJS.ErrnoException;
-    if (code !== "ESRCH" && code !== "EPERM") throw error;
-  }
-}
-
-// A service leads a process group of its own, so Ctrl-C does not reach it.
-process.once("exit", () => running.forEach(end));
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) process.once(signal, () => process.exit(1));
 
 export class Service {
   readonly child: ChildProcess;
@@ -63,8 +34,7 @@ export class Service {
     }
     const full = options.probe === false ? base : probe.load(base);
     const [program, ...args] = probe.start as [string, ...string[]];
-    const child = spawn(program, args, { env: full, stdio: ["ignore", "pipe", "pipe"], detached: !windows });
-    running.add(child);
+    const child = spawn(program, args, { env: full, stdio: ["ignore", "pipe", "pipe"] });
     const output: string[] = [];
     return new Promise((resolve, reject) => {
       const lines = createInterface({ input: child.stdout! });
@@ -74,12 +44,7 @@ export class Service {
         const m = /^listening (\d+)$/.exec(line);
         if (m) resolve(new Service(child, Number(m[1]), output));
       });
-      child.once("exit", (code) => {
-        // On Windows nothing leads to its children any more, so they stay.
-        if (!windows) end(child);
-        running.delete(child);
-        reject(new Error(`the service exited (${code}) before listening:\n${output.join("\n")}`));
-      });
+      child.once("exit", (code) => reject(new Error(`the service exited (${code}) before listening:\n${output.join("\n")}`)));
       child.once("error", reject);
     });
   }
@@ -102,24 +67,15 @@ export class Service {
         res.on("data", (chunk: string) => (body += chunk));
         res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
       });
-      req.on("error", (error) => {
-        // A service that has gone says why in what it printed.
-        const said = () => `${error.message}; the service ${this.#state()}, and printed:\n${this.output.join("\n")}`;
-        setTimeout(() => reject(new Error(said(), { cause: error })), 200);
-      });
+      req.on("error", reject);
       req.end(body);
     });
-  }
-
-  #state(): string {
-    const { exitCode, signalCode } = this.child;
-    return exitCode === null && signalCode === null ? "still runs" : `exited (${exitCode ?? signalCode})`;
   }
 
   async stop(): Promise<void> {
     if (this.child.exitCode !== null || this.child.signalCode !== null) return;
     const exited = new Promise<void>((resolve) => this.child.once("exit", () => resolve()));
-    end(this.child);
+    this.child.kill("SIGKILL");
     await exited;
   }
 }

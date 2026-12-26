@@ -15,7 +15,8 @@ class _AfterImport(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path=None, target=None):
         # The hook stays until the module has run: looking for a module
         # does not import it, and an import can fail and be tried again.
-        if name not in self.hooks or name in sys.modules:
+        hook = self.hooks.get(name)
+        if hook is None or name in sys.modules:
             return None
         for finder in sys.meta_path:
             find = getattr(finder, "find_spec", None)
@@ -28,13 +29,14 @@ class _AfterImport(importlib.abc.MetaPathFinder):
             return None
         if spec.loader is None or not hasattr(spec.loader, "exec_module"):
             return spec
-        spec.loader = _HookedLoader(spec.loader)
+        spec.loader = _HookedLoader(spec.loader, hook)
         return spec
 
 
 class _HookedLoader(importlib.abc.Loader):
-    def __init__(self, loader):
+    def __init__(self, loader, hook):
         self._loader = loader
+        self._hook = hook
 
     def __getattr__(self, name):
         return getattr(self._loader, name)
@@ -44,8 +46,9 @@ class _HookedLoader(importlib.abc.Loader):
 
     def exec_module(self, module):
         self._loader.exec_module(module)
-        for hook in _after_import.hooks.pop(module.__name__, ()):
-            _run_hook(hook, module)
+        if _after_import is not None and _after_import.hooks.get(module.__name__) is self._hook:
+            del _after_import.hooks[module.__name__]
+            _run_hook(self._hook, module)
 
 
 _after_import = None
@@ -72,4 +75,4 @@ def after_import(name, hook):
     if _after_import is None:
         _after_import = _AfterImport()
         sys.meta_path.insert(0, _after_import)
-    _after_import.hooks.setdefault(name, []).append(hook)
+    _after_import.hooks[name] = hook

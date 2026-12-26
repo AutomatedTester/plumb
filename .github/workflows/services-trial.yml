@@ -24,13 +24,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { shared-key: spul-windows, save-if: false }
       - uses: taiki-e/install-action@nextest
-      - name: Databases built by a command
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - name: pg-boss, many times
         run: |
           mkdir -p out
-          echo "SPUL_POSTGRES_BIN=$PGBIN" >> "$GITHUB_ENV"
           export SPUL_POSTGRES_BIN="$PGBIN"
-          for i in 1 2; do cargo test -p spul-service --test postgres a_socket >> out/pg.log 2>&1 || true; done
-          grep -aE "FAILED|panicked|^error|test result|leaves_running|stopping_ends|dead_link" -A3 out/pg.log | cut -c1-600 | head -150
+          npm run build -w client/ts -w probe/node
+          cargo test -p spul-engine --test slices --no-run
+          for k in 1 2 3 4; do (
+            end=$((SECONDS + 1300)); i=0
+            while [ $SECONDS -lt $end ]; do i=$((i+1)); cargo test -q -p spul-engine --test slices pg_boss -- --nocapture --test-threads 1 > out/$k-$i.log 2>&1 || true; done ) & done; wait
+          echo "runs: $(ls out | wc -l)"
+          cat out/*.log | grep -aE "test result" | cut -c1-60 | sort | uniq -c
+          grep -alE "STUCK|panicked" out/*.log | head -20
+          cat out/*.log | grep -aE "^TIME" | sed -E 's/^TIME ([^ ]+) ([A-Za-z]+).*/\2 \1/' | grep -vE " [0-9.]+(ms|µs)$" | sort | tail -60
+          grep -ahE "STUCK|panicked|no answer" -A2 out/*.log | cut -c1-400 | head -60
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: out, path: out }

@@ -20,8 +20,8 @@ interface ServiceFields {
   /** A path Spul polls with GET until it answers 2xx; without it, ready once the port accepts connections. */
   ready?: string;
   env?: Record<string, string>;
-  /** One or more keys of ServicesConfig.databases; Spul sets each one's variable. */
-  database?: string | [string, ...string[]];
+  /** A key of ServicesConfig.databases; Spul sets DATABASE_URL. */
+  database?: string;
   periodic?: PeriodicWork[];
 }
 
@@ -46,11 +46,6 @@ export interface Migrate {
 }
 
 interface DatabaseFields {
-  /** The variable that carries its URL; DATABASE_URL for postgres and REDIS_URL for redis when absent. */
-  variable?: string;
-}
-
-interface PostgresFields extends DatabaseFields {
   engine: "postgres";
   /** Further databases that belong to this one: each a name, by the variable that carries its URL. */
   also?: Record<string, string>;
@@ -58,19 +53,9 @@ interface PostgresFields extends DatabaseFields {
   seed?: string;
 }
 
-/** A Redis database, which starts empty. */
-interface RedisFields extends DatabaseFields {
-  engine: "redis";
-}
-
-/**
- * A database Spul runs. A Postgres one is built by a directory of files
- * applied in name order or by the project's own command.
- */
-export type Database =
-  | (PostgresFields &
-      ({ migrations: string; migrate?: never } | { migrate: Migrate; migrations?: never }))
-  | RedisFields;
+/** A database Spul runs, built by a directory of files applied in name order or by the project's own command. */
+export type Database = DatabaseFields &
+  ({ migrations: string; migrate?: never } | { migrate: Migrate; migrations?: never });
 
 /** The three tables, as they sit side by side in spul.toml. */
 export interface ServicesConfig {
