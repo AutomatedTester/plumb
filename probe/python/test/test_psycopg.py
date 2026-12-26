@@ -69,10 +69,10 @@ def execute(kind, *args, **kwargs):
 """ % SRC
 
 
-def run(code):
+def run(code, prelude=PRELUDE):
     """Runs ``code`` after the prelude; returns the JSON it prints."""
     out = subprocess.run(
-        [sys.executable, "-c", PRELUDE + textwrap.dedent(code)],
+        [sys.executable, "-c", prelude + textwrap.dedent(code)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -170,3 +170,69 @@ def test_a_query_that_fails_is_not_recorded_nor_left_as_work():
         """
     )
     assert out == ["gone", [], []]
+
+
+CONNECT = {
+    "Connection": "psycopg.Connection.connect(conninfo)",
+    "AsyncConnection": "run(psycopg.AsyncConnection.connect(conninfo))",
+    # Until one of a pool's connections is free.
+    "ConnectionPool": "psycopg_pool.ConnectionPool(conninfo, open=True).getconn(timeout=2)",
+    "AsyncConnectionPool": "run(from_pool())",
+}
+
+
+@pytest.mark.parametrize("kind", CONNECT)
+def test_the_wait_for_a_connection_outlives_a_move_of_the_clock(kind):
+    # The server answers in real time, so how long to wait for it is real
+    # time too: a minute that a test moves the clock is no slow server.
+    moved, error, took = run(
+        """
+        import asyncio, json, os, socket, sys, threading
+        sys.path.insert(0, SRC)
+        from spul_probe import _clock
+
+        class Hooks:
+            busy = staticmethod(lambda: False)
+            begin = staticmethod(lambda id: lambda: None)
+            changed = staticmethod(lambda: None)
+
+        # As in a service, where the clock is there before psycopg is.
+        clock = _clock.VirtualClock(1000.0, 7, Hooks())
+        _clock.install(clock, lambda api, detail=None: None)
+        import psycopg, psycopg_pool
+
+        server = socket.create_server(("127.0.0.1", 0))
+        conninfo = "host=127.0.0.1 port=%d user=postgres sslmode=disable connect_timeout=2" % server.getsockname()[1]
+        ended = []
+
+        def run(connecting):
+            asyncio.SelectorEventLoop().run_until_complete(connecting)
+
+        async def from_pool():
+            pool = psycopg_pool.AsyncConnectionPool(conninfo, open=False)
+            await pool.open()
+            await pool.getconn(timeout=2)
+
+        def connect():
+            began = _clock._real_monotonic()
+            try:
+                CONNECT
+            except psycopg.OperationalError as e:
+                ended.append(type(e).__name__)
+            ended.append(_clock._real_monotonic() - began)
+
+        thread = threading.Thread(target=connect, daemon=True)
+        thread.start()
+        taken = server.accept()
+        clock.advance(61_000.0)
+        thread.join(0.5)
+        moved = list(ended)
+        thread.join(10)
+        print(json.dumps([moved, *(ended or ["still connecting", 0])]), flush=True)
+        os._exit(0)  # Without waiting for the pool's own threads.
+        """.replace("CONNECT", CONNECT[kind]).replace("SRC", repr(SRC)),
+        prelude="",
+    )
+    assert moved == [], "the move ended it"
+    assert error == ("PoolTimeout" if "Pool" in kind else "ConnectionTimeout")
+    assert 1.5 < took < 9
