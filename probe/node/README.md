@@ -101,7 +101,8 @@ deleted, resumed or retried:
   for good is followed to its dead letter queue.
 - Workers look for jobs every 50 ms of real time, whatever `pollingInterval`
   says. pg-boss's maintenance and heartbeats run as the clock passes them, but
-  no session waits for them, and its own statements are not recorded.
+  no session waits for them. What it asks of the database for itself is not
+  recorded, through a pool of its own or the application's.
 - Job ids are seeded, except those `upsert`, `flow` and schedules make.
 
 pg-boss bundled into the application's own files, as the build of a Next.js
