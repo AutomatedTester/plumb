@@ -89,7 +89,7 @@ pub struct FaultMatch {
 }
 
 /// One declared fault. See `spec/world.md`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fault {
     /// Each matching call is answered `ms` later on the world's clock.
@@ -103,6 +103,26 @@ pub enum Fault {
     Drop {
         #[serde(rename = "match")]
         matches: FaultMatch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        times: Option<u64>,
+    },
+    /// The first `times` matching calls (all without it) get this answer
+    /// before they reach the receiver. At most one of `body` and `json`.
+    Answer {
+        #[serde(rename = "match")]
+        matches: FaultMatch,
+        status: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        /// Any JSON value, `null` included.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        json: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         times: Option<u64>,
     },

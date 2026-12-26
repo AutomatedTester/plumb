@@ -294,6 +294,7 @@ fn faults_a_browser(world: &World) -> bool {
     world.faults.iter().flatten().any(|fault| match fault {
         Fault::Latency { matches, .. }
         | Fault::Drop { matches, .. }
+        | Fault::Answer { matches, .. }
         | Fault::Reorder { matches, .. } => {
             matches.from.as_deref().map_or(true, |from| from == BROWSER)
         }
