@@ -716,3 +716,47 @@ engine = "postgres"
 command = ["node", "node_modules/drizzle-kit/bin.cjs", "migrate"]
 dir = "examples/shop-nuxt"
 inputs = ["examples/shop-nuxt/drizzle.config.ts", "examples/shop-nuxt/server/database", "examples/shop-nuxt/pnpm-lock.yaml"]
+
+# The shops' order summaries, each mounted alone, as its own bundler builds it.
+[components.shop-react-order-summary]
+module = "examples/shop-react/src/components/Totals.tsx"
+export = "Totals"
+harness = "react"
+css = ["examples/shop-react/src/index.css"]
+tests = ["examples/shop/stacks/react/order-summary.component.ts"]
+
+[components.shop-vue-order-summary]
+module = "examples/shop-vue/src/components/OrderSummary.vue"
+harness = "vue"
+tests = ["examples/shop/stacks/vue/order-summary.component.ts"]
+
+[components.shop-angular-order-summary]
+module = "examples/shop-angular/src/app/shared/order-summary.ts"
+export = "OrderSummary"
+harness = "angular"
+tests = ["examples/shop/stacks/angular/order-summary.component.ts"]
+
+[components.shop-next-order-summary]
+module = "examples/shop-next/src/components/order-summary.tsx"
+export = "OrderSummary"
+harness = "react"
+bundler = "vite"
+config = "examples/shop-next/vitest.config.ts"
+css = ["examples/shop-next/src/app/globals.css"]
+tests = ["examples/shop/stacks/next/order-summary.component.ts"]
+
+[build.targets."component:shop-react-order-summary"]
+deps = ["cargo:spul", "npm:shop-react"]
+world = true
+
+[build.targets."component:shop-vue-order-summary"]
+deps = ["cargo:spul", "npm:shop-vue"]
+world = true
+
+[build.targets."component:shop-angular-order-summary"]
+deps = ["cargo:spul", "npm:shop-angular"]
+world = true
+
+[build.targets."component:shop-next-order-summary"]
+deps = ["cargo:spul", "npm:shop-next"]
+world = true
