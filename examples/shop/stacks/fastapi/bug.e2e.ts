@@ -9,5 +9,5 @@ pricingBug(
     was: "select(Discount).where(Discount.code == code)).all()",
     now: "select(Discount).where(Discount.code == code).limit(1)).all()",
   },
-  /because service:shop-fastapi's query SELECT .*discount.* while it answered .*: statement is .*LIMIT/,
+  /because service:shop-fastapi's query SELECT .* FROM discount .* while it answered PUT \/api\/carts\/1\/code: rows is 1, was 2/,
 );
