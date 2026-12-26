@@ -42,15 +42,31 @@ class Clock {
   }
 }
 
-const db = Object.freeze({ executeSql: (text, values) => pool.query(text, values) });
+let down = false;
+const db = Object.freeze({
+  async executeSql(text, values) {
+    if (down) {
+      down = false;
+      throw new Error("the database is down");
+    }
+    return pool.query(text, values);
+  },
+});
 const clock = Object.freeze(new Clock());
 const boss = new Shop({ db, clock });
-boss.on("error", (error) => console.error(error));
+boss.on("error", (error) => pool.query("INSERT INTO undelivered (email) VALUES ($1)", [error.message]));
 await boss.start();
 await boss.createQueue("receipt");
-await boss.work("receipt", { pollingIntervalSeconds: 0.5 }, async () => {});
+await boss.work("receipt", { pollingIntervalSeconds: 0.5 }, async () => {
+  await pool.query("UPDATE orders SET receipt_sent = true");
+  await boss.getDb().executeSql("SELECT count(*) FROM orders");
+});
 
-const server = createServer(async (_req, res) => {
+const server = createServer(async (req, res) => {
+  if (req.url === "/outages") {
+    down = true;
+    return res.end("{}");
+  }
   res.end(JSON.stringify({ job: await boss.send("receipt", {}) }));
 });
 server.listen(Number(process.env.PORT), "127.0.0.1", () => console.log(`listening ${server.address().port}`));
