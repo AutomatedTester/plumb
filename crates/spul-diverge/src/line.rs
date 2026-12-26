@@ -15,7 +15,9 @@ const MAX_PART: usize = 100;
 /// The longest the whole line runs.
 const MAX_LINE: usize = 300;
 /// The longest a cause runs.
-const MAX_CAUSE: usize = 200;
+const MAX_CAUSE: usize = 300;
+/// How much of a long text is shown before the place where it differs.
+const BEFORE_DIFFERENCE: usize = 40;
 /// The longest the whole line runs with its causes.
 const MAX_WITH_CAUSES: usize = 700;
 
@@ -47,6 +49,23 @@ fn value(v: Option<&Value>) -> String {
         return "absent".into();
     };
     cut(&v.to_string(), MAX_VALUE)
+}
+
+/// The two sides of a difference, each as [`value`]. Of long texts that are
+/// the same up to where they would be cut, the part around the difference.
+fn values(x: Option<&Value>, y: Option<&Value>) -> (String, String) {
+    if let (Some(Value::String(a)), Some(Value::String(b))) = (x, y) {
+        let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+        if same + BEFORE_DIFFERENCE / 2 > MAX_VALUE {
+            let from = same - BEFORE_DIFFERENCE;
+            let around = |s: &str| {
+                let part: String = s.chars().skip(from).collect();
+                value(Some(&Value::String(format!("…{part}"))))
+            };
+            return (around(a), around(b));
+        }
+    }
+    (value(x), value(y))
 }
 
 /// A string field, cut to [`MAX_PART`].
@@ -167,15 +186,43 @@ fn one_line(s: String) -> String {
     cut(&s.replace(['\n', '\r'], " "), MAX_LINE)
 }
 
+/// The request that a service was answering when `e`, one of its queries,
+/// ran: the last it had received by then in the same span of `events`.
+pub(crate) fn request_of<'a>(e: &Event, events: &[&'a Event]) -> Option<&'a Event> {
+    let is = |e: &Event, field: &str, what: &str| e.body[field] == what;
+    let origin = e.origin.as_ref()?;
+    if e.stream != Stream::Service || !is(e, "kind", "query") || origin.span_id.is_none() {
+        return None;
+    }
+    let before = events.iter().rev().filter(|r| r.seq < e.seq);
+    let mut received = before.filter(|r| {
+        r.stream == Stream::Service && is(r, "kind", "request") && is(r, "phase", "received")
+    });
+    received
+        .find(|r| {
+            r.origin.as_ref().is_some_and(|o| {
+                (&o.process, &o.trace_id, &o.span_id)
+                    == (&origin.process, &origin.trace_id, &origin.span_id)
+            })
+        })
+        .copied()
+}
+
 /// A cause in one line: `service:pricing's query SELECT ...: rows is 2, was
 /// 1`. Each side is an event with what the comparison compared of it.
+/// `request` is the one a query was for, when no other cause names it.
 pub(crate) fn cause(
+    request: Option<&Event>,
     event: Option<(&Event, &Value)>,
     counterpart: Option<(&Event, &Value)>,
 ) -> String {
+    let during = request.map_or(String::new(), |r| {
+        let part = |field| text(&r.body, field).unwrap_or_default();
+        format!(" while it answered {} {}", part("method"), part("path"))
+    });
     let named = |e: &Event, words: String| match (e.stream, &e.origin) {
         // A service event's words name its process already.
-        (Stream::Service, _) | (_, None) => words,
+        (Stream::Service, _) | (_, None) => words + &during,
         (_, Some(o)) => format!("{}'s {words}", o.process),
     };
     let line = match (event, counterpart) {
@@ -184,7 +231,8 @@ pub(crate) fn cause(
             match first_difference(x, y) {
                 Some((path, x, y)) => {
                     let path = cut(&path, MAX_PART);
-                    format!("{lead}: {path} is {}, was {}", value(x), value(y))
+                    let (x, y) = values(x, y);
+                    format!("{lead}: {path} is {x}, was {y}")
                 }
                 None => format!("{lead} differs"),
             }
@@ -252,10 +300,9 @@ pub(crate) fn report(
                 Some((path, x, y)) => {
                     let path = cut(&path, MAX_PART);
                     let lead = subject(e).map_or(String::new(), |s| format!("{s}: "));
+                    let (x, y) = values(x, y);
                     format!(
-                        "{at}: {lead}{path} is {}; the baseline {baseline} had {} at event {}",
-                        value(x),
-                        value(y),
+                        "{at}: {lead}{path} is {x}; the baseline {baseline} had {y} at event {}",
                         c.seq
                     )
                 }

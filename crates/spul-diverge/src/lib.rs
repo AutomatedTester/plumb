@@ -581,15 +581,32 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
         }
         both
     };
+    // The spans that a request among the differences, or its answer, names.
+    let differing = behind.iter().map(|d| (d.run, d.baseline));
+    let requests: HashSet<&str> = differing
+        .chain([(at_a, at_b)])
+        .flat_map(|(i, j)| [i.map(|i| a[i]), j.map(|j| b[j])])
+        .flatten()
+        .filter(|e| e.stream == Stream::Network || e.body["kind"] == "request")
+        .filter_map(|e| e.origin.as_ref()?.span_id.as_deref())
+        .collect();
+    let request = |e: &Event, events: &[&Event]| {
+        let span = e.origin.as_ref()?.span_id.as_deref()?;
+        (!requests.contains(span)).then(|| line::request_of(e, events).cloned())?
+    };
     let causes: Vec<Cause> = behind
         .iter()
         .map(|d| {
             let (x, y) = show(d.run, d.baseline);
             let (e, c) = (d.run.map(|i| a[i]), d.baseline.map(|j| b[j]));
+            let request = match (e, c) {
+                (Some(e), _) => request(e, &a),
+                (None, c) => c.and_then(|c| request(c, &b)),
+            };
             let of = e.or(c).and_then(|e| e.origin.as_ref());
             Cause {
                 process: of.map_or_else(String::new, |o| o.process.clone()),
-                line: line::cause(e.zip(x.as_ref()), c.zip(y.as_ref())),
+                line: line::cause(request.as_ref(), e.zip(x.as_ref()), c.zip(y.as_ref())),
                 seq: e.map(|e| e.seq),
                 baseline_seq: c.map(|c| c.seq),
             }
