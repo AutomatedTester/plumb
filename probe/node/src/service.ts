@@ -250,7 +250,7 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
   const pgBossOwn = (client: { connectionParameters?: { application_name?: unknown } }) =>
     /^pgboss(:|$)/.test(String(client.connectionParameters?.application_name));
   const quiet = (client: object) => (asking.getStore() ?? (pgBossOwn(client) ? "pg-boss" : "application")) === "pg-boss";
-  onModule("pg", (pg: { Client: { prototype: object } }) => instrumentPg(pg, { ...httpProbe, quiet }));
+  onModule("pg", (pg: Parameters<typeof instrumentPg>[0]) => instrumentPg(pg, { ...httpProbe, quiet }));
   const steps = jobSteps(jobProbe);
   // A generator of its own, so that a job sent does not change what the
   // application draws next.
