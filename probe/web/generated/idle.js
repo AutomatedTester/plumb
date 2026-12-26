@@ -28,6 +28,9 @@ var __spulIdle = (() => {
     MOVING_MS: () => MOVING_MS,
     SCROLL_QUIET_FRAMES: () => SCROLL_QUIET_FRAMES,
     SETTING_OFF_MS: () => SETTING_OFF_MS,
+    TASK_CHECKS: () => TASK_CHECKS,
+    TASK_CHECK_MS: () => TASK_CHECK_MS,
+    TASK_HOPS: () => TASK_HOPS,
     TIMER_HORIZON_MS: () => TIMER_HORIZON_MS,
     WHEEL_FRAMES: () => WHEEL_FRAMES,
     WHEEL_SCROLL_FRAMES: () => WHEEL_SCROLL_FRAMES,
@@ -51,7 +54,8 @@ var __spulIdle = (() => {
     };
   }
   function taskQueue(win) {
-    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const { __spulProbe: probe } = win;
+    const Channel = probe?.MessageChannel ?? win.MessageChannel ?? globalThis.MessageChannel;
     const channel = new Channel();
     const queue = [];
     channel.port1.onmessage = () => queue.shift()?.();
@@ -258,6 +262,112 @@ var __spulIdle = (() => {
     doc.addEventListener?.("load", settled, { capture: true });
     doc.addEventListener?.("error", settled, { capture: true });
   }
+  var TASK_HOPS = 1e3;
+  var TASK_CHECK_MS = 500;
+  var TASK_CHECKS = 8;
+  function trackTasks(win, tracker, setTimeout) {
+    const Native = win.MessageChannel;
+    if (!Native) return;
+    const probe = probeGlobal(win);
+    if (probe.MessageChannel) return;
+    probe.MessageChannel = Native;
+    const task = taskQueue(win);
+    const waiting = /* @__PURE__ */ new Set();
+    let end;
+    let background = false;
+    let hops = 0;
+    let checks = 0;
+    let arrivedSincePost = false;
+    let looking = false;
+    const letGo = () => {
+      end?.();
+      end = void 0;
+    };
+    const done = (posts) => {
+      posts.onTheirWay = 0;
+      if (!waiting.delete(posts) || waiting.size > 0) return;
+      letGo();
+      background = false;
+      hops = 0;
+      checks = 0;
+    };
+    const look = () => {
+      looking = true;
+      setTimeout(() => {
+        looking = false;
+        for (const posts of [...waiting]) {
+          if (posts.overdue && !posts.arrived) {
+            posts.lost = true;
+            done(posts);
+          }
+          posts.overdue = !posts.arrived;
+          posts.arrived = false;
+        }
+        if (waiting.size === 0) return;
+        if (++checks >= TASK_CHECKS) background = true;
+        if (background) letGo();
+        look();
+      }, TASK_CHECK_MS);
+    };
+    const posted = (posts) => {
+      posts.onTheirWay++;
+      if (!waiting.has(posts)) {
+        waiting.add(posts);
+        posts.arrived = posts.overdue = false;
+      }
+      if (arrivedSincePost && ++hops >= TASK_HOPS) background = true;
+      arrivedSincePost = false;
+      if (background) letGo();
+      else end ??= tracker.begin("task");
+      if (!looking) look();
+    };
+    const arrived = (posts) => {
+      posts.lost = false;
+      if (!waiting.has(posts)) return;
+      posts.arrived = arrivedSincePost = true;
+      if (--posts.onTheirWay > 0) return;
+      posts.onTheirWay = 0;
+      task(() => {
+        if (posts.onTheirWay === 0) done(posts);
+      });
+    };
+    win.addEventListener("pageshow", (e) => {
+      if (e?.persisted) [...waiting].forEach(done);
+    });
+    const replace = (port, name, then) => {
+      const native = port[name];
+      const value = {
+        [name](...args) {
+          native.apply(port, args);
+          then();
+        }
+      }[name];
+      Object.defineProperty(port, name, { value, configurable: true, writable: true });
+    };
+    win.MessageChannel = new Proxy(Native, {
+      construct(target, args, newTarget) {
+        const channel = Reflect.construct(target, args, newTarget);
+        const { port1, port2 } = channel;
+        let closed = false;
+        for (const [from, to] of [[port1, port2], [port2, port1]]) {
+          const posts = { onTheirWay: 0, arrived: false, overdue: false, lost: false };
+          let started = false;
+          replace(from, "postMessage", () => {
+            if (!closed && !posts.lost && (started || to.onmessage)) posted(posts);
+          });
+          replace(to, "start", () => started = true);
+          for (const port of [from, to]) {
+            replace(port, "close", () => {
+              closed = true;
+              done(posts);
+            });
+          }
+          to.addEventListener("message", () => arrived(posts));
+        }
+        return channel;
+      }
+    });
+  }
   var COMMITTING_INPUTS = ["pointerdown", "keydown", "wheel"];
   var SETTING_OFF_MS = 64;
   var MOVING_MS = 1e3;
@@ -443,6 +553,7 @@ var __spulIdle = (() => {
     const frame = nextFrame(win, raf, setTimeout);
     const later = (cb) => isChild || win.document?.hidden ? void setTimeout(cb, 16) : frame(cb);
     if (!virtual) trackTimers(win, tracker, setTimeout, clearTimeout, raf, frame);
+    trackTasks(win, tracker, setTimeout);
     trackImages(win, tracker, later);
     const getAnimations = win.document?.getAnimations;
     if (getAnimations) {
