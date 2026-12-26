@@ -1,4 +1,4 @@
-# A trial, not for merging: how often the runner's Postgres drops a new connection, and why.
+# A trial, not for merging: why the Rails shop's own tests now and then lose a new connection to Postgres.
 name: Lead's Windows trial
 on:
   push:
@@ -14,23 +14,42 @@ defaults:
 jobs:
   trial:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
     steps:
-      - run: powershell -Command 'Get-Service postgresql* | Set-Service -StartupType Manual -PassThru | Start-Service'
-      - name: Connect again and again
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-p6ndi6-all }
+      - uses: ./.github/actions/setup-shop
+        with: { shop: examples/shop-rails }
+      - name: Have Postgres write down each connection
         run: |
-          export PGUSER=postgres PGPASSWORD=root PATH="$(cygpath -u "$PGBIN"):$PATH"
-          mkdir -p out
-          psql -Atc "select version()" -c "show log_directory" -c "show data_directory" -c "show logging_collector"
-          powershell -Command "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled" || true
-          one() { local h=$1 n=$2 i bad=0; for i in $(seq $n); do psql -h $h -Atc "select 1" >/dev/null 2>>out/$h-$3.err || bad=$((bad+1)); done; echo "$h worker $3: $bad of $n failed"; }
-          echo "one at a time"; one ::1 1500 a; one 127.0.0.1 1500 a
-          echo "four at a time"; for w in 1 2 3 4; do one ::1 1000 $w & done; wait
-          cat out/*.err | sort | uniq -c | sort -rn | head
+          PATH="$(cygpath -u "$PGBIN"):$PATH"
+          psql -c "alter system set log_connections = on" -c "alter system set log_disconnections = on" -c "alter system set log_min_messages = debug1" -c "select pg_reload_conf()"
+      - run: bundle install --jobs 4
+        working-directory: examples/shop-rails
+      - name: The shop's own tests, again and again
+        working-directory: examples/shop-rails
+        env: { RAILS_ENV: test }
+        run: |
+          bin() { ruby bin/rails "$@"; }
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          bin assets:precompile || true
+          bad=0
+          for i in $(seq 25); do
+            [ $((i % 5)) = 1 ] && { bin db:drop || true; bin db:create; }
+            if ! bin test:all > "$GITHUB_WORKSPACE/out/$i.txt" 2>&1; then
+              bad=$((bad+1)); echo "run $i failed at $(date -u +%T.%N)"; grep -aE -A6 "ConnectionBad|closed the connection|ConnectionNotEstablished" "$GITHUB_WORKSPACE/out/$i.txt" | head -30 || true; tail -3 "$GITHUB_WORKSPACE/out/$i.txt"
+            fi
+          done
+          echo "$bad of 25 runs failed"
       - name: What Postgres said
         if: always()
         run: |
-          D=$(PGUSER=postgres PGPASSWORD=root "$PGBIN/psql" -Atc "show data_directory" | tr -d "\r"); D=$(cygpath -u "$D"); ls -la "$D" "$D"/log || true; cat "$D"/log/* | grep -aiE "487|shared memory|could not|terminated|crash|FATAL|PANIC|exception" | sort | cut -c25-300 | uniq -c | head -60 || true; mkdir -p out; cp -r "$D/log" out/
+          D=$("$PGBIN/psql" -Atc "show data_directory" | tr -d "\r"); D=$(cygpath -u "$D"); cp -r "$D/log" out/
+          cat "$D"/log/* | grep -aiE "487|reattach|shared memory|could not|terminated|crash|FATAL|PANIC|exception" | cut -c25-300 | sort | uniq -c | sort -rn | head -40 || true
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: out, path: out }
+        with: { name: "out-${{ matrix.machine }}", path: out }
