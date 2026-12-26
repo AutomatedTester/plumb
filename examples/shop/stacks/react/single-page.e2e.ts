@@ -29,11 +29,15 @@ test("moving between screens never loads a second page", async () => {
   await shop.addToBasket().tap();
   await shop.menu("Basket").tap();
   await shop.checkOut().tap();
-  await expect(shop.heading("Checkout")).toBeVisible();
+  await shop.deliverTo({ name: "Sam Taylor", address: "1 High Street", town: "Edinburgh", postcode: "EH1 1YZ" });
+  await shop.card("Visa ending 4242, expires 12/2030").tap();
+  await shop.pay("£14.40").tap();
+  await expect(shop.heading("Order 1001")).toBeVisible();
   await shop.menu("Orders").tap();
-  await expect(shop.heading("Orders")).toBeVisible();
+  await shop.order(1001).tap();
+  await expect(shop.heading("Order 1001")).toBeVisible();
   await shop.session.history.once(get("/"));
-  for (const path of ["/products/enamel-mug", "/basket", "/checkout", "/orders"]) {
+  for (const path of ["/products/enamel-mug", "/basket", "/checkout", "/orders", "/orders/1001"]) {
     await shop.session.history.never(get(path));
   }
 });
@@ -72,6 +76,8 @@ test("back returns to the search that was made, and to what it found", async () 
   await shop.session.lifecycle({ event: "back" });
   await expect(shop.product("Enamel mug")).toBeVisible();
   await expect(shop.search()).toHaveValue("");
+  await shop.session.history.once(get("/"));
+  await shop.session.history.never(get("/?q=grinder"));
 });
 
 test("a screen opened directly is the one page that is loaded", async () => {
@@ -113,6 +119,8 @@ test("the answer to an earlier search does not replace a later one's", async () 
   const shop = await open();
   await shop.search().type("mug");
   await shop.startSearch().tap();
+  // The answer is held back, so what was there before still is.
+  await expect(shop.product("Hand grinder")).toBeVisible();
   await shop.search().type("grinder");
   await shop.startSearch().tap();
   await expect(shop.product("Hand grinder")).toBeVisible();
