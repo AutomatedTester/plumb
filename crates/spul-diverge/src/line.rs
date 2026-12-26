@@ -15,7 +15,7 @@ const MAX_PART: usize = 100;
 /// The longest the whole line runs.
 const MAX_LINE: usize = 440;
 /// The longest a cause runs.
-const MAX_CAUSE: usize = 300;
+const MAX_CAUSE: usize = 360;
 /// How much of a long text is shown before the place where it differs, and
 /// the longest that this part runs.
 const BEFORE_DIFFERENCE: usize = 25;
@@ -204,6 +204,8 @@ pub(crate) fn request_of<'a>(e: &Event, events: &[&'a Event]) -> Option<&'a Even
         Some((origin.process.clone(), origin.trace_id.clone()?))
     };
     let own = of(e)?;
+    // With its query: two pages of a list are two requests.
+    let whole = |r: &Event| (r.body["method"].clone(), r.body["path"].clone());
     if e.stream != Stream::Service || e.body["kind"] != "query" {
         return None;
     }
@@ -217,7 +219,7 @@ pub(crate) fn request_of<'a>(e: &Event, events: &[&'a Event]) -> Option<&'a Even
         }
         if r.body["phase"] == "received" {
             open.push(r);
-        } else if let Some(at) = open.iter().position(|o| asked(o) == asked(r)) {
+        } else if let Some(at) = open.iter().position(|o| whole(o) == whole(r)) {
             open.remove(at);
         }
     }
