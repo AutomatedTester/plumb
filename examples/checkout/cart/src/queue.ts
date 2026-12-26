@@ -3,7 +3,7 @@
 // claimed with FOR UPDATE SKIP LOCKED, so one worker runs it at a time. It
 // runs at least once: a crash after its work but before it is marked done
 // runs it again when the service restarts, so handlers are idempotent. The
-// service has one worker, and start() assumes so: it queues again every
+// service has one worker, and recover() assumes so: it queues again every
 // job left running. A failed job waits for retryFailed, which the service
 // runs on a schedule (its periodic work), up to MAX_ATTEMPTS attempts.
 //
