@@ -98,7 +98,7 @@ deps = ["cargo:spul", "npm:shop-next", "npm:@spul/client", "npm:@spul/probe-node
 
 # The Nuxt shop: the suite on its production build (examples/shop-nuxt).
 [build.targets."npm:@spul/shop-nuxt"]
-inputs = ["e2e/src", "examples/shop/suite"]
+inputs = ["e2e/src", "examples/shop/suite", "examples/shop/slow-scripts"]
 deps = ["cargo:spul", "npm:shop-nuxt", "npm:@spul/client", "npm:@spul/probe-node"]
 world = true
 env = [
@@ -387,6 +387,11 @@ response = { status = 202 }
 tests = "@spul/shop-next::slow scripts: *"
 slice = "shop-next-slowly"
 
+# The same shop behind a proxy that holds its scripts.
+[[world.overrides]]
+tests = "@spul/shop-nuxt::* scripts are slow *"
+slice = "shop-nuxt-slow"
+
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
 # on, its port, its database, its declared periodic work and whether it
@@ -424,6 +429,18 @@ migrations = "examples/checkout/db/cart/migrations"
 [databases.pricing]
 engine = "postgres"
 migrations = "examples/checkout/db/pricing/migrations"
+
+# A proxy in front of the Nuxt shop that holds each of its scripts for a
+# moment. It has no probe, so that is real time.
+[services.shop-nuxt-slow]
+start = ["node", "proxy.ts"]
+dir = "examples/shop/slow-scripts"
+runtime = "other"
+port = 4031
+env = { SHOP = "shop-nuxt" }
+
+[slices.shop-nuxt-slow]
+services = ["shop-nuxt", "shop-nuxt-slow"]
 
 # The samples: one small API that takes returns, in several server frameworks
 # (probe/conformance/samples). One suite runs unchanged against each, on a
