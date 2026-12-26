@@ -13,13 +13,17 @@ const MAX_VALUE: usize = 80;
 /// The longest a path, URL or name runs before it is cut.
 const MAX_PART: usize = 100;
 /// The longest the whole line runs.
-const MAX_LINE: usize = 360;
+const MAX_LINE: usize = 440;
 /// The longest a cause runs.
 const MAX_CAUSE: usize = 300;
 /// How much of a long text is shown before the place where it differs, and
 /// the longest that this part runs.
 const BEFORE_DIFFERENCE: usize = 25;
 const MAX_AROUND: usize = 60;
+/// The longest a request's path runs after the query it was for.
+const MAX_PATH: usize = 60;
+/// The longest the line runs before its causes.
+const MAX_BEFORE_CAUSES: usize = 360;
 /// The longest the whole line runs with its causes.
 const MAX_WITH_CAUSES: usize = 700;
 
@@ -53,21 +57,24 @@ fn value(v: Option<&Value>) -> String {
     cut(&v.to_string(), MAX_VALUE)
 }
 
-/// The two sides of a difference, each as [`value`]. Of long texts that are
-/// the same up to where they would be cut, the part around the difference.
+/// The two sides of a difference, each as [`value`]. Of long texts that
+/// would read the same once cut, the part around the difference.
 fn values(x: Option<&Value>, y: Option<&Value>) -> (String, String) {
-    if let (Some(Value::String(a)), Some(Value::String(b))) = (x, y) {
-        let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
-        if same + BEFORE_DIFFERENCE > MAX_VALUE {
-            let from = same - BEFORE_DIFFERENCE;
-            let around = |s: &str| {
-                let part: String = s.chars().skip(from).collect();
-                cut(&json!(format!("…{part}")).to_string(), MAX_AROUND)
-            };
-            return (around(a), around(b));
-        }
+    let whole = (value(x), value(y));
+    let (Some(Value::String(a)), Some(Value::String(b))) = (x, y) else {
+        return whole;
+    };
+    let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+    let before: String = a.chars().take(same).collect();
+    let before = json!(before).to_string().chars().count();
+    if before + BEFORE_DIFFERENCE <= MAX_VALUE || same <= BEFORE_DIFFERENCE {
+        return whole;
     }
-    (value(x), value(y))
+    let around = |s: &str| {
+        let part: String = s.chars().skip(same - BEFORE_DIFFERENCE).collect();
+        cut(&json!(format!("…{part}")).to_string(), MAX_AROUND)
+    };
+    (around(a), around(b))
 }
 
 /// A string field, cut to [`MAX_PART`].
@@ -189,32 +196,52 @@ fn one_line(s: String) -> String {
 }
 
 /// The request that a service was answering when `e`, one of its queries,
-/// ran: the last it had received by then in the same span of `events`.
+/// ran. All that an action asks of a service has one trace and one span, so
+/// where the service was at several requests of the trace, none is named.
 pub(crate) fn request_of<'a>(e: &Event, events: &[&'a Event]) -> Option<&'a Event> {
-    let is = |e: &Event, field: &str, what: &str| e.body[field] == what;
-    let origin = e.origin.as_ref()?;
-    if e.stream != Stream::Service || !is(e, "kind", "query") || origin.span_id.is_none() {
+    let of = |e: &Event| {
+        let origin = e.origin.as_ref()?;
+        Some((origin.process.clone(), origin.trace_id.clone()?))
+    };
+    let own = of(e)?;
+    if e.stream != Stream::Service || e.body["kind"] != "query" {
         return None;
     }
-    let before = events.iter().rev().filter(|r| r.seq < e.seq);
-    let mut received = before.filter(|r| {
-        r.stream == Stream::Service && is(r, "kind", "request") && is(r, "phase", "received")
-    });
-    received
-        .find(|r| {
-            r.origin.as_ref().is_some_and(|o| {
-                (&o.process, &o.trace_id, &o.span_id)
-                    == (&origin.process, &origin.trace_id, &origin.span_id)
-            })
-        })
-        .copied()
+    let mut open: Vec<&Event> = vec![];
+    for &r in events.iter().take_while(|r| r.seq < e.seq) {
+        if r.stream != Stream::Service
+            || r.body["kind"] != "request"
+            || of(r).as_ref() != Some(&own)
+        {
+            continue;
+        }
+        if r.body["phase"] == "received" {
+            open.push(r);
+        } else if let Some(at) = open.iter().position(|o| asked(o) == asked(r)) {
+            open.remove(at);
+        }
+    }
+    match open[..] {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// What a request asked for: its method and its path, without its query.
+/// The browser's side of a request and the service's read the same.
+pub(crate) fn asked(e: &Event) -> Option<(&str, &str)> {
+    let field = |name: &str| e.body.get(name)?.as_str();
+    let whole = field("path").or_else(|| Some(crate::web_origin(field("url")?)?.1))?;
+    let end = whole.find(['?', '#']).unwrap_or(whole.len());
+    Some((field("method")?, &whole[..end]))
 }
 
 /// Which request a query was for, to say after it.
 fn during(request: Option<&Event>) -> String {
     request.map_or(String::new(), |r| {
         let part = |field| text(&r.body, field).unwrap_or_default();
-        format!(" while it answered {} {}", part("method"), part("path"))
+        let path = cut(&part("path"), MAX_PATH);
+        format!(" while it answered {} {path}", part("method"))
     })
 }
 
@@ -260,7 +287,7 @@ pub(crate) fn with_causes(line: String, causes: &[Cause], left_out: usize) -> St
         return line;
     };
     let words = |c: &Cause| format!(", because {}", c.line);
-    let mut out = line;
+    let mut out = cut(&line, MAX_BEFORE_CAUSES);
     let last = words(deepest);
     // Room for the deepest and for saying how many were left out.
     let room = MAX_WITH_CAUSES - last.chars().count() - 24;

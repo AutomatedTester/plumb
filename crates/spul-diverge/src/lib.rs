@@ -581,18 +581,18 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
         }
         both
     };
-    // The spans that a request among the differences, or its answer, names.
+    // What the requests among the differences, and their answers, asked for.
     let differing = behind.iter().map(|d| (d.run, d.baseline));
-    let requests: HashSet<&str> = differing
+    let requests: HashSet<(&str, &str)> = differing
         .chain([(at_a, at_b)])
         .flat_map(|(i, j)| [i.map(|i| a[i]), j.map(|j| b[j])])
         .flatten()
         .filter(|e| e.stream == Stream::Network || e.body["kind"] == "request")
-        .filter_map(|e| e.origin.as_ref()?.span_id.as_deref())
+        .filter_map(line::asked)
         .collect();
     let request = |e: &Event, events: &[&Event]| {
-        let span = e.origin.as_ref()?.span_id.as_deref()?;
-        (!requests.contains(span)).then(|| line::request_of(e, events).cloned())?
+        let request = line::request_of(e, events)?;
+        (!requests.contains(&line::asked(request)?)).then(|| request.clone())
     };
     let asked = |at_a: Option<usize>, at_b: Option<usize>| match (at_a, at_b) {
         (Some(i), _) => request(a[i], &a),
