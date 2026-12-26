@@ -93,6 +93,11 @@ SERVERS = (
     "waitress.server",
 )
 
+#: Where event loops time a TLS handshake and its end: how long the other side
+#: takes to answer. Nobody's code is on the stack by then, so the timer is
+#: told by what it calls.
+_TLS = ("asyncio.sslproto", "uvloop.loop")
+
 #: Whether a library runs something of its own that keeps real time, such as
 #: a worker that looks for jobs: every timer set in it then does.
 own_time = contextvars.ContextVar("spul_own_time", default=False)
@@ -545,11 +550,19 @@ def _install_loop(clock, Loop):
         if self.is_closed():
             raise RuntimeError("Event loop is closed")
         setter = _setter(self)
-        if (own_time.get() or setter in SERVERS) and not clock.released:
+        real = own_time.get() or setter in SERVERS or getattr(callback, "__module__", None) in _TLS
+        if real and not clock.released:
             return clock.real_timers.call_later(self, when - clock.monotonic(), callback, args, context)
         return clock.call_at(self, when, callback, args, context, setter.split(".", 1)[0] in LIBRARIES)
 
-    Loop.time = lambda self: clock.monotonic()
+    def time(self):
+        # asyncpg takes how long it waited from a query's timeout, which is in
+        # real time. It sets no timer from what it reads here.
+        if sys._getframe(1).f_globals.get("__name__", "").startswith("asyncpg."):
+            return _real_monotonic()
+        return clock.monotonic()
+
+    Loop.time = time
     Loop.call_at = call_at
 
 

@@ -47,7 +47,8 @@ probes"; `probe/conformance` checks it.
   not counted as pending, so the service is never waiting on them. What
   uvicorn, gunicorn and waitress time for themselves (whether a worker is
   alive, when to look for a signal to stop) keeps real time, and so do
-  asyncpg's and psycopg's waits for their server and their pools. `time.sleep`,
+  asyncpg's and psycopg's waits for their server and their pools, and a
+  TLS handshake. `time.sleep`,
   `threading.Timer` and zuvloop keep real time and are reported as `escaped`. The standard
   library's timed waits (`queue`, `subprocess`, `selectors`,
   `socketserver`, `concurrent.futures`) keep real time, so they still end;
