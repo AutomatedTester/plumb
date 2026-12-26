@@ -645,31 +645,33 @@ fn the_line_says_a_cause_that_happened_twice_only_once() {
     assert_eq!(first.line.matches(", because ").count(), 2);
 }
 
+/// A step of a request that the pricing service is asked.
+fn asked(t: &mut Trace, phase: &str, method: &str, path: &str) {
+    let body = json!({"kind": "request", "phase": phase, "method": method, "path": path});
+    t.push("service:pricing", Stream::Service, body);
+}
+
+/// Gives every event of the run the span of its action, as each request
+/// that an action makes has.
+fn in_one_span(t: &mut Trace) {
+    for e in &mut t.log.events {
+        if let Some(origin) = &mut e.origin {
+            origin.span_id = Some(format!("{}-span", t.log.run));
+        }
+    }
+}
+
 /// A shop whose one server answers the page: only its query differs.
 fn basket(run: &str, statement: &str, rows: u64, total: &str) -> Trace {
     let mut t = Trace::new(run);
     t.tap("Apply");
-    let step = |phase: &str, method: &str, path: &str| json!({"kind": "request", "phase": phase, "method": method, "path": path});
-    t.push(
-        "service:pricing",
-        Stream::Service,
-        step("received", "GET", "/logo.svg"),
-    );
-    t.push(
-        "service:pricing",
-        Stream::Service,
-        step("received", "POST", "/basket"),
-    );
+    asked(&mut t, "received", "POST", "/basket");
+    asked(&mut t, "received", "GET", "/logo.svg");
+    asked(&mut t, "answered", "GET", "/logo.svg");
     t.query(statement, rows);
-    t.push(
-        "service:pricing",
-        Stream::Service,
-        step("answered", "POST", "/basket"),
-    );
-    for (at, span) in [(2, "logo"), (3, "basket"), (4, "basket"), (5, "basket")] {
-        t.log.events[at].origin.as_mut().unwrap().span_id = Some(format!("{run}-{span}"));
-    }
+    asked(&mut t, "answered", "POST", "/basket");
     t.screen(total);
+    in_one_span(&mut t);
     t
 }
 
@@ -691,9 +693,8 @@ fn a_request_among_the_causes_is_not_said_again_by_its_query() {
         let mut t = basket(run, RULES, rows, total);
         let screen = t.log.events.pop().unwrap();
         t.answer("browser", "POST", "http://pricing/basket", body);
-        let answer = t.log.events.last_mut().unwrap();
-        answer.origin.as_mut().unwrap().span_id = Some(format!("{run}-basket"));
         t.push("browser", Stream::Tree, screen.body);
+        in_one_span(&mut t);
         t
     };
     let a = build("r9", 2, "sha256:a", "Total £42.00");
@@ -725,4 +726,66 @@ fn a_long_text_is_shown_where_it_differs() {
             && line.ends_with("DESC LIMIT $2\""),
         "{line}"
     );
+
+    // The screen can be the same: then the query is what differs first.
+    let z = basket("r7", &ordered("DESC"), 1, "Total £42.00");
+    let line = check(&a, &z).first.unwrap().line;
+    assert!(
+        line.starts_with("event 5 (service): service:pricing's query SELECT ")
+            && line.contains("… while it answered POST /basket: statement is \"…")
+            && line.contains("ASC LIMIT $2\"; the baseline r7 had \"…")
+            && line.ends_with("DESC LIMIT $2\" at event 5"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_text_with_many_quotes_is_shown_where_it_differs() {
+    let ordered = |by: &str| {
+        format!(r#"SELECT "a"."b","a"."c","a"."d","a"."e","a"."f","a"."g","a"."h" {by}"#)
+    };
+    let a = basket("r9", &ordered("ASC"), 1, "Total £42.00");
+    let z = basket("r7", &ordered("DESC"), 1, "Total £40.00");
+    let line = check(&a, &z).first.unwrap().line;
+    assert!(line.contains(" ASC\", was "), "{line}");
+    assert!(line.ends_with(" DESC\""), "{line}");
+}
+
+#[test]
+fn a_query_made_while_two_requests_are_answered_names_neither() {
+    let build = |run: &str, rows: u64, total: &str| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        asked(&mut t, "received", "POST", "/basket");
+        asked(&mut t, "received", "GET", "/banner");
+        t.query(RULES, rows);
+        asked(&mut t, "answered", "GET", "/banner");
+        asked(&mut t, "answered", "POST", "/basket");
+        t.screen(total);
+        in_one_span(&mut t);
+        t
+    };
+    let a = build("r9", 2, "Total £42.00");
+    let z = build("r7", 1, "Total £40.00");
+    let causes = check(&a, &z).first.unwrap().causes.unwrap();
+    assert_eq!(
+        causes[0].line,
+        format!("service:pricing's query {RULES}: rows is 2, was 1")
+    );
+}
+
+#[test]
+fn another_request_that_differs_does_not_silence_a_query() {
+    let build = |run: &str, rows: u64, body: &str, total: &str| {
+        let mut t = basket(run, RULES, rows, total);
+        let screen = t.log.events.pop().unwrap();
+        t.answer("browser", "GET", "http://pricing/banner", body);
+        t.push("browser", Stream::Tree, screen.body);
+        in_one_span(&mut t);
+        t
+    };
+    let a = build("r9", 2, "sha256:a", "Total £42.00");
+    let z = build("r7", 1, "sha256:b", "Total £40.00");
+    let line = check(&a, &z).first.unwrap().line;
+    assert!(line.contains(" while it answered POST /basket: "), "{line}");
 }
