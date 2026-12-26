@@ -347,8 +347,9 @@ export const AWAIT_FRAMES = 30;
 
 /**
  * How many frames a page waits after its load event for the modules that its
- * HTML preloads. Each link says when its own has come or failed: this is for
- * the few that never fetch one, and so say nothing.
+ * HTML preloads, and how many for a link that Vite's build adds. Each link
+ * says when its own has come or failed: this is for the few that never fetch
+ * one, and so say nothing.
  */
 export const PRELOAD_FRAMES = 300;
 
@@ -427,7 +428,8 @@ interface Asked {
  * `import()` for, as far as the browser can tell, and never for the URL of
  * an element there has been or one an import map would change. The exception
  * is a link that Vite's build adds: it imports what that names, once the style
- * sheets it adds with it have loaded, which the page is busy for.
+ * sheets it adds with it have loaded. The page is busy for those and for the
+ * link itself, whenever the daemon tells of them.
  * After anything else the page has RUN_FRAMES to go on in.
  *
  * Code can await what no work here brings: a timer of the virtual clock, or
@@ -578,10 +580,38 @@ function trackCode(
   // when the page imports it on its way: nothing would be pending.
   const heardOf = new WeakSet<object>();
   const preloads = new Map<CodeElement, () => void>();
+  /** What is left to wait for once a link of Vite's has its chunk. */
+  const untold = new Map<CodeElement, () => boolean>();
   const isPreloaded = (link: CodeElement) => {
     heardOf.add(link);
     preloads.get(link)?.();
     preloads.delete(link);
+    untold.delete(link);
+  };
+  /**
+   * A busy browser can tell the daemon of a request long after the page has
+   * gone quiet. So the page waits for a link that Vite's build adds itself:
+   * until it has loaded, and the daemon has told of it if it was fetched.
+   */
+  const awaitBundled = (link: CodeElement) => {
+    const file = bare(link.href)!;
+    const fetches = () =>
+      (timings?.("resource") ?? []).filter((one) => bare(one.name) === file).length;
+    const [fetched, before] = [fetches(), told.get(file) ?? 0];
+    untold.set(link, () => fetches() - fetched > (told.get(file) ?? 0) - before);
+    preloads.set(link, tracker.begin(`preload GET ${file}`));
+    after(PRELOAD_FRAMES, () => isPreloaded(link));
+  };
+  /** A link has its file, or never will. */
+  const isFetched = (link: CodeElement) => {
+    const waits = untold.get(link);
+    if (!waits) return isPreloaded(link);
+    let frames = AWAIT_FRAMES;
+    const look = () => {
+      if (frames-- > 0 && waits()) later(look);
+      else isPreloaded(link);
+    };
+    after(RUN_FRAMES, look);
   };
   const awaitPreloads = () => {
     const links = doc?.querySelectorAll?.(
@@ -622,7 +652,7 @@ function trackCode(
     const { target: script, type } = (e ?? {}) as { target?: CodeElement; type?: string };
     if (!script || !isNaming(script)) return;
     name(script);
-    isPreloaded(script);
+    isFetched(script);
     isStyled(script, type === "load");
     if (script.localName !== "script") return;
     ran.add(script);
@@ -642,7 +672,10 @@ function trackCode(
           if (!isNaming(node)) continue;
           name(node);
           const added = doc.readyState !== "loading" ? addedByVite(node) : undefined;
-          if (added === "code") bundled.add(bare(node.href)!);
+          if (added === "code") {
+            bundled.add(bare(node.href)!);
+            awaitBundled(node);
+          }
           if (added === "style") {
             sheets.set(node, tracker.begin(`style sheet ${bare(node.href)}`));
           }

@@ -371,10 +371,30 @@ var __spulIdle = (() => {
     };
     const heardOf = /* @__PURE__ */ new WeakSet();
     const preloads = /* @__PURE__ */ new Map();
+    const untold = /* @__PURE__ */ new Map();
     const isPreloaded = (link) => {
       heardOf.add(link);
       preloads.get(link)?.();
       preloads.delete(link);
+      untold.delete(link);
+    };
+    const awaitBundled = (link) => {
+      const file = bare(link.href);
+      const fetches = () => (timings?.("resource") ?? []).filter((one) => bare(one.name) === file).length;
+      const [fetched, before] = [fetches(), told.get(file) ?? 0];
+      untold.set(link, () => fetches() - fetched > (told.get(file) ?? 0) - before);
+      preloads.set(link, tracker.begin(`preload GET ${file}`));
+      after(PRELOAD_FRAMES, () => isPreloaded(link));
+    };
+    const isFetched = (link) => {
+      const waits = untold.get(link);
+      if (!waits) return isPreloaded(link);
+      let frames = AWAIT_FRAMES;
+      const look = () => {
+        if (frames-- > 0 && waits()) later(look);
+        else isPreloaded(link);
+      };
+      after(RUN_FRAMES, look);
     };
     const awaitPreloads = () => {
       const links = doc?.querySelectorAll?.(
@@ -406,7 +426,7 @@ var __spulIdle = (() => {
       const { target: script, type } = e ?? {};
       if (!script || !isNaming(script)) return;
       name(script);
-      isPreloaded(script);
+      isFetched(script);
       isStyled(script, type === "load");
       if (script.localName !== "script") return;
       ran.add(script);
@@ -425,7 +445,10 @@ var __spulIdle = (() => {
             if (!isNaming(node)) continue;
             name(node);
             const added = doc.readyState !== "loading" ? addedByVite(node) : void 0;
-            if (added === "code") bundled.add(bare(node.href));
+            if (added === "code") {
+              bundled.add(bare(node.href));
+              awaitBundled(node);
+            }
             if (added === "style") {
               sheets.set(node, tracker.begin(`style sheet ${bare(node.href)}`));
             }
