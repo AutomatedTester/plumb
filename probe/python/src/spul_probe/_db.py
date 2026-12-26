@@ -220,6 +220,7 @@ def instrument_psycopg(probe):
     # What its pools check a connection with.
     after_import("psycopg_pool.pool", lambda module: _own_check(module.ConnectionPool, _its_own_sync))
     after_import("psycopg_pool.pool_async", lambda module: _own_check(module.AsyncConnectionPool, _its_own))
+    after_import("psycopg_pool.pool_async", lambda module: _in_no_trace(module.AsyncConnectionPool))
     after_import("django.db.backends.base.base", lambda module: _instrument_django_connect(probe, module.BaseDatabaseWrapper))
     after_import(
         "django.db.backends.postgresql.base",
@@ -244,12 +245,14 @@ def _instrument_django_connect(probe, Wrapper):
 
 
 def _psycopg_database(conninfo, kwargs):
-    if kwargs.get("dbname"):
-        return str(kwargs["dbname"])
+    """The database a connection is to be to, as libpq works it out: one that
+    is not named is the user's."""
     try:
         from psycopg.conninfo import conninfo_to_dict
 
-        return conninfo_to_dict(conninfo).get("dbname") or os.environ.get("PGDATABASE")
+        params = {**conninfo_to_dict(conninfo), **{k: v for k, v in kwargs.items() if v is not None}}
+        env = os.environ.get
+        return str(params.get("dbname") or env("PGDATABASE") or params.get("user") or env("PGUSER") or "")
     except Exception:  # noqa: BLE001 - psycopg itself reports what it cannot read
         return None
 
@@ -296,6 +299,24 @@ def _own_check(Pool, mark):
     check = getattr(Pool, "check_connection", None)
     if check is not None:
         Pool.check_connection = staticmethod(mark(check))
+
+
+def _in_no_trace(Pool):
+    """The tasks a pool opens its connections in keep the trace of whatever
+    opened the pool, perhaps a request that is long over."""
+    connect = getattr(Pool, "_connect", None)
+    if connect is None:
+        return
+
+    @functools.wraps(connect)
+    async def _connect(self, *args, **kwargs):
+        token = _http.trace.set(None)
+        try:
+            return await connect(self, *args, **kwargs)
+        finally:
+            _http.trace.reset(token)
+
+    Pool._connect = _connect
 
 
 def _its_own_sync(method):
