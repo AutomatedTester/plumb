@@ -45,7 +45,8 @@ var __spulClock = (() => {
     };
   }
   function taskQueue(win) {
-    const Channel = win.MessageChannel ?? globalThis.MessageChannel;
+    const { __spulProbe: probe } = win;
+    const Channel = probe?.MessageChannel ?? win.MessageChannel ?? globalThis.MessageChannel;
     const channel = new Channel();
     const queue = [];
     channel.port1.onmessage = () => queue.shift()?.();
