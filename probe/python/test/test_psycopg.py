@@ -174,10 +174,13 @@ def test_a_query_that_fails_is_not_recorded_nor_left_as_work():
 
 CONNECT = {
     "Connection": "psycopg.Connection.connect(conninfo)",
+    # Without its compiled part, which never had the virtual clock.
+    "Connection in Python": "psycopg.Connection.connect(conninfo)",
     "AsyncConnection": "run(psycopg.AsyncConnection.connect(conninfo))",
     # Until one of a pool's connections is free.
     "ConnectionPool": "psycopg_pool.ConnectionPool(conninfo, open=True).getconn(timeout=2)",
     "AsyncConnectionPool": "run(from_pool())",
+    "AsyncNullConnectionPool": "run(from_null_pool())",
 }
 
 
@@ -188,6 +191,7 @@ def test_the_wait_for_a_connection_outlives_a_move_of_the_clock(kind):
     moved, error, took = run(
         """
         import asyncio, json, os, socket, sys, threading
+        IMPL
         sys.path.insert(0, SRC)
         from spul_probe import _clock
 
@@ -213,6 +217,10 @@ def test_the_wait_for_a_connection_outlives_a_move_of_the_clock(kind):
             await pool.open()
             await pool.getconn(timeout=2)
 
+        async def from_null_pool():
+            pool = psycopg_pool.AsyncNullConnectionPool(conninfo, open=False)
+            await pool.open(wait=True, timeout=2)
+
         def connect():
             began = _clock._real_monotonic()
             try:
@@ -230,9 +238,60 @@ def test_the_wait_for_a_connection_outlives_a_move_of_the_clock(kind):
         thread.join(10)
         print(json.dumps([moved, *(ended or ["still connecting", 0])]), flush=True)
         os._exit(0)  # Without waiting for the pool's own threads.
-        """.replace("CONNECT", CONNECT[kind]).replace("SRC", repr(SRC)),
+        """.replace("CONNECT", CONNECT[kind])
+        .replace("SRC", repr(SRC))
+        .replace("IMPL", "os.environ['PSYCOPG_IMPL'] = 'python'" if "Python" in kind else ""),
         prelude="",
     )
     assert moved == [], "the move ended it"
     assert error == ("PoolTimeout" if "Pool" in kind else "ConnectionTimeout")
     assert 1.5 < took < 9
+
+
+def test_listening_for_a_while_is_timed_by_one_clock():
+    # psycopg works out what is left of the time in one module and waits in
+    # another: on two clocks, each notification would start the time again.
+    heard, less_each_time = run(
+        """
+        import asyncio, json, sys, threading
+        sys.path.insert(0, SRC)
+        from spul_probe import _clock
+
+        class Hooks:
+            busy = staticmethod(lambda: False)
+            begin = staticmethod(lambda id: lambda: None)
+            changed = staticmethod(lambda: None)
+
+        clock = _clock.VirtualClock(1000.0, 7, Hooks())
+        _clock.install(clock, lambda api, detail=None: None)
+        import psycopg
+
+        class Listening:
+            # A connection to a server that has a notification every 0.3 s.
+            _notify_handlers = _notifies_backlog = None
+            lock = asyncio.Lock()
+            class pgconn:
+                _encoding = "utf-8"
+            async def wait(self, generator, timeout):
+                waits.append(timeout)
+                await asyncio.to_thread(threading.Event().wait, 0.3)
+                if len(waits) == 2:
+                    await asyncio.to_thread(clock.advance, clock.now + 61_000.0)
+                return [note]
+
+        class note:
+            relname = extra = b"job"
+            be_pid = 1
+
+        waits = []
+
+        async def listen():
+            return [n async for n in psycopg.AsyncConnection.notifies(Listening(), timeout=2, stop_after=20)]
+
+        heard = asyncio.run(listen())
+        print(json.dumps([len(heard), waits[-1] < 1.5]))
+        """.replace("SRC", repr(SRC)),
+        prelude="",
+    )
+    assert 3 <= heard < 20, "two seconds' worth"
+    assert less_each_time
