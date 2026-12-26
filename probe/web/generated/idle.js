@@ -1601,6 +1601,7 @@ var __spulIdle = (() => {
     const setTimer = native?.setTimeout ?? target.setTimeout.bind(target);
     const frame = nextFrame(target, raf, setTimer);
     const observed = viewReports(target, setTimer, () => tracker.observes());
+    let runsTasks = false;
     const afterFrame = (cb, begins) => {
       if (target.document.hidden) return task(cb);
       if (!inFrame) return frame(() => observed(() => task(cb), begins));
@@ -1608,6 +1609,7 @@ var __spulIdle = (() => {
       const go = () => {
         if (done) return;
         done = true;
+        runsTasks = true;
         task(cb);
       };
       raf(() => observed(go, begins));
@@ -1626,12 +1628,12 @@ var __spulIdle = (() => {
       code.ended(url, loaded);
       return null;
     };
-    registerIdleHandlers(probe, tracker);
+    registerIdleHandlers(probe, tracker, () => !inFrame || runsTasks);
     return tracker;
   }
-  function registerIdleHandlers(probe, tracker) {
-    probe.handlers["mark"] = () => {
-      tracker.input();
+  function registerIdleHandlers(probe, tracker, marks = () => true) {
+    probe.handlers["mark"] = (command) => {
+      if (marks()) tracker.mark(command.reason ?? INPUT);
       return null;
     };
     probe.handlers["navigation.ended"] = (command) => {
