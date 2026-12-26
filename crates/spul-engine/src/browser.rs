@@ -1837,7 +1837,8 @@ async fn go(
         settled = live.settle(SettleFrom::Lifecycle).await?;
     }
     if settled.navigated {
-        // A harness page that comes back has nothing mounted in it.
+        // Of a harness page that comes back, Spul no longer knows what is
+        // mounted in it.
         *live.mounted.lock().await = None;
     }
     for (level, text) in settled.logs {

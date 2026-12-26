@@ -6,20 +6,25 @@
 //! whether another page is coming, in the tab or in a frame of it, and a
 //! step within the page has been handed to the page. So:
 //!
-//! - no page is coming: the page that is there is marked at once;
+//! - no page is coming: the page that is there is marked at once, after its
+//!   frames, as the step can be within one of them and a frame of another
+//!   site runs in a process of its own;
 //! - one is coming in the tab: its own `load` marks it, or, if it never
 //!   comes, the page that stays is marked then;
 //! - one is coming in a frame: the page around it is marked once the frame
 //!   shows it. A frame of another site says nothing until then.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::{
     bidi::{BidiClient, BidiError, BidiEvent},
-    browser::{BrowserKind, REALM_CREATED},
+    browser::{remote_value_to_json, BrowserKind, REALM_CREATED},
     leaving,
 };
 
@@ -47,19 +52,18 @@ pub enum Traversed {
     /// There was no such step, and nothing happened.
     NoStep,
     /// The step led to what the tab showed before the app, so the app had
-    /// none. Once that has settled, a step forward leads back to the app,
-    /// whose page may load again.
+    /// none. Once that has settled, a step forward leads back to the app. A
+    /// browser that did not keep its page loads it again, without what
+    /// was done there.
     BeforeTheApp,
 }
 
-/// Whether the page is the app's first: nothing of its origin came before
-/// it, and all the tab's history but what was there before the app is of its
-/// origin and in no frame. With pages of other origins or frames in it, it
-/// cannot be told.
-const AT_FIRST_PAGE: &str = "(before) => {\
+/// Where a document is in the history of its own origin there: how many
+/// entries come before it, how many there are, and how many the tab has.
+const PLACE: &str = "() => {\
     const visits = globalThis.navigation;\
-    return visits?.currentEntry?.index === 0 && \
-      history.length - visits.entries().length === before;\
+    return [visits?.currentEntry?.index ?? -1, visits?.entries().length ?? 0, history.length]\
+      .join();\
     }";
 
 /// The empty page a tab opens on.
@@ -72,6 +76,9 @@ pub(crate) struct History {
     before: AtomicU64,
     /// The pages the last step is waiting for.
     coming: Mutex<Option<Coming>>,
+    /// What the probe said before the last step and no one has read, but for
+    /// what it was busy with: that is over, and says nothing of the step.
+    before_step: std::sync::Mutex<VecDeque<BidiEvent>>,
 }
 
 /// Pages on their way after a step in the history.
@@ -107,6 +114,7 @@ impl History {
                 BrowserKind::Firefox => 0,
             }),
             coming: Mutex::new(None),
+            before_step: std::sync::Mutex::default(),
         }
     }
 
@@ -127,6 +135,25 @@ impl History {
             .ok_or_else(|| BidiError::Protocol(format!("history.length answered {answer}")))?;
         self.before.store(length, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Keeps what the probe has said until now apart from what it says of
+    /// the step to come. A page that loaded again by itself has said that it
+    /// did, which must not pass for the page the step leads to.
+    pub(crate) fn a_step_comes_next(&self, probe: &mut mpsc::UnboundedReceiver<BidiEvent>) {
+        let mut before = self.before_step.lock().expect("before step lock");
+        while let Ok(event) = probe.try_recv() {
+            let said = &remote_value_to_json(&event.params["data"])["type"];
+            if said != "busy" && said != "idle" {
+                before.push_back(event);
+            }
+        }
+    }
+
+    /// The next of what was kept apart.
+    pub(crate) fn said_before(&self) -> Option<BidiEvent> {
+        let mut before = self.before_step.lock().expect("before step lock");
+        before.pop_front()
     }
 
     /// Something else is happening: the last step is over.
@@ -201,7 +228,9 @@ impl History {
             let tree = bidi
                 .command("browsingContext.getTree", json!({"root": top}))
                 .await?;
-            waits.retain(|(context, _)| holds(&tree["contexts"], context));
+            let mut ours = Vec::new();
+            contexts_in(&tree["contexts"], &mut ours);
+            waits.retain(|(context, _)| ours.contains(context));
         }
         if waits.is_empty() {
             return Ok((Traversed::Went, true));
@@ -214,17 +243,49 @@ impl History {
         Ok((Traversed::Went, false))
     }
 
+    /// Whether the page is known to be where the app started: it and each
+    /// of its frames are at their first entry, and theirs are all the
+    /// entries the tab has beside those from before the app. A document does
+    /// not hear of other origins' entries, so with some of those it is not
+    /// known.
     async fn at_first_page(&self, bidi: &BidiClient, top: &str) -> bool {
         let before = self.before.load(Ordering::Relaxed);
-        let ask = json!({
-            "functionDeclaration": AT_FIRST_PAGE,
-            "arguments": [{"type": "number", "value": before}],
-            "target": {"context": top},
-            "awaitPromise": false,
-        });
-        let answer = bidi.command("script.callFunction", ask).await;
-        answer.is_ok_and(|a| a["result"]["value"] == true)
+        let Some([0, own, all]) = place(bidi, top).await else {
+            return false;
+        };
+        let mut known = before + own;
+        if known < all {
+            let tree = json!({"root": top});
+            let Ok(tree) = bidi.command("browsingContext.getTree", tree).await else {
+                return false;
+            };
+            let mut frames = Vec::new();
+            for page in tree["contexts"].as_array().into_iter().flatten() {
+                contexts_in(&page["children"], &mut frames);
+            }
+            for frame in frames {
+                // Its first entry is part of the page's.
+                match place(bidi, &frame).await {
+                    Some([0, own, _]) => known += own.saturating_sub(1),
+                    _ => return false,
+                }
+            }
+        }
+        known == all
     }
+}
+
+/// What [`PLACE`] answers in a document, if it does.
+async fn place(bidi: &BidiClient, context: &str) -> Option<[u64; 3]> {
+    let ask = json!({
+        "functionDeclaration": PLACE,
+        "target": {"context": context},
+        "awaitPromise": false,
+    });
+    let answer = bidi.command("script.callFunction", ask).await.ok()?;
+    let numbers = answer["result"]["value"].as_str()?.split(',');
+    let numbers: Option<Vec<u64>> = numbers.map(|n| n.parse().ok()).collect();
+    numbers?.try_into().ok()
 }
 
 /// Asks the browser to go one step, and says whether there was one.
@@ -243,8 +304,10 @@ async fn go(bidi: &BidiClient, top: &str, step: HistoryStep) -> Result<bool, Bid
     }
 }
 
-/// Whether `context` is among these contexts or in one of them.
-fn holds(contexts: &Value, context: &str) -> bool {
-    let mut contexts = contexts.as_array().into_iter().flatten();
-    contexts.any(|c| c["context"] == context || holds(&c["children"], context))
+/// The ids of these contexts and of those in them.
+fn contexts_in(contexts: &Value, into: &mut Vec<String>) {
+    for context in contexts.as_array().into_iter().flatten() {
+        into.extend(context["context"].as_str().map(str::to_owned));
+        contexts_in(&context["children"], into);
+    }
 }

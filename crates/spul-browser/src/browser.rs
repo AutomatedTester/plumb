@@ -1708,6 +1708,9 @@ impl Driving<'_> {
         let mut navigations = self.navigations.lock().await;
         let mut realms = self.realms.lock().await;
         let event = loop {
+            if let Some(event) = self.history.said_before() {
+                break Some(event);
+            }
             tokio::select! {
                 biased;
                 event = probe.recv() => break event,
@@ -1739,6 +1742,11 @@ impl Driving<'_> {
         let data = remote_value_to_json(&event.params["data"]);
         let message = serde_json::from_value(data.clone())
             .map_err(|e| internal(format!("bad probe message {data}: {e}")))?;
+        if matches!(&message, ProbeMessage::Busy { reasons, .. } if reasons.iter().any(|r| r == "load"))
+        {
+            // The page that was coming is here.
+            self.history.forget();
+        }
         let realm = event.params["source"]["realm"].as_str();
         Ok((realm.map(str::to_owned), message))
     }
@@ -1792,15 +1800,27 @@ impl Driving<'_> {
 
     async fn traverse_history(&self, step: HistoryStep) -> ToolResult<Traversed> {
         self.input.reset();
+        // All the page has said so far comes before its answer to this. One
+        // that is just going has no answer, and what it said is here too.
+        let _ = self.document().await;
+        self.history
+            .a_step_comes_next(&mut *self.probe.lock().await);
         let (traversed, mark) = self
             .history
             .traverse(self.bidi, self.kind, self.context, step)
             .await?;
         if mark {
-            let mark = ProbeCommand::Mark {
+            let mark = json!(ProbeCommand::Mark {
                 reason: Some(MarkReason::Lifecycle),
-            };
-            self.probe_call(json!(mark)).await?;
+            });
+            // A frame that is gone, or has no probe, has nothing to say.
+            let _ = self.probe_call_frames(mark.clone()).await;
+            // The app may answer the step by leaving the page, which takes
+            // the mark away. The page it goes to has its own.
+            self.bidi.send_and_forget(
+                "script.callFunction",
+                probe_call_params(self.context, &mark),
+            );
         }
         Ok(traversed)
     }
