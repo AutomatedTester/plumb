@@ -263,4 +263,26 @@ mod tests {
         let items = parse(&report.to_string(), "app", &dir).unwrap();
         assert_eq!(items[0].name, "app::src/app.test.ts > adds");
     }
+
+    /// A test file that is itself a link keeps its own name.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_file_that_is_a_link_is_named_by_the_link() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(temp.join("app/src")).unwrap();
+        std::fs::write(temp.join("shared.test.ts"), "").unwrap();
+        symlink(temp.join("shared.test.ts"), temp.join("app/src/a.test.ts")).unwrap();
+        symlink(temp.join("app"), temp.join("link")).unwrap();
+        for (runner, spul) in [("app", "link"), ("link", "app")] {
+            let report = serde_json::json!({ "testResults": [{
+                "name": temp.join(runner).join("src/a.test.ts"),
+                "status": "passed",
+                "assertionResults": [{ "ancestorTitles": [], "title": "adds", "status": "passed" }],
+            }] });
+            let items = parse(&report.to_string(), "app", &temp.join(spul)).unwrap();
+            assert_eq!(items[0].name, "app::src/a.test.ts > adds");
+        }
+    }
 }
