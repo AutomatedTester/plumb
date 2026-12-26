@@ -165,3 +165,14 @@ special to a stack go in a second file beside it.
 
 The rules are the e2e suite's (`AGENTS.md`). No test here asks which stack it
 is on, and none may be skipped for one.
+
+`suite/pricing-bug.ts` is for a shop with a database of its own. It runs the
+shop as it is and once more with one line of it wrong, in a copy of the
+repository, and expects Spul to say which query is behind the wrong discount,
+and which request asked it. The stack's `bug.e2e.ts` says which line.
+
+`scripts/gaps.ts` makes the change in `untested/<stack>.patch` to a copy of a
+shop: a function that no test checks, beside a change that the shop's own
+tests do check. It expects Spul's gap list to name the first and nothing else.
+CI runs it after a shop's tests. When a change to a shop moves the lines that
+the patch is on, `npm test -w examples/shop` fails: make the patch again.

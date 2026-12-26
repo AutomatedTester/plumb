@@ -117,6 +117,14 @@ jobs:
           "$SPUL_BIN" ci --filter "shop-$STACK" | tee target/spul/ci.txt
         env:
           STACK: ${{ matrix.stack }}
+      # A change that no test checks, made to a copy of the shop, has to be all
+      # that the gap list names.
+      - name: The gap list has what no test checks, and nothing else
+        if: matrix.versions == 'own' && matrix.browser == 'chrome' && hashFiles(format('examples/shop/untested/{0}.patch', matrix.stack)) != ''
+        shell: bash
+        run: node examples/shop/scripts/gaps.ts "$STACK"
+        env:
+          STACK: ${{ matrix.stack }}
       # The newest releases are a warning, and no claim. Nor is a shop that the
       # shared suite does not run on yet.
       - if: matrix.versions != 'newest' && hashFiles(format('examples/shop/stacks/{0}/package.json', matrix.stack)) != ''
