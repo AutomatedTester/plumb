@@ -292,3 +292,50 @@ fn a_snippet_its_script_names_cannot_be_hidden() {
     let own = exported.replace("export { row }", "let a = 1");
     assert_eq!(names("A.svelte", &own, &[(5, 5)]), [("A".into(), 5)]);
 }
+
+#[test]
+fn what_svelte_has_in_braces_is_read_as_code() {
+    for markup in [
+        r#"<a aria-label={`${user}'s ${n ? `}` : '{'} profile`} href="/">x</a>"#,
+        "<button onclick={() => {\n  // don't wait }\n  go()\n}}>x</button>",
+        "<p>{/* don't } */ 1}</p>",
+        "<p>{a.replace(/['/}]/g, '') / 2}</p>",
+        r"<p title={'it\'s'}>a</p>",
+        r#"<p title="it's {n > 1 ? "}" : 'x>'} ">a</p>"#,
+        "<p>it's {n}</p>",
+    ] {
+        let source = format!("{markup}\n<p>b</p>\n<style>\np {{}}\n</style>\n");
+        let line = markup.lines().count() + 1;
+        let hidden =
+            format!("{{#if Number('0')}}{markup}\n<p>b</p>\n{{/if}}<style>\np {{}}\n</style>\n");
+        let functions = found("A.svelte", &source, &[(line, line)]).functions;
+        assert_eq!(functions.len(), 1, "{markup}");
+        assert_eq!(functions[0].corrupted, hidden);
+        // Nor does the style after it count.
+        let style = found("A.svelte", &source, &[(line + 2, line + 2)]);
+        assert_eq!(
+            (style.functions.len(), style.outside),
+            (0, None),
+            "{markup}"
+        );
+    }
+}
+
+#[test]
+fn what_went_from_the_top_of_a_svelte_file_was_markup() {
+    let names = names("A.svelte", "<p>a</p>\n<p>b</p>\n", &[(1, 0)]);
+    assert_eq!(names, [("A".into(), 1)]);
+}
+
+#[test]
+fn a_snippet_that_what_stays_shows_cannot_be_hidden() {
+    let source = "<svelte:head>{@render meta()}</svelte:head>\n{#snippet meta()}<title>A</title>{/snippet}\n<p>a</p>\n";
+    let found = found("A.svelte", source, &[(3, 3)]);
+    assert_eq!((found.functions.len(), found.outside), (0, Some(3)));
+}
+
+#[test]
+fn a_comment_in_an_attribute_hides_no_change() {
+    let source = "<template>\n  <p :title=\"'<!--'\">a</p>\n  <p>b</p>\n</template>\n";
+    assert_eq!(names("A.vue", source, &[(3, 3)]), [("A".into(), 3)]);
+}
