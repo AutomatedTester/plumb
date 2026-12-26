@@ -120,6 +120,40 @@ class PostgresTest < Minitest::Test
     assert_equal ["[]", "[]", "true", "[]", '"postgres"', "refused"], out.lines(chomp: true)
   end
 
+  def test_a_connection_that_was_finished_can_connect_again
+    out, = queries("db.finish; p db.reset.db")
+    assert_equal "\"postgres\"\n", out
+  end
+
+  # As a library that adds an option of its own does.
+  def test_connects_with_the_arguments_it_was_given
+    out, = queries(<<~RUBY)
+      class << PG::Connection
+        alias_method :open_before, :open
+        def open(**options, &block) = open_before(**options, &block)
+      end
+      at = db.conninfo_hash.compact.slice(:host, :port, :user, :dbname)
+      p PG::Connection.open(**at).db, PG::Connection.open(**at) { |one| one.db.upcase }
+    RUBY
+    assert_equal "\"postgres\"\n\"POSTGRES\"\n", out
+  end
+
+  def test_names_the_database_a_connection_is_to_and_nothing_else
+    named = ->(*args, **options) { SpulProbe::Postgres.named(args, options) }
+    assert_equal %w[shop] * 5, [
+      named.call(dbname: "shop", password: "secret"), named.call({ "dbname" => "shop" }), named.call("host=a dbname=shop user=b"),
+      named.call("postgres://app:secret@db:5432/shop?sslmode=require"), named.call("postgresql:///shop")
+    ]
+    # Passwords with a character that ends one in a URL, and what older
+    # libraries take in place of a name.
+    [
+      "postgres://app:hun/ter2@127.0.0.1:1/shop", "postgres://app:hun/ter?2@127.0.0.1:1/shop", "postgres://app:12/ter?2@db/shop",
+      "password='a dbname=b'", "postgres://db", "db", nil
+    ].each { |text| assert_nil named.call(text), text }
+    assert_nil named.call(dbname: "postgres://app:secret@db/shop")
+    assert_nil named.call
+  end
+
   def test_connecting_again_is_work
     _, _, items = queries("db.reset")
     assert_equal 2, items.count(["connect postgres"])
