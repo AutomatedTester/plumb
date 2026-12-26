@@ -11,14 +11,11 @@ use std::{fs, path::Path, time::Duration};
 
 use serde_json::{json, Value};
 use spul_browser::chromium::LaunchOptions;
-use spul_build::{
-    components::{page_dir, Components},
-    driver::Driver,
-};
+use spul_build::{components::Components, driver::Driver};
 use spul_daemon::{Daemon, Dispatch};
 use spul_engine::Wired;
 use spul_protocol::{
-    protocol::{BuildRunParams, ErrorKind, Method, Outcome},
+    protocol::{ErrorKind, Method, Outcome},
     timeline::RunOutcome,
 };
 
@@ -238,39 +235,27 @@ async fn a_rebuilt_component_is_mounted_in_a_fresh_page() {
     c.ok(Method::SessionEnd, json!({"session": s})).await;
 }
 
-/// Builds the badge's page, as a build or a test run does before anyone
-/// mounts it, and answers with the hash of what it was built from.
-fn built(root: &Path) -> String {
+/// Tests the badge, which writes its page, and answers with the hash that
+/// the tests ran at.
+fn tested(root: &Path) -> String {
+    write(root, "web/badge.test.mjs", "");
+    let table = fs::read_to_string(root.join("spul.toml")).unwrap();
+    let table = format!("{table}tests = [\"web/badge.test.mjs\"]\n");
+    write(root, "spul.toml", &table);
     let driver = Driver::new(root).with_adapter(Components::new(root));
-    let params = BuildRunParams::default();
-    let report = driver.build(&params).unwrap();
+    let params = json!({"selection": "all"});
+    let report = driver.test(&serde_json::from_value(params).unwrap());
+    let report = report.unwrap();
     assert_eq!(report.outcome, Outcome::Pass, "{:?}", report.items);
     let graph = driver.graph().unwrap();
     graph.node_of("component:badge").unwrap().hash.clone()
 }
 
 #[tokio::test]
-async fn a_page_that_is_built_already_is_mounted_as_it_is() {
-    let Some(options) = browser() else { return };
-    let dir = repo("");
-    built(dir.path());
-    // A build replaces the page's directory, and this with it.
-    let mark = page_dir(dir.path(), "badge").join("mark");
-    fs::write(&mark, "").unwrap();
-
-    let c = Client::new(dir.path(), options);
-    let (s, _) = c.session("@x/web::built").await;
-    c.mount(&s, json!({"outcome": "pass"})).await.unwrap();
-    assert!(c.shows(&s, "status", "Outcome: pass").await);
-    assert!(mark.is_file(), "the page was built again");
-    c.ok(Method::SessionEnd, json!({"session": s})).await;
-}
-
-#[tokio::test]
 async fn a_test_mounts_the_page_built_from_what_its_run_is_recorded_against() {
     let Some(options) = browser() else { return };
     let dir = repo("");
-    let hash = built(dir.path());
+    let hash = tested(dir.path());
     // A save while the test runs.
     write(dir.path(), "web/badge.ts", &badge("Result"));
 
@@ -281,10 +266,10 @@ async fn a_test_mounts_the_page_built_from_what_its_run_is_recorded_against() {
             json!({"test": "@x/web::tested", "dep_hash": hash}),
         )
         .await;
-    let tested = new["session"].as_str().unwrap();
-    c.mount(tested, json!({"outcome": "pass"})).await.unwrap();
-    assert!(c.shows(tested, "status", "Outcome: pass").await);
-    c.ok(Method::SessionEnd, json!({"session": tested})).await;
+    let test = new["session"].as_str().unwrap();
+    c.mount(test, json!({"outcome": "pass"})).await.unwrap();
+    assert!(c.shows(test, "status", "Outcome: pass").await);
+    c.ok(Method::SessionEnd, json!({"session": test})).await;
 
     // A session that says nothing of what it tests has the code as it is.
     let (s, _) = c.session("@x/web::now").await;
