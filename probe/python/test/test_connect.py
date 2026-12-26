@@ -52,7 +52,7 @@ OPENING = {"kind": "message", "id": "connect shop", "trace_id": "a" * 32}
 
 def run(*code):
     script = PRELUDE + "".join(textwrap.dedent(piece) for piece in code)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SPUL_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SPUL_", "PG"))}
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30, env=env)
     assert out.returncode == 0, "the script failed:\n" + out.stderr
     return json.loads(out.stdout)
@@ -103,6 +103,38 @@ def test_a_pool_that_opens_a_connection_is_at_work(connecting):
     """
     seen, _ = run(code % connecting, MAIN)
     assert [item["id"] for item in seen] == ["connect shop"]
+
+
+def test_a_pool_s_connection_is_in_no_request_s_trace():
+    # The request that opened the pool may be long over.
+    seen, _ = run(
+        """
+        import psycopg_pool
+        async def main():
+            pool = psycopg_pool.AsyncConnectionPool(url, min_size=1, open=False)
+            async def opened():
+                try:
+                    await pool.open(wait=True)
+                finally:
+                    await pool.close()
+            return await during(opened())
+        """,
+        MAIN,
+    )
+    assert seen == [{"kind": "message", "id": "connect shop"}]
+
+
+def test_a_connection_with_no_database_named_is_to_the_user_s():
+    out = run(
+        """
+        import psycopg
+        async def main():
+            conninfo = "host=127.0.0.1 user=app sslmode=disable port=%d" % port
+            return await during(psycopg.AsyncConnection.connect(conninfo))
+        """,
+        MAIN,
+    )
+    assert out[0] == [{**OPENING, "id": "connect app"}]
 
 
 def test_a_connection_opened_by_a_thread_is_work_until_it_fails():
