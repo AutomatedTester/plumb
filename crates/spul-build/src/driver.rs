@@ -555,8 +555,26 @@ impl Driver {
     pub(crate) fn targets(&self) -> ToolResult<(Vec<Target>, BTreeMap<String, usize>)> {
         let mut targets = Vec::new();
         let mut owner = BTreeMap::new();
-        for (i, adapter) in self.adapters.iter().enumerate() {
-            for t in adapter.targets()? {
+        // Side by side: each asks its own tools what they are, and they do not
+        // wait on each other.
+        let found: Vec<_> = std::thread::scope(|scope| {
+            let looking: Vec<_> = self
+                .adapters
+                .iter()
+                .map(|adapter| (adapter, scope.spawn(|| adapter.targets())))
+                .collect();
+            looking
+                .into_iter()
+                .map(|(adapter, looking)| {
+                    looking.join().unwrap_or_else(|_| {
+                        let why = format!("the {} adapter panicked", adapter.name());
+                        Err(ToolError::Internal(why))
+                    })
+                })
+                .collect()
+        });
+        for (i, found) in found.into_iter().enumerate() {
+            for t in found? {
                 owner.insert(t.id.clone(), i);
                 targets.push(t);
             }
