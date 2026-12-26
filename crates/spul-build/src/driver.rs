@@ -1728,6 +1728,47 @@ mod tests {
         assert_eq!(other.calls(), ["test other:web"]);
     }
 
+    /// An adapter that says whether another looked for its targets while it did.
+    struct Looks(&'static str, Arc<Meet>);
+
+    impl BuildAdapter for Looks {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn targets(&self) -> ToolResult<Vec<Target>> {
+            let met = self.1.arrive();
+            Ok(vec![Target {
+                id: format!("{}:lib", self.0),
+                kind: TargetKind::Library,
+                inputs: Vec::new(),
+                deps: Vec::new(),
+                stamps: vec![format!("met {met}")],
+            }])
+        }
+        fn build(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+            Ok(Vec::new())
+        }
+        fn test(&self, _: &[String]) -> ToolResult<Vec<RunItem>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn each_adapter_looks_for_its_targets_alongside_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let meet = Arc::new(Meet::default());
+        let d = Driver::new(dir.path())
+            .with_adapter(Looks("one", meet.clone()))
+            .with_adapter(Looks("two", meet));
+        let (targets, owner) = d.targets().unwrap();
+        let found: Vec<_> = targets
+            .iter()
+            .map(|t| (t.id.as_str(), t.stamps[0].as_str()))
+            .collect();
+        assert_eq!(found, [("one:lib", "met true"), ("two:lib", "met true")]);
+        assert_eq!((owner["one:lib"], owner["two:lib"]), (0, 1));
+    }
+
     #[test]
     fn each_adapter_tests_alongside_the_others() {
         let mut repo = Repo::new();
