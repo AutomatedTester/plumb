@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use spul_protocol::services::ServicesConfig;
-use spul_service::{env_name, plan, start, Environment, ProbeLoad, TokenKey};
+use spul_service::{env_name, plan, start, start_worker, Environment, Member, ProbeLoad, TokenKey};
 
 fn config(json: &str) -> ServicesConfig {
     serde_json::from_str(json).expect("a valid ServicesConfig")
@@ -141,7 +141,7 @@ fn a_node_service_gets_its_variables_and_the_probe_through_node_options() {
             "http://127.0.0.1:9003".to_string(),
         ),
         ("SPUL_PROBE_URL", "ws://127.0.0.1:7777/probe".to_string()),
-        ("SPUL_PROBE_TOKEN", key.sign("s1", "cart")),
+        ("SPUL_PROBE_TOKEN", key.sign("s1", &Member::start("cart"))),
         ("SPUL_SERVICE", "cart".to_string()),
         (
             "NODE_OPTIONS",
@@ -192,6 +192,93 @@ fn a_service_without_a_probe_gets_no_probe_variables() {
 }
 
 #[test]
+fn a_worker_gets_its_services_variables_but_the_port_and_a_token_of_its_own() {
+    let mut config = checkout();
+    let cart = config.services.as_mut().unwrap().get_mut("cart").unwrap();
+    cart.workers = Some(vec![vec!["node".into(), "src/worker.js".into()]; 2]);
+    let planned = plan(&config, None, Path::new("/repo")).unwrap();
+    let cart = planned.iter().find(|p| p.name == "cart").unwrap();
+    let environment = environment();
+    let key = TokenKey::from_bytes([7; 32]);
+    let mut tokens = vec![key.sign("s1", &Member::start("cart"))];
+    for worker in 0..2 {
+        let mut expected = environment.for_service(cart).unwrap();
+        expected.remove("PORT");
+        let token = key.sign("s1", &Member::worker("cart", worker));
+        expected.insert("SPUL_PROBE_TOKEN".into(), token.clone());
+        assert_eq!(environment.for_worker(cart, worker).unwrap(), expected);
+        assert!(!tokens.contains(&token));
+        tokens.push(token);
+    }
+}
+
+#[test]
+fn a_worker_without_a_command_is_a_tool_error() {
+    let c = config(
+        r#"{ "services": { "x": { "start": ["a"], "runtime": "other", "port": 1, "workers": [["b"], []] } } }"#,
+    );
+    let e = plan(&c, None, Path::new("/")).unwrap_err().to_string();
+    assert!(e.contains("worker 2 of service x"), "{e}");
+}
+
+/// A service whose one worker runs `script`.
+fn python_worker(script: &str) -> (tempfile::TempDir, spul_service::Planned) {
+    let (dir, mut planned) = python_service(free_port(), None, SERVER);
+    std::fs::write(dir.path().join("worker.py"), script).unwrap();
+    planned.service.workers = Some(vec![vec!["python3".into(), "worker.py".into()]]);
+    (dir, planned)
+}
+
+#[tokio::test]
+async fn a_worker_runs_in_its_services_directory_until_it_is_stopped() {
+    let script = "import os, time\nprint(os.environ['GREETING'], os.environ.get('PORT'), \
+                  flush=True)\ntime.sleep(60)\n";
+    let (_dir, planned) = python_worker(script);
+    let vars = Environment::default().for_worker(&planned, 0).unwrap();
+    let mut worker = start_worker(&planned, 0, &vars).unwrap();
+    assert_eq!(worker.member, Member::worker("svc", 0));
+    let said = async {
+        while worker.output().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), said)
+        .await
+        .unwrap();
+    assert!(worker.exited().is_none());
+    assert_eq!(worker.stop_and_output().await, ["hi None"]);
+}
+
+#[tokio::test]
+async fn a_worker_that_exited_says_what_it_wrote() {
+    let (_dir, planned) = python_worker("raise SystemExit('no queue')\n");
+    let vars = Environment::default().for_worker(&planned, 0).unwrap();
+    let mut worker = start_worker(&planned, 0, &vars).unwrap();
+    let why = async {
+        loop {
+            match worker.why_exited("before it was ready").await {
+                Some(why) => break why.to_string(),
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    };
+    let why = tokio::time::timeout(Duration::from_secs(20), why)
+        .await
+        .unwrap();
+    assert!(why.contains("worker 1 of service svc exited"), "{why}");
+    assert!(why.contains("no queue"), "{why}");
+}
+
+#[tokio::test]
+async fn a_worker_whose_program_is_not_there_is_a_tool_error() {
+    let (_dir, mut planned) = python_worker("");
+    planned.service.workers = Some(vec![vec!["./no-such-worker".into()]]);
+    let e = start_worker(&planned, 0, &BTreeMap::new()).unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains("cannot start worker 1 of service svc"), "{e}");
+}
+
+#[test]
 fn a_node_probe_is_loaded_by_its_url_whatever_its_path_holds() {
     let planned = plan(&checkout(), None, Path::new("/repo")).unwrap();
     let cart = planned.iter().find(|p| p.name == "cart").unwrap();
@@ -236,24 +323,30 @@ async fn node_loads_the_probe_from_any_directory() {
 #[test]
 fn a_token_admits_only_its_session_and_service() {
     let key = TokenKey::from_bytes([1; 32]);
-    let token = key.sign("s1", "cart");
+    let token = key.sign("s1", &Member::start("cart"));
     assert_eq!(token.len(), 64);
-    assert!(key.verify(&token, "s1", "cart"));
-    assert!(!key.verify(&token, "s2", "cart"));
-    assert!(!key.verify(&token, "s1", "pricing"));
-    assert!(!TokenKey::from_bytes([2; 32]).verify(&token, "s1", "cart"));
-    assert!(!key.verify("", "s1", "cart"));
+    assert!(key.verify(&token, "s1", &Member::start("cart")));
+    assert!(!key.verify(&token, "s2", &Member::start("cart")));
+    assert!(!key.verify(&token, "s1", &Member::start("pricing")));
+    assert!(!TokenKey::from_bytes([2; 32]).verify(&token, "s1", &Member::start("cart")));
+    assert!(!key.verify("", "s1", &Member::start("cart")));
     assert_ne!(
-        TokenKey::generate().sign("s1", "cart"),
-        TokenKey::generate().sign("s1", "cart")
+        TokenKey::generate().sign("s1", &Member::start("cart")),
+        TokenKey::generate().sign("s1", &Member::start("cart"))
     );
 }
 
 #[test]
 fn a_token_keeps_the_session_and_service_apart() {
     let key = TokenKey::from_bytes([0; 32]);
-    assert_eq!(key.sign("s1", "cart"), key.sign("s1", "cart"));
-    assert_ne!(key.sign("s1", "cart"), key.sign("s1\ncart", ""));
+    assert_eq!(
+        key.sign("s1", &Member::start("cart")),
+        key.sign("s1", &Member::start("cart"))
+    );
+    assert_ne!(
+        key.sign("s1", &Member::start("cart")),
+        key.sign("s1\ncart", &Member::start(""))
+    );
 }
 
 /// A port nothing listens on, for the test service. Another process could
@@ -495,64 +588,6 @@ async fn spul_s_own_variables_do_not_reach_a_service() {
         .unwrap();
     let out = running.stop_and_output().await;
     assert!(out.iter().any(|l| l == "db None None None"), "{out:?}");
-}
-
-#[tokio::test]
-#[ignore]
-async fn measure_who_answers_after_a_stop() {
-    let level: usize = std::env::var("AT_ONCE").unwrap().parse().unwrap();
-    let hogs: usize = std::env::var("HOGS").unwrap().parse().unwrap();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for _ in 0..hogs {
-        let stop = stop.clone();
-        std::thread::spawn(move || while !stop.load(std::sync::atomic::Ordering::Relaxed) {});
-    }
-    let until = std::time::Instant::now() + Duration::from_secs(std::env::var("FOR").map_or(200, |s| s.parse().unwrap()));
-    let one = || async {
-        let (mut runs, mut bad, mut took_all) = (0, 0, Vec::new());
-        while std::time::Instant::now() < until {
-            let port = free_port();
-            let wrapper = "import subprocess, sys\nsubprocess.call([sys.executable, 'child.py'])\n";
-            let (dir, planned) = python_service(port, None, wrapper);
-            std::fs::write(dir.path().join("child.py"), SERVER).unwrap();
-            let vars = Environment::default().for_service(&planned).unwrap();
-            let running = match start(&planned, &vars, Duration::from_secs(60)).await { Ok(r) => r, Err(e) => { eprintln!("NOT STARTED {e}"); continue } };
-            let t = std::time::Instant::now();
-            let stopped = running.stop().await;
-            let took = t.elapsed();
-            runs += 1; took_all.push(took);
-            let t = std::time::Instant::now();
-            let open = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
-            if stopped.is_err() || open() {
-                bad += 1;
-                let mut still = t.elapsed();
-                while t.elapsed() < Duration::from_secs(4) { if open() { still = t.elapsed(); } std::thread::sleep(Duration::from_millis(2)); }
-                let who = if still > Duration::from_secs(3) {
-                    let ask = format!("Get-NetTCPConnection -LocalPort {port} -State Listen | ForEach-Object {{ Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\" }} | ForEach-Object {{ \"$($_.ProcessId) parent $($_.ParentProcessId) $($_.CommandLine)\" }}");
-                    String::from_utf8_lossy(&std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ask]).output().unwrap().stdout).into_owned()
-                } else { String::new() };
-                eprintln!("ANSWERED {port}: stop {stopped:?} in {took:?}, last answered {still:?} later {who} dir {:?}", dir.path());
-            }
-        }
-        took_all.sort(); eprintln!("TOOK median {:?} longest {:?}", took_all.get(took_all.len() / 2), took_all.last());
-        (runs, bad)
-    };
-    let mut all = Vec::new();
-    for _ in 0..level { all.push(one()); }
-    let (mut runs, mut bad) = (0, 0);
-    let handles = futures_join(all).await;
-    for (r, b) in handles { runs += r; bad += b; }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    eprintln!("MEASURED at once {level} hogs {hogs}: {runs} stops, {bad} answered after");
-}
-
-async fn futures_join<F: std::future::Future>(all: Vec<F>) -> Vec<F::Output> {
-    let mut all: Vec<_> = all.into_iter().map(Box::pin).collect();
-    let mut out = Vec::new();
-    std::future::poll_fn(move |cx| {
-        all.retain_mut(|f| match f.as_mut().poll(cx) { std::task::Poll::Ready(v) => { out.push(v); false } _ => true });
-        if all.is_empty() { std::task::Poll::Ready(std::mem::take(&mut out)) } else { std::task::Poll::Pending }
-    }).await
 }
 
 #[tokio::test]
