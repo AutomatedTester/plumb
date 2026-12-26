@@ -295,8 +295,10 @@ for (const probe of probes) {
       test("a query is work, in its trace, until it is answered", async (t) => {
         const { conn, service } = await launch(t, probe, {}, { DATABASE_URL: postgres!.url("shop") });
         const answer = service.get("/sleep?s=1", { traceparent: TRACEPARENT });
-        // Opening the connection for it can be work first.
-        const query = (i: { kind: string; id: string }) => i.kind === "message" && i.id.startsWith("query ");
+        // Opening the connection for it can be work first, and a library can
+        // ask for the server's version then, in no request's trace.
+        const query = (i: { kind: string; id: string; trace_id?: string }) =>
+          i.kind === "message" && i.id.startsWith("query ") && i.trace_id === TRACE_ID;
         const busy = await conn.waitForWork((w) => w.items.some(query), "the query as work");
         assert.deepEqual(
           busy.items.filter(query),
