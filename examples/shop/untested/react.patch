@@ -1,0 +1,30 @@
+diff --git a/examples/shop-react/src/pages/BasketPage.tsx b/examples/shop-react/src/pages/BasketPage.tsx
+--- a/examples/shop-react/src/pages/BasketPage.tsx
++++ b/examples/shop-react/src/pages/BasketPage.tsx
+@@ -93,6 +93,14 @@ function FullBasket({ basket }: { basket: Basket }) {
+   )
+ }
+ 
++function left(line: QuoteLine) {
++  return 99 - line.quantity
++}
++
++function oneFewer(line: QuoteLine) {
++  return line.quantity - 1
++}
++
+ function Line({ line, isBusy, onChange }: { line: QuoteLine; isBusy: boolean; onChange: (quantity: number) => void }) {
+   const nameId = useId()
+   return (
+@@ -104,9 +112,10 @@ function Line({ line, isBusy, onChange }: { line: QuoteLine; isBusy: boolean; on
+         <p className="text-pine-700">
+           {line.quantity} × {formatMoney(line.unit_cents)}
+         </p>
++        {left(line) < 5 && <p>Only {left(line)} more to a basket</p>}
+       </div>
+       <div className="flex gap-2">
+-        <Button look="quiet" aria-label="One fewer" isBusy={isBusy} onClick={() => onChange(line.quantity - 1)}>
++        <Button look="quiet" aria-label="One fewer" isBusy={isBusy} onClick={() => onChange(oneFewer(line))}>
+           −
+         </Button>
+         <Button
