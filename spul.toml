@@ -74,7 +74,7 @@ env = [
 
 # The Next.js shop: the suite on its production build (examples/shop-next).
 [build.targets."npm:@spul/shop-next"]
-inputs = ["e2e/src", "examples/shop/suite"]
+inputs = ["e2e/src", "examples/shop/suite", "examples/shop/stacks/slow-scripts.ts"]
 deps = ["cargo:spul", "npm:shop-next", "npm:@spul/client", "npm:@spul/probe-node"]
 world = true
 env = [
@@ -319,6 +319,10 @@ slice = "shop-next"
 match = { method = "POST", url = "https://api.resend.com/emails" }
 response = { status = 200, json = { id = "receipt" } }
 
+[[world.overrides]]
+tests = "@spul/shop-next::slow scripts: *"
+slice = "shop-next-slowly"
+
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
 # on, its port, its database, its declared periodic work and whether it
@@ -370,6 +374,16 @@ env = { NODE_ENV = "production", SITE_URL = "http://shop-next", MAIL_TO = "", RE
 
 [slices.shop-next]
 services = ["shop-next"]
+
+# The same shop, with its scripts slow to arrive.
+[services.shop-next-slowly]
+start = ["node", "examples/shop/stacks/slow-scripts.ts"]
+runtime = "other"
+port = 4030
+env = { SHOP = "shop-next" }
+
+[slices.shop-next-slowly]
+services = ["shop-next", "shop-next-slowly"]
 
 [databases.shop-next]
 engine = "postgres"
