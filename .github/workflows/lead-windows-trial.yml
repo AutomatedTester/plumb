@@ -1,4 +1,4 @@
-# A trial, not for merging: one test of the checkout, many times.
+# A trial, not for merging: how often the runner's Postgres drops a new connection, and why.
 name: Lead's Windows trial
 on:
   push:
@@ -14,43 +14,23 @@ defaults:
 jobs:
   trial:
     runs-on: windows-latest
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2]
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: windows-suites-trial }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: |
-          mkdir -p out
-          {
-            echo "SPUL_CHROME=C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-            echo "SPUL_CHROMEDRIVER=$ChromeWebDriver\\chromedriver.exe"
-            echo "SPUL_BROWSER=chrome"
-            echo "SPUL_REQUIRE_POSTGRES=1"
-            echo "SPUL_POSTGRES_BIN=$PGBIN"
-            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\release\\spul.exe"
-          } >> "$GITHUB_ENV"
-      - run: npm ci
-      - run: cargo build --release -p spul
-      - run: ./target/release/spul build npm:@spul/probe-node npm:@spul/checkout py:checkout-pricing py:spul-probe || (npm run build -w probe/node; npm run build -w client/ts; npm run build -w @spul/checkout; ls examples/checkout/pricing/.venv)
-      - name: Again and again
+      - run: powershell -Command 'Get-Service postgresql* | Set-Service -StartupType Manual -PassThru | Start-Service'
+      - name: Connect again and again
         run: |
-          cd examples/checkout
-          node -e 'const fs=require("fs");const f="suite/services.e2e.ts";fs.writeFileSync(f,fs.readFileSync(f,"utf8").replace(`assert.equal(first!.process, "browser");`,`assert.equal(first!.process, "browser", JSON.stringify(first).slice(0,4000));`))'
-          for i in 1 2 3; do node -e 'const t=Date.now();while(Date.now()-t<25*60e3);' & done
-          end=$((SECONDS+1400)); n=0
-          while [ $SECONDS -lt $end ]; do n=$((n+1))
-            node --test --test-reporter=tap --test-force-exit --test-name-pattern="a wrong total is traced" suite/services.e2e.ts > ../../out/$n.log 2>&1
-            if grep -q '^# fail 0' ../../out/$n.log; then echo "$n ok"; rm ../../out/$n.log; else echo "$n FAIL"; grep -A3 'error:' ../../out/$n.log | cut -c1-4500; fi
-          done
-      - run: mkdir -p out/timelines && cp -r target/spul/timelines/. out/timelines/ || true
+          export PGUSER=postgres PGPASSWORD=root PATH="$PGBIN:$PATH"
+          mkdir -p out
+          psql -Atc "select version()" -c "show log_directory" -c "show data_directory" -c "show logging_collector"
+          powershell -Command "Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled" || true
+          one() { local h=$1 n=$2 i bad=0; for i in $(seq $n); do psql -h $h -Atc "select 1" >/dev/null 2>>out/$h-$3.err || bad=$((bad+1)); done; echo "$h worker $3: $bad of $n failed"; }
+          echo "one at a time"; one ::1 1500 a; one 127.0.0.1 1500 a
+          echo "four at a time"; for w in 1 2 3 4; do one ::1 1000 $w & done; wait
+          cat out/*.err | sort | uniq -c | sort -rn | head
+      - name: What Postgres said
         if: always()
+        run: |
+          D=$(PGUSER=postgres PGPASSWORD=root "$PGBIN/psql" -Atc "show data_directory"); cat "$D"/log/* | grep -aiE "487|shared memory|could not|terminated|crash|FATAL|PANIC|exception" | sort | cut -c25-300 | uniq -c | head -60; mkdir -p out; cp -r "$D/log" out/
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: "out-${{ matrix.n }}", path: out }
+        with: { name: out, path: out }
