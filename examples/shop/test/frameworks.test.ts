@@ -114,6 +114,7 @@ test("a patch release changes nothing, and a minor release does", () => {
 
 test("what works in another way on Windows is named under the table", () => {
   assert.match(update(EMPTY, [django("windows chrome")], "change"), /On Windows:\n\n- Django runs behind Uvicorn/);
+  assert.doesNotMatch(update(EMPTY, [django("linux chrome")], "change"), /On Windows:/);
 });
 
 test("without any record there is nothing to go by", () => {

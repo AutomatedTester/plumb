@@ -178,6 +178,8 @@ function parse(table: string): Row[] {
   });
 }
 
+const onWindows = (row: Row) => places.some((p) => p.startsWith("windows") && row.places[p] !== NOT_RUN);
+
 function print(rows: Row[]): string {
   const order = Object.keys(projects);
   const sorted = rows.toSorted((a, b) => order.indexOf(a.project) - order.indexOf(b.project) || Number(a.previous) - Number(b.previous));
@@ -189,7 +191,7 @@ function print(rows: Row[]): string {
       line([projects[r.project]!.framework, r.version + (r.previous ? PREVIOUS : ""), r.with, r.tests, ...places.map((p) => r.places[p]!)]),
     ),
   ];
-  const windows = [...new Set(sorted.map((r) => projects[r.project]!.windows))].filter((w) => w !== undefined);
+  const windows = [...new Set(sorted.filter(onWindows).map((r) => projects[r.project]!.windows))].filter((w) => w !== undefined);
   const notes = windows.length ? ["", "On Windows:", "", ...windows.map((w) => `- ${w}`)] : [];
   return `\n\n${[...table, ...notes].join("\n")}\n\n`;
 }
