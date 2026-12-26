@@ -23,7 +23,7 @@ export interface QueryProbe {
   trace: AsyncLocalStorage<Trace | undefined>;
   record(body: QueryBody, trace: Trace | undefined): void;
   now(): number;
-  /** Whether the statement about to run on `client` is a library's own, which is left out. */
+  /** Whether `client` is about to connect, or run a statement, for a library itself, which is left out. */
   quiet?(client: object): boolean;
 }
 
@@ -72,6 +72,7 @@ export function instrumentPg(pg: { Client: { prototype: object } }, probe: Query
   const proto = pg.Client.prototype as { connect: Connect; query: Query };
   const connect = proto.connect;
   proto.connect = function (this: PgClient, callback) {
+    if (probe.quiet?.(this)) return connect.call(this, callback);
     const ended = probe.work.add(itemOf(`connect ${databaseOf(this)}`, probe.trace.getStore()));
     // pg says no more of a connection whose client is ended meanwhile.
     this.once?.("end", ended);
