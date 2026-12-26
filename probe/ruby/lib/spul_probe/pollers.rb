@@ -20,7 +20,7 @@ module SpulProbe
       # The clock has moved.
       def look(now = Clock.real_monotonic)
         @moved_at = now
-        @lock.synchronize { @polling.dup }.each(&:wake_up)
+        @lock.synchronize { @polling.dup }.each { |poller| wake(poller) }
       end
 
       # How long a poller waits that would wait `time`, and that looks every
@@ -51,6 +51,15 @@ module SpulProbe
         Constants.on("SolidQueue::Processes::Poller") { |poller| poller.prepend(Poller) }
       end
     end
+
+    # The clock has moved whether or not this one can be woken: it looks by
+    # itself in time.
+    def self.wake(poller)
+      poller.wake_up
+    rescue StandardError
+      nil
+    end
+    private_class_method :wake
 
     after_fork
 
