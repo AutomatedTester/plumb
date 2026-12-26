@@ -465,8 +465,8 @@ without a probe.
   `setImmediate`, `Math.random`, `crypto.getRandomValues`, `randomUUID`,
   `randomBytes`, `randomFill`, `randomFillSync` and `randomInt`; in Python `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
-  `utcnow` and `date.today`, `time.sleep`, `threading.Timer`, and the
-  asyncio loop's clock and timers; in Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
+  `utcnow` and `date.today`, `time.sleep`, `threading.Timer`, the
+  asyncio loop's clock and timers, the `random` module and `uuid.uuid4`; in Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
   `DateTime.now`, `Process.clock_gettime` for the real and monotonic
   clocks, `sleep`, `Random`, `Kernel#rand` and `SecureRandom`. A wait with a
   deadline inside the language's own library (in Ruby `Queue#pop`,
