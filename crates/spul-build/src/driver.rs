@@ -22,6 +22,7 @@ use crate::graph::Graph;
 use crate::lead::Lead;
 use crate::npm::Npm;
 use crate::python::Python;
+use crate::ruby::Ruby;
 use crate::{files, services, world, BuildAdapter, Commands, Target};
 
 /// What one build or test call did.
@@ -102,10 +103,17 @@ impl<'a> Filter<'a> {
         (self.keep.is_empty() || any(&self.keep)) && !any(&self.drop)
     }
 
-    /// Whether the static checks run: they do unless it names what to keep,
-    /// or leaves out `check:`, which their names start with.
+    /// Whether the static checks of the targets it keeps run: they do unless
+    /// it leaves out `check:`, which their names start with.
     fn keeps_checks(&self) -> bool {
-        self.keep.is_empty() && self.keeps(std::iter::once("check:"))
+        !self.drop.iter().any(|t| "check:".contains(t))
+    }
+
+    /// Whether the static checks that are of no one target run: they do
+    /// unless it names what to keep, so that the parts a run is split into
+    /// leave them to the one that is the rest.
+    fn keeps_shared_checks(&self) -> bool {
+        self.keep.is_empty() && self.keeps_checks()
     }
 }
 
@@ -123,7 +131,8 @@ impl Driver {
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
     /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
-    /// for any `pyproject.toml` project under the root. The components
+    /// for any `pyproject.toml` project under the root and Ruby for any
+    /// `Gemfile` there. The components
     /// adapter is always there, as `spul.toml` may declare one later.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         Driver::new(root).with_adapters_found()
@@ -187,6 +196,10 @@ impl Driver {
         let python = Python::new(&root);
         if python.has_projects() {
             driver = driver.with_adapter(python);
+        }
+        let ruby = Ruby::new(&root);
+        if ruby.has_projects() {
+            driver = driver.with_adapter(ruby);
         }
         // It reads its table each time, and a daemon's driver outlives the
         // edit that adds the first component.
@@ -267,13 +280,11 @@ impl Driver {
         Ok(self.plan()?.0)
     }
 
-    /// Builds the named targets, or every target. One that is as its last
+    /// Builds the named targets, or every target; with a `filter`, those of
+    /// them it keeps, as [`Filter`] reads it, and all they depend on. One that is as its last
     /// build from the same inputs left it is skipped, where its adapter can
     /// tell.
     pub fn build(&self, params: &BuildRunParams) -> ToolResult<Report> {
-        if params.filter.is_some() {
-            return Err(ToolError::NotImplemented("a build's filter"));
-        }
         let (graph, owner) = self.plan()?;
         let targets: Vec<String> = match &params.targets {
             Some(named) => {
@@ -290,6 +301,13 @@ impl Driver {
             .into_iter()
             .filter(|t| owner.contains_key(t))
             .collect();
+        let targets = match &params.filter {
+            Some(filter) => kept_with_deps(&graph, &targets, filter)?
+                .into_iter()
+                .filter(|t| owner.contains_key(t))
+                .collect(),
+            None => targets,
+        };
         let mut items = Vec::new();
         for ((_, i), mine) in in_turns(&graph, &owner, &targets) {
             let adapter = &self.adapters[i];
@@ -321,6 +339,8 @@ impl Driver {
         let filter = Filter::new(params.filter.as_deref().unwrap_or_default());
         let (graph, owner) = self.plan()?;
         let mut results = self.load();
+        // What the filter keeps, by adapter.
+        let mut kept: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         // What each node reports, in dependency order: its remembered
         // items when it is skipped, else the slot its run fills in.
         let mut slots: Vec<Option<Vec<RunItem>>> = Vec::new();
@@ -334,6 +354,11 @@ impl Driver {
             };
             if !filter.keeps(node.members.iter().map(String::as_str)) {
                 continue;
+            }
+            for member in &node.members {
+                if let Some(owner) = owner.get(member) {
+                    kept.entry(*owner).or_default().push(member.clone());
+                }
             }
             if params.selection == Selection::Affected {
                 if let Some(last) = results
@@ -361,6 +386,9 @@ impl Driver {
                 .or_default()
                 .push((slots.len(), node));
             slots.push(None);
+        }
+        if let Some(named) = params.filter.as_ref().filter(|_| kept.is_empty()) {
+            return Err(keeps_nothing(named));
         }
         let mut tested = Vec::new();
         // The nodes whose tests failed in this run, with the first that did.
@@ -480,13 +508,21 @@ impl Driver {
             }
         }
         self.save(&results)?;
-        // Testing everything also runs every static check, and so does
-        // testing everything but what a filter leaves out.
+        // Testing all of a target checks it too.
         if params.selection == Selection::All && filter.keeps_checks() {
-            for adapter in &self.adapters {
-                match adapter.check() {
-                    Ok(found) => items.extend(found),
-                    Err(e) => items.push(tool_error(&format!("check: {}", adapter.name()), &e)),
+            for (index, adapter) in self.adapters.iter().enumerate() {
+                let mut found = Vec::new();
+                if let Some(targets) = kept.get(&index) {
+                    found.push(adapter.check_targets(targets));
+                }
+                if filter.keeps_shared_checks() {
+                    found.push(adapter.check());
+                }
+                for found in found {
+                    match found {
+                        Ok(found) => items.extend(found),
+                        Err(e) => items.push(tool_error(&format!("check: {}", adapter.name()), &e)),
+                    }
                 }
             }
         }
@@ -572,6 +608,35 @@ impl Driver {
 /// The nodes of one wave to run, by adapter, each with its slot in the
 /// report.
 type Wave<'a> = BTreeMap<usize, Vec<(usize, &'a crate::graph::Node)>>;
+
+/// The targets a filter keeps, with everything they depend on, in the
+/// graph's order.
+fn kept_with_deps(graph: &Graph, targets: &[String], filter: &str) -> ToolResult<Vec<String>> {
+    let terms = Filter::new(filter);
+    let nodes: Vec<_> = graph.nodes().collect();
+    let mut wanted: BTreeSet<&str> = nodes
+        .iter()
+        .filter(|n| n.members.iter().any(|m| targets.contains(m)))
+        .filter(|n| terms.keeps(n.members.iter().map(String::as_str)))
+        .map(|n| n.id.as_str())
+        .collect();
+    if wanted.is_empty() {
+        return Err(keeps_nothing(filter));
+    }
+    // A node comes after all it depends on.
+    for node in nodes.iter().rev() {
+        if wanted.contains(node.id.as_str()) {
+            wanted.extend(node.deps.iter().map(String::as_str));
+        }
+    }
+    let wanted = nodes.iter().filter(|n| wanted.contains(n.id.as_str()));
+    Ok(wanted.flat_map(|n| n.members.clone()).collect())
+}
+
+/// Nothing built or tested is not a pass.
+fn keeps_nothing(filter: &str) -> ToolError {
+    ToolError::Internal(format!("no target's name fits the filter {filter}"))
+}
 
 /// The nodes that depend on some of `failed`, each with those of them that
 /// nothing else in `failed` explains: what failed below a failure is not a
@@ -1113,6 +1178,11 @@ mod tests {
                 .map(|targets| self.run_tests(targets))
                 .collect()
         }
+        fn check_targets(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(format!("check {}", targets.join(",")));
+            Ok(Vec::new())
+        }
         fn check(&self) -> ToolResult<Vec<RunItem>> {
             self.calls.lock().unwrap().push("check".into());
             if self.broken_check {
@@ -1243,12 +1313,12 @@ mod tests {
         let r = driver.test(&all()).unwrap();
         assert_eq!(outcomes(&r), outcomes(&alone));
         let calls = repo.fake.calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls.len(), 3, "{calls:?}");
         let order = |c: &str| ["lib", "app", "tool"].map(|t| c.find(&format!("fake:{t}")));
         let [lib, app, tool] = order(&calls[0]);
         assert!(calls[0].starts_with("test together "), "{calls:?}");
         assert!(lib < app && tool.is_some(), "{calls:?}");
-        assert_eq!(calls[1], "check");
+        assert_eq!(calls[2], "check");
     }
 
     #[test]
@@ -1344,7 +1414,7 @@ mod tests {
         d.test(&affected()).unwrap();
         repo.fake.calls();
         let r = d.test(&all()).unwrap();
-        assert_eq!(repo.fake.calls().len(), 3 + 1);
+        assert_eq!(repo.fake.calls().len(), 3 + 2);
         assert!(r.items.iter().all(|i| i.outcome == ItemOutcome::Pass));
     }
 
@@ -1360,17 +1430,19 @@ mod tests {
     }
 
     #[test]
-    fn affected_or_filtered_tests_leave_the_checks_out() {
+    fn affected_tests_run_no_checks_and_filtered_ones_only_their_targets() {
         let repo = Repo::new();
         let d = repo.driver();
         d.test(&affected()).unwrap();
+        let calls = repo.fake.calls();
+        assert!(calls.iter().all(|c| c.starts_with("test ")), "{calls:?}");
         d.test(&TestRunParams {
             selection: Selection::All,
             filter: Some("lib".into()),
             max_bytes: None,
         })
         .unwrap();
-        assert!(!repo.fake.calls().contains(&"check".to_string()));
+        assert_eq!(repo.fake.calls(), ["test fake:lib", "check fake:lib"]);
     }
 
     #[test]
@@ -1397,7 +1469,7 @@ mod tests {
                 max_bytes: None,
             })
             .unwrap();
-        assert_eq!(repo.fake.calls(), ["test fake:app"]);
+        assert_eq!(repo.fake.calls(), ["test fake:app", "check fake:app"]);
         assert_eq!(
             outcomes(&r),
             [
@@ -1421,10 +1493,65 @@ mod tests {
 
     #[test]
     fn a_filter_can_name_several_targets_and_leave_some_out() {
-        assert_eq!(filtered("app,tool"), ["test fake:app", "test fake:tool"]);
-        assert_eq!(filtered("app, tool"), ["test fake:app", "test fake:tool"]);
-        assert_eq!(filtered("fake:,!lib"), ["test fake:app", "test fake:tool"]);
-        assert_eq!(filtered("!app,app"), Vec::<String>::new());
+        for filter in ["app,tool", "app, tool", "fake:,!lib"] {
+            assert_eq!(
+                filtered(filter),
+                [
+                    "test fake:app",
+                    "test fake:tool",
+                    "check fake:app,fake:tool"
+                ],
+                "{filter}"
+            );
+        }
+    }
+
+    /// Nothing tested is not a pass: the name may be misspelt.
+    #[test]
+    fn a_filter_that_keeps_nothing_is_a_tool_error() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        for filter in ["ghost", "!app,app", "!fake:"] {
+            let filter = Some(filter.to_string());
+            let test = d.test(&TestRunParams {
+                selection: Selection::Affected,
+                filter: filter.clone(),
+                max_bytes: None,
+            });
+            for r in [d.build(&only(filter.clone())), test] {
+                let said = r.unwrap_err().to_string();
+                assert!(said.contains(filter.as_deref().unwrap()), "{said}");
+            }
+        }
+    }
+
+    fn only(filter: Option<String>) -> BuildRunParams {
+        BuildRunParams {
+            filter,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_filtered_build_takes_in_what_it_needs() {
+        let repo = Repo::new();
+        let d = repo.driver();
+        let built = |params: BuildRunParams| {
+            d.build(&params).unwrap();
+            repo.fake.calls()
+        };
+        assert_eq!(built(only(Some("tool".into()))), ["build fake:tool"]);
+        assert_eq!(built(only(Some("app".into()))), ["build fake:lib,fake:app"]);
+        assert_eq!(
+            built(only(Some("!tool,!lib".into()))),
+            ["build fake:lib,fake:app"],
+            "what one kept target needs is built even if it is left out itself"
+        );
+        let named = BuildRunParams {
+            targets: Some(vec!["fake:lib".into(), "fake:tool".into()]),
+            ..only(Some("!lib".into()))
+        };
+        assert_eq!(built(named), ["build fake:tool"]);
     }
 
     /// So that the parts a run is split into leave nothing out between them.
@@ -1432,8 +1559,8 @@ mod tests {
     fn a_filter_that_only_leaves_out_keeps_the_checks() {
         assert_eq!(
             filtered("!lib,!tool"),
-            ["test fake:app", "check"],
-            "everything but those two"
+            ["test fake:app", "check fake:app", "check"],
+            "the checks of what it keeps, and those of no one target"
         );
         assert_eq!(filtered("!lib,!tool,!check:"), ["test fake:app"]);
     }
@@ -1565,7 +1692,7 @@ mod tests {
         let r = d.ci().unwrap();
         let calls = repo.fake.calls();
         assert_eq!(calls[0], "build fake:lib,fake:app,fake:tool");
-        assert_eq!(calls.len(), 1 + 3 + 1, "{calls:?}");
+        assert_eq!(calls.len(), 1 + 3 + 2, "{calls:?}");
         assert_eq!(r.outcome, Outcome::Pass);
         assert_eq!(r.items.len(), 3 + 6 + 1);
     }
@@ -2046,6 +2173,7 @@ mod tests {
             ))
             .with_adapter(Npm::new(root.canonicalize().unwrap()))
             .with_adapter(Python::new(root.canonicalize().unwrap()))
+            .with_adapter(Ruby::new(root.canonicalize().unwrap()))
             .with_adapter(Components::new(root.canonicalize().unwrap()));
         let g = d.graph().unwrap();
         let client = g.node("npm:@spul/client").unwrap();
@@ -2118,6 +2246,12 @@ mod tests {
         assert_eq!(
             Driver::for_repo(t.path()).adapters(),
             ["cargo", "npm", "python", "components"]
+        );
+        fs::create_dir_all(t.path().join("shop")).unwrap();
+        fs::write(t.path().join("shop/Gemfile"), "").unwrap();
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "python", "ruby", "components"]
         );
     }
 }
