@@ -53,7 +53,8 @@ and an iOS button trait are both `button`).
 ## Lifecycle events
 
 Some things happen to an app that the app does not do itself: it goes to
-the background, the platform ends it, a link or a push message arrives.
+the background, the platform ends it, a link or a push message arrives,
+a person presses the back button of the browser or the phone.
 `app.lifecycle` (`AppLifecycleParams`) makes one happen, then answers
 once the app has settled, like `act.perform`. It is an `app` method
 because it acts on the app, beside `app.open`; the client calls it as
@@ -67,10 +68,20 @@ because it acts on the app, beside `app.open`; the client calls it as
 | `open_link` (`url`) | the page navigates to `url` | the platform opens `url` as a deep link |
 | `push` (`payload`) | the service worker gets a `push` event | the app gets a push message |
 | `install_over` | none | the app is updated in place to the build under test, keeping its data |
+| `back` | one step back in the tab's history, as with the browser's button | Android: the system's back button or gesture; iOS: none |
+| `forward` | one step forward in the tab's history | none |
 
 `url` goes with `open_link` and `payload` with `push`, and with nothing
 else. The payload is delivered as its JSON text, so `event.data.json()`
 returns it on web; native drivers put it in the platform's data fields.
+
+`back` and `forward` are for what is outside the app. A "Back" link that the
+app shows is found and tapped like any other. On web they are WebDriver
+BiDi's `browsingContext.traverseHistory`, whether the step stays in the page,
+as in a single-page app, or loads another. With no step to go to in that
+direction the call fails with `not_actionable`, as the app's failure: a test
+that goes back expects the app to have left a step there. The page a session
+starts on, before `app.open`, is no step.
 
 An event the platform has none of fails with `invalid_params`, whose
 `choices` list the events it has. An event the platform has but Spul
@@ -90,7 +101,9 @@ action. Replay and `session.fork` send it again at the same point, and
 `session.promote` writes it as a `session.lifecycle(...)` step.
 
 The top-level document's probe marks the event with a `lifecycle` busy
-([probe.md](probe.md)), and Spul settles on the idle after it. A push
+([probe.md](probe.md)), and Spul settles on the idle after it. An event that
+loads a page, as `open_link` does and `back` can, takes the marked one away:
+Spul then settles on the new page, as after `app.open`. A push
 runs in a service worker, which has no probe: Spul answers once the
 worker's handler has finished and the page is idle. While
 the page is hidden the virtual clock stands still as at any other time,

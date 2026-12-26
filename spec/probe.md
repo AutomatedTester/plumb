@@ -133,7 +133,8 @@ meaning (`ProbeBusyReason`), and the daemon's settling depends on them:
   (`app.lifecycle`, [platforms.md](platforms.md)). Each one produces
   exactly one `busy` whose only reason is `lifecycle`, sent by the
   top-level document's probe when it sees the event (`visibilitychange`,
-  `pageshow` after a reload, or the navigation a link starts), before
+  `popstate` for a step in its history that stays in the page, `pageshow`
+  after a reload, or the navigation a link starts), before
   the page's own handlers run. The daemon settles on the idle after it,
   as it does after an input's mark. A push runs in a service worker,
   which has no probe; platforms.md says how Spul settles after one.
