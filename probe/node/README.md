@@ -63,9 +63,10 @@ await job("jobs", "order-email", String(id)).run(() => sendEmail(payload));
 `run` gives back what its function does, and throws on what it throws
 (recorded as failed, with the error's message). Without the package it is
 `globalThis.__spulService?.job`. All of these do nothing, or only run
-the job, when the service runs without Spul. A job queued in one process and
-run in another stays work in the first, so that service never settles:
-call `queued()` only where the same process runs the job.
+the job, when the service runs without Spul. A job can be queued in one
+process of the service and run in another, such as one of its `workers`: give
+both the same queue, kind and id. It then runs in the worker's own trace, since
+nothing carries the first one's to it.
 
 Not yet: `pg` cursors and streams,
 and `http2` servers.
