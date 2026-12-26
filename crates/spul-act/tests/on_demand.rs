@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
@@ -166,6 +166,20 @@ async fn press(browser: &Browser) {
     within(settle(browser, SettleFrom::Input { inputs: 1 }, CEILING))
         .await
         .unwrap();
+}
+
+/// Waits until the page has logged this many things. What a worker does is
+/// not the page's to wait for, and a busy machine starts one slowly.
+async fn logged(browser: &Browser, site: &Site, count: usize) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while read(browser, &format!("log.length >= {count}")).await != "true" {
+        if Instant::now() > until {
+            let log = read(browser, "log").await;
+            let asked = site.asked.lock().unwrap();
+            panic!("logged only {log:?} of {count}, and asked for {asked:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// What a JavaScript expression gives in the page, as text, now.
@@ -897,12 +911,7 @@ async fn a_workers_code_does_not_run_in_the_page() {
     // The worker's own work is not the page's to wait for: a load later,
     // all it asked for has come.
     let _ = log;
-    for _ in 0..100 {
-        if read(&browser, "log.length").await != "0" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    logged(&browser, &site, 1).await;
     assert_eq!(read(&browser, "log").await, "worker");
     assert_eq!(site.asked("/part.js"), 1);
     close(browser).await;
@@ -924,22 +933,25 @@ async fn code_a_worker_runs_in_any_way_stays_there() {
                        go.onclick = null;\
                        const text = `importScripts('${location.origin}/loaded.js')`;\
                        const blob = URL.createObjectURL(new Blob([text]));\
-                       for (const url of [blob, '/eval.js', '/mapped.js'])\
-                         new Worker(url).onmessage = (e) => log.push(e.data);\
+                       for (const url of [blob, '/eval.js', '/mapped.js']) {\
+                         const worker = new Worker(url);\
+                         worker.onmessage = (e) => log.push(e.data);\
+                         worker.onerror = (e) => log.push(`${url}: ${e.message}`);\
+                       }\
                      }</script>"
                 ),
             ),
             (
                 "/loaded.js",
-                "import(self.origin + '/one.js').then(() => postMessage('one'));",
+                "import(self.origin + '/one.js').then(() => postMessage('one'), (e) => postMessage(`one: ${e}`));",
             ),
             (
                 "/eval.js",
-                "eval(\"import('/two.js')\").then(() => postMessage('two'));",
+                "eval(\"import('/two.js')\").then(() => postMessage('two'), (e) => postMessage(`two: ${e}`));",
             ),
             (
                 "/mapped.js",
-                "import('/three.js').then(() => postMessage('three'));\n\
+                "import('/three.js').then(() => postMessage('three'), (e) => postMessage(`three: ${e}`));\n\
                  //# sourceURL=webpack:///./src/worker.js",
             ),
             ("/one.js", "globalThis.log?.push('page');"),
@@ -961,12 +973,7 @@ async fn code_a_worker_runs_in_any_way_stays_there() {
         .unwrap();
     open(&browser, &site).await;
     press(&browser).await;
-    for _ in 0..100 {
-        if read(&browser, "log.length").await == "3" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    logged(&browser, &site, 3).await;
     // What the page would ask for again, it would by now.
     press(&browser).await;
     assert_eq!(read(&browser, "log.sort()").await, "one,three,two");
