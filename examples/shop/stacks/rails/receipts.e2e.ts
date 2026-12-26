@@ -24,7 +24,8 @@ test("a receipt that could not be sent is sent ten minutes later", async (t) => 
   const { session } = shop;
   const began = performance.now();
   await session.caller.call("clock.advance", { session: session.id, ms: TEN_MINUTES_MS });
-  // Said, not checked: how long it takes depends on the machine.
+  // Said, not checked. Solid Queue looks for due jobs once a real second, and
+  // its worker for ready ones: the wait is up to both, and mostly under one.
   t.diagnostic(`ten minutes on Spul's clock took ${Math.round(performance.now() - began)} ms`);
 
   await shop.visit("/orders/1001");
