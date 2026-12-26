@@ -533,7 +533,7 @@ impl BuildAdapter for Components {
         }
         let root = normalize(&self.root);
         // The packages the repository keeps, which are nodes of their own.
-        let own = Npm::new(&self.root).package_names().unwrap_or_default();
+        let own = Npm::new(&self.root).package_names()?;
         let mut node = Command::new("node");
         node.arg("--version").current_dir(&self.root);
         let node = crate::timing::noted(&self.commands, "node --version", &mut node, None)
