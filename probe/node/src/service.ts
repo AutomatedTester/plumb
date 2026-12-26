@@ -225,6 +225,9 @@ function install(socket: Socket, welcome: Welcome, service: string, own: Natives
     trace: new AsyncLocalStorage<Trace | undefined>(),
     now,
     record(body: RequestBody | QueryBody | JobBody, trace: Trace | undefined) {
+      // The daemon stops counting a job that waits once its start is
+      // recorded, so the one that runs has to be work there by then.
+      if (body.kind === "job" && flushing) flush();
       const origin = trace ? { process: process_, trace_id: trace.trace_id, span_id: trace.span_id } : { process: process_ };
       send({ type: "record", origin, body });
     },
