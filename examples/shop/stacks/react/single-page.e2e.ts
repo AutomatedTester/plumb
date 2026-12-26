@@ -43,7 +43,7 @@ test("back and forward move between screens on the one page", async () => {
   await shop.product("Enamel mug").tap();
   await shop.addToBasket().tap();
   await shop.menu("Basket").tap();
-  await expect(shop.heading("Your basket")).toBeVisible();
+  await expect(shop.heading("Basket")).toBeVisible();
   await shop.session.lifecycle({ event: "back" });
   await expect(shop.heading("Enamel mug")).toBeVisible();
   await shop.session.lifecycle({ event: "back" });
@@ -51,7 +51,7 @@ test("back and forward move between screens on the one page", async () => {
   await shop.session.lifecycle({ event: "forward" });
   await expect(shop.heading("Enamel mug")).toBeVisible();
   await shop.session.lifecycle({ event: "forward" });
-  await expect(shop.heading("Your basket")).toBeVisible();
+  await expect(shop.heading("Basket")).toBeVisible();
   await expect(shop.line("Enamel mug")).toBeVisible();
   await shop.session.history.once(get("/"));
   for (const path of ["/products/enamel-mug", "/basket"]) {
