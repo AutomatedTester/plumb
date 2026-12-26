@@ -261,6 +261,11 @@ test("a part of a buffer is filled with random bytes and the rest left alone", a
   const bytes = new Uint8Array(view.buffer);
   assert.ok(bytes.subarray(0, 8).every((b) => b === 0));
   assert.ok(bytes.subarray(8).some((b) => b !== 0));
+  // Node.js finds the callback in any of its places.
+  const { randomFill: again } = seededCrypto(1);
+  const fill = (ask: typeof randomFill) =>
+    new Promise<string>((resolve) => ask(Buffer.alloc(8), ((_: unknown, b: Buffer) => resolve(b.toString("hex"))) as never, undefined as never));
+  assert.equal(await fill(again), seededCrypto(1).randomBytes(8).toString("hex"));
   // Nothing to fill is answered at once.
   const nothing = Buffer.alloc(0);
   assert.equal(await new Promise((resolve) => randomFill(nothing, (_, filled) => resolve(filled))), nothing);
