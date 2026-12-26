@@ -4,8 +4,10 @@
 //! function that returns nothing does nothing. The order of numbers or
 //! strings changes too, or a test of a sort would not notice.
 
+mod component;
 mod ruby;
 
+use component::Framework;
 use tree_sitter::{Node, Parser};
 
 /// A language whose functions can be corrupted.
@@ -96,9 +98,36 @@ pub struct Found {
 /// around it, a decorator's to what it decorates; blank lines and comments
 /// belong to none. `None` when `source` does not parse.
 pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -> Option<Found> {
+    functions_in(language, source, source, changed)
+}
+
+/// Whether the functions of the file at `path` can be corrupted.
+pub fn can_read(path: &str) -> bool {
+    Language::of(path).is_some() || Framework::of(path).is_some()
+}
+
+/// [`functions`] of the file at `path`. A Vue or Svelte component is one of
+/// them, by its file's name: what it shows is its output. `None` also when
+/// it is not a file that [`can_read`] knows.
+pub fn functions_of(path: &str, source: &str, changed: &[(usize, usize)]) -> Option<Found> {
+    if let Some(framework) = Framework::of(path) {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let name = file.rsplit_once('.').map_or(file, |(name, _)| name);
+        return component::functions(framework, name, source, changed);
+    }
+    functions(Language::of(path)?, source, changed)
+}
+
+/// [`functions`] of `text`, which stands in `source` at the same places.
+fn functions_in(
+    language: Language,
+    text: &str,
+    source: &str,
+    changed: &[(usize, usize)],
+) -> Option<Found> {
     let mut parser = Parser::new();
     parser.set_language(&language.grammar()).ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = parser.parse(text, None)?;
     let root = tree.root_node();
     // Ruby's grammar does not know every way to write a method, such as
     // `def say = puts "it"`, and knows the ones around it all the same.
@@ -137,7 +166,7 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
             // A Python function ends with its last statement, which may be
             // what went: then it is around the line before.
             None if language == Language::Python => {
-                let lines: Vec<&str> = source.lines().take(*before).collect();
+                let lines: Vec<&str> = text.lines().take(*before).collect();
                 let comment = |l: &&&str| l.starts_with([' ', '\t']) && l.trim().starts_with('#');
                 let up = lines.iter().rev().take_while(comment).count();
                 *before -= up;
@@ -146,7 +175,7 @@ pub fn functions(language: Language, source: &str, changed: &[(usize, usize)]) -
             None => {}
         }
     }
-    for (i, line) in source.lines().enumerate() {
+    for (i, line) in text.lines().enumerate() {
         let number = i + 1;
         let is_changed = changed.iter().any(|(a, b)| (*a..=*b).contains(&number));
         let text = line.trim_end();
