@@ -47,6 +47,14 @@ class PollersTest < Minitest::Test
     assert_equal 1, poller.woken
   end
 
+  def test_a_poller_that_cannot_be_woken_keeps_none_from_waking
+    broken = Poller.new(1)
+    def broken.wake_up = raise(IOError, "closed stream")
+    poller = Poller.new(1)
+    broken.run { poller.run { SpulProbe::Pollers.look } }
+    assert_equal 1, poller.woken
+  end
+
   def test_a_poller_looks_often_for_a_while_after_the_clocks_move
     now = 100.0
     SpulProbe::Pollers.look(now)
