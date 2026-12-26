@@ -93,8 +93,14 @@ env = [
 
 # The Next.js shop: the suite on its production build (examples/shop-next).
 [build.targets."npm:@spul/shop-next"]
-inputs = ["e2e/src", "examples/shop/suite"]
+inputs = ["e2e/src", "examples/shop/suite", "examples/shop/slow-scripts"]
 deps = ["cargo:spul", "npm:shop-next", "npm:@spul/client", "npm:@spul/probe-node"]
+world = true
+env = [
+  "SPUL_BIN", "SPUL_BROWSER", "SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES", "SPUL_PROBE_NODE",
+  "SPUL_CHROMEDRIVER", "SPUL_CHROME", "SPUL_CHROME_ARGS", "CHROME_BIN", "CHROMEDRIVER_PATH",
+  "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER",
+]
 
 # The Nuxt shop: the suite on its production build (examples/shop-nuxt).
 [build.targets."npm:@spul/shop-nuxt"]
