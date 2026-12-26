@@ -74,6 +74,12 @@ impl Running {
         self.process.why_exited(when).await
     }
 
+    /// If it has exited, that it did so, quoting what is known of its output.
+    pub fn how_exited(&mut self) -> Option<ToolError> {
+        let status = self.exited()?;
+        Some(failed(&self.process, &format!("exited ({status})")))
+    }
+
     /// The last lines it wrote so far, stdout and stderr together.
     pub fn output(&self) -> Vec<String> {
         lines(&self.process.output)
