@@ -8,7 +8,7 @@
  * `SPUL_BIN` names the `spul` that runs, or else it is the one on the path.
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -93,7 +93,9 @@ function scriptsOf(app: string): Record<string, string> {
 
 /** Runs one starter with one package manager, and says what came of it. */
 function run(starter: Starter, manager: Manager): string {
-  const dir = mkdtempSync(join(tmpdir(), "spul-starter-"));
+  // By its real name: GitHub's Windows machines spell theirs C:\Users\RUNNER~1,
+  // which nobody works in, and where SvelteKit and Rails fail by themselves.
+  const dir = mkdtempSync(join(realpathSync.native(tmpdir()), "spul-starter-"));
   try {
     const version = managers[manager];
     if (version) {
