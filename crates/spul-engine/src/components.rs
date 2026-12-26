@@ -8,13 +8,13 @@
 //! fixtures and tapes.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use spul_build::{
-    components::{page_dir, page_url, Components, Page, PREFIX},
+    components::{built_at, page_dir, page_url, Components, Page, PREFIX},
     driver::Driver,
 };
 use spul_daemon::engine::EngineResult;
@@ -23,6 +23,7 @@ use spul_protocol::{
     tool::ToolError,
     world::{Fixture, FixtureResponse, RequestMatch},
 };
+use spul_timeline::Hash;
 
 /// A component's built harness page.
 pub(crate) struct Built {
@@ -69,40 +70,36 @@ impl Built {
     }
 }
 
-/// The harness pages an engine has built, by component, with the hash
-/// each was built at.
+/// The harness pages of a repository's components. Each says on disk what it
+/// was built from, so a page that a build or a test run wrote is used as it is.
 pub(crate) struct Pages {
     root: PathBuf,
-    built: Mutex<HashMap<String, String>>,
+    /// Held while a page is looked at and built, so that two mounts of a
+    /// component build it once.
+    building: Mutex<()>,
 }
 
 impl Pages {
     pub(crate) fn new(root: &Path) -> Pages {
         Pages {
             root: root.to_path_buf(),
-            built: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Takes the page on disk as component `name`'s, built at its node's
-    /// hash now, as after a build the driver just ran. Blocks.
-    pub(crate) fn adopt(&self, driver: &Driver, name: &str) {
-        let id = format!("{PREFIX}{name}");
-        let Ok(graph) = driver.graph() else { return };
-        let Some(node) = graph.node_of(&id) else {
-            return;
-        };
-        if Page::read(&page_dir(&self.root, name)).is_ok() {
-            self.built
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(name.to_string(), node.hash.clone());
+            building: Mutex::new(()),
         }
     }
 
     /// Component `name`'s harness page, built now unless it already was
     /// at the node's current hash. Blocks: call it off the async threads.
-    pub(crate) fn get(&self, driver: &Driver, name: &str) -> EngineResult<Built> {
+    ///
+    /// `tested` is the hash that the session's run is recorded against. The
+    /// page built at it is the one to mount, also when the code has changed
+    /// since. Taking it also saves working out the build graph, which takes
+    /// most of a second in a large repository.
+    pub(crate) fn get(
+        &self,
+        driver: &Driver,
+        name: &str,
+        tested: Option<&str>,
+    ) -> EngineResult<Built> {
         let declared = Components::new(&self.root).config()?;
         if !declared.contains_key(name) {
             let mut e = Error::new(
@@ -116,34 +113,28 @@ impl Pages {
             e.data.choices = Some(closest(name, declared.into_keys().collect()));
             return Err(e);
         }
-        let id = format!("{PREFIX}{name}");
-        let graph = driver.graph()?;
-        let hash = graph
-            .node_of(&id)
-            .ok_or_else(|| {
-                ToolError::Internal(format!(
-                    "the build graph has no node {id}: the build driver does not read [components]"
-                ))
-            })?
-            .hash
-            .clone();
         let dir = page_dir(&self.root, name);
-        let mut built = self.built.lock().unwrap_or_else(|e| e.into_inner());
-        if built.get(name) != Some(&hash) || Page::read(&dir).is_err() {
-            built.remove(name);
-            let report = driver.build(&BuildRunParams {
-                targets: Some(vec![id]),
-                ..BuildRunParams::default()
-            })?;
-            if let Some(failed) = report.items.iter().find(|i| i.outcome != ItemOutcome::Pass) {
-                return Err(ToolError::Internal(format!(
-                    "the harness page of component {name} did not build: {}",
-                    failed.reason.as_deref().unwrap_or("no reason given")
-                ))
-                .into());
+        let _building = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        let is_at = |hash: &str| {
+            built_at(&self.root, name).as_deref() == Some(hash) && Page::read(&dir).is_ok()
+        };
+        let hash = match tested.filter(|hash| is_at(hash)) {
+            Some(hash) => hash.to_string(),
+            None => {
+                let id = format!("{PREFIX}{name}");
+                let graph = driver.graph()?;
+                let node = graph.node_of(&id).ok_or_else(|| {
+                    ToolError::Internal(format!(
+                        "the build graph has no node {id}: the build driver does not read \
+                         [components]"
+                    ))
+                })?;
+                if !is_at(&node.hash) {
+                    build(driver, name, id)?;
+                }
+                node.hash.clone()
             }
-            built.insert(name.to_string(), hash.clone());
-        }
+        };
         let page = Page::read(&dir)?;
         let dir = dir
             .strip_prefix(&self.root)
@@ -155,6 +146,22 @@ impl Pages {
             page,
             dir,
         })
+    }
+}
+
+/// Builds the harness page of component `name`, which is target `id`.
+fn build(driver: &Driver, name: &str, id: String) -> EngineResult<()> {
+    let report = driver.build(&BuildRunParams {
+        targets: Some(vec![id]),
+        ..BuildRunParams::default()
+    })?;
+    match report.items.iter().find(|i| i.outcome != ItemOutcome::Pass) {
+        None => Ok(()),
+        Some(failed) => Err(ToolError::Internal(format!(
+            "the harness page of component {name} did not build: {}",
+            failed.reason.as_deref().unwrap_or("no reason given")
+        ))
+        .into()),
     }
 }
 
@@ -193,10 +200,13 @@ pub(crate) async fn built(
     pages: Arc<Pages>,
     driver: Arc<Driver>,
     name: String,
+    tested: Option<Hash>,
 ) -> EngineResult<Built> {
-    tokio::task::spawn_blocking(move || pages.get(&driver, &name))
-        .await
-        .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}")).into()))
+    tokio::task::spawn_blocking(move || {
+        pages.get(&driver, &name, tested.as_ref().map(|hash| hash.0.as_str()))
+    })
+    .await
+    .unwrap_or_else(|e| Err(ToolError::Internal(format!("build driver panicked: {e}")).into()))
 }
 
 #[cfg(test)]
