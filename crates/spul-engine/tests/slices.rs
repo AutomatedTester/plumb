@@ -85,6 +85,11 @@ const both = () => { order(); fetch('/remind'); };
 <button onclick="picture()">Picture</button> <button onclick="listen()">Listen</button>
 <button onclick="fetch('/away')">Away</button> <button onclick="hang()">Hang</button>"""
 
+def on_loop(call, *args):
+    """Calls this on the loop. It is done once this returns, so before the answer."""
+    async def do(): call(*args)
+    asyncio.run_coroutine_threadsafe(do(), loop).result()
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args): pass
     def answer(self, status, body, kind="application/json"):
@@ -133,6 +138,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {})
         if self.path in ("/up", "/count", "/recount"):
             return self.answer(200, {})
+        if self.path == "/databases":
+            named = {k: v.rsplit("/", 1)[1] for k, v in os.environ.items() if k.endswith("DATABASE_URL")}
+            return self.answer(200, named)
         if self.path == "/minute":
             asyncio.run_coroutine_threadsafe(asyncio.sleep(60), loop).result()
             return self.answer(200, {})
@@ -155,7 +163,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/crash":
             os._exit(3)
         if self.path == "/doom":
-            loop.call_soon_threadsafe(loop.call_later, 1, os._exit, 3)
+            on_loop(loop.call_later, 1, os._exit, 3)
             return self.answer(200, {})
         if self.path == "/fade":
             # As a loaded machine does it: its connections first.
@@ -163,10 +171,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os.closerange(3, 1000)
                 time.sleep(0.3)
                 os._exit(3)
-            loop.call_soon_threadsafe(loop.call_later, 1, fade)
+            on_loop(loop.call_later, 1, fade)
             return self.answer(200, {})
         if self.path == "/remind":
-            loop.call_soon_threadsafe(loop.call_later, 600, print, "reminded")
+            on_loop(loop.call_later, 600, print, "reminded")
             return self.answer(200, {})
         if self.path == "/quick":
             return self.answer(200, {})
@@ -224,7 +232,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as e:
                 return self.answer(502, {"error": type(e).__name__})
         if self.path == "/publish":
-            loop.call_soon_threadsafe(news.set)
+            on_loop(news.set)
         self.answer(200, {"total": 40})
 
 def stopping(*args):
@@ -326,10 +334,16 @@ fn daemon(dir: &Path) -> Daemon {
     Daemon::new(Wired::new(Driver::new(dir), dir.join(".spul/timelines")).unwrap())
 }
 
+const LIMIT: Duration = Duration::from_secs(180);
+
+/// Asks the daemon. The limit only keeps a call that hangs from holding up the
+/// suite: GitHub's Windows machines can stand nearly still for most of a
+/// minute, while a session starts a whole Postgres server.
 async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
-    tokio::time::timeout(Duration::from_secs(60), daemon.call(method, params))
+    let what = format!("{method:?} {params}");
+    tokio::time::timeout(LIMIT, daemon.call(method, params))
         .await
-        .expect("timed out")
+        .unwrap_or_else(|_| panic!("no answer in {LIMIT:?}: {what}"))
 }
 
 #[tokio::test]
@@ -719,6 +733,43 @@ async fn a_service_that_dies_between_requests_fails_the_test_and_the_run_says_ho
     }
 }
 
+#[tokio::test]
+async fn a_service_runs_on_the_databases_its_projects_command_built() {
+    let dir = repo(
+        BOTH,
+        "database = \"prices\"\n\n[databases.prices]\nengine = \"postgres\"\n\
+         also = { QUEUE_DATABASE_URL = \"queue\" }\n\
+         migrate = { command = [\"python3\", \"migrate.py\"], inputs = [\"migrate.py\"] }",
+    );
+    let tool = "import os\nassert os.environ['QUEUE_DATABASE_URL']\n\
+                open('ran', 'a').write(os.environ['DATABASE_URL'][:8])\n";
+    std::fs::write(dir.path().join("migrate.py"), tool).unwrap();
+    let daemon = daemon(dir.path());
+    let test = json!({"client": "none", "test": "@acme/shop::orders"});
+    for _ in 0..2 {
+        let new = match call(&daemon, Method::SessionNew, test.clone()).await {
+            Ok(new) => new,
+            Err(e) => {
+                let cannot = ["no Postgres found", "run as root"];
+                let cannot = cannot.iter().any(|why| e.message.contains(why));
+                let required = std::env::var("SPUL_REQUIRE_POSTGRES").as_deref() == Ok("1");
+                assert!(cannot && !required, "{}", e.message);
+                return eprintln!("skipped: {}", e.message);
+            }
+        };
+        let session = json!({"session": new["session"]});
+        let mut ask = json!({"service": "pricing", "method": "GET", "path": "/databases"});
+        ask["session"] = new["session"].clone();
+        let reply = call(&daemon, Method::HttpSend, ask).await.unwrap();
+        let wanted = json!({"DATABASE_URL": "prices", "QUEUE_DATABASE_URL": "prices_queue"});
+        assert_eq!(reply["body"], wanted);
+        call(&daemon, Method::SessionEnd, session).await.unwrap();
+    }
+    // Built once for both.
+    let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+    assert_eq!(ran, "postgres");
+}
+
 /// The shop queues a job in a file for each `/order/<id>`, and its worker
 /// looks for one over and over on real time, as a queue's library does. The
 /// job asks pricing something. `BEATS` gives the shop's processes timers of
@@ -758,15 +809,16 @@ def work():
                 os._exit(5)
             file.unlink()
             with job("mail", "receipt", file.name).run():
-                # Work no probe sees; beside timers it looks like waiting.
-                if "BEATS" not in os.environ:
-                    threading.Event().wait(0.3)
+                # Work no probe sees; beside a timer set for it, it would
+                # look like waiting.
+                threading.Event().wait(0.3)
                 path = os.environ.get("ASKS", "/up")
                 urllib.request.urlopen(os.environ["SPUL_SERVICE_PRICING_URL"] + path).close()
 
 if "PORT" in os.environ:
     http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Web).serve_forever()
 beat()
+loop.call_soon_threadsafe(pathlib.Path("beats").touch)
 threading.Thread(target=work).start()
 "#;
 
@@ -816,6 +868,13 @@ async fn a_request_settles_once_the_job_it_queued_has_run_in_a_worker() {
 async fn timers_of_the_worker_do_not_say_that_a_job_waits_for_the_clock() {
     let dir = queueing("env = { BEATS = \"1\", EVERY = \"1.5\" }");
     let api = start(dir.path()).await.unwrap();
+    // The worker's heartbeat was set before the job came, as in one that
+    // has run for a while.
+    let beats = dir.path().join("beats");
+    while !beats.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    api.send("shop", "GET", "/").await;
     api.send("shop", "GET", "/order/1").await;
     assert_eq!(job_steps(&api), ["queued", "started", "finished"]);
     assert_eq!(api.end().await.outcome, RunOutcome::Pass);
