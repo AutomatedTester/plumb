@@ -726,10 +726,30 @@ var __spulIdle = (() => {
     };
     const heardOf = /* @__PURE__ */ new WeakSet();
     const preloads = /* @__PURE__ */ new Map();
+    const untold = /* @__PURE__ */ new Map();
     const isPreloaded = (link) => {
       heardOf.add(link);
       preloads.get(link)?.();
       preloads.delete(link);
+      untold.delete(link);
+    };
+    const awaitBundled = (link) => {
+      const file = bare(link.href);
+      const fetches = () => (timings?.("resource") ?? []).filter((one) => bare(one.name) === file).length;
+      const before = fetches();
+      untold.set(link, { file, had: () => before > 0 && fetches() === before });
+      preloads.set(link, tracker.begin(`preload GET ${file}`));
+      after(PRELOAD_FRAMES, () => isPreloaded(link));
+    };
+    const isFetched = (link) => {
+      let frames = AWAIT_FRAMES;
+      const look = () => {
+        const waits = untold.get(link);
+        if (waits && !waits.had() && frames-- > 0) later(look);
+        else isPreloaded(link);
+      };
+      if (untold.has(link)) after(RUN_FRAMES, look);
+      else isPreloaded(link);
     };
     const awaitPreloads = () => {
       const links = doc?.querySelectorAll?.(
@@ -761,7 +781,7 @@ var __spulIdle = (() => {
       const { target: script, type } = e ?? {};
       if (!script || !isNaming(script)) return;
       name(script);
-      isPreloaded(script);
+      isFetched(script);
       isStyled(script, type === "load");
       if (script.localName !== "script") return;
       ran.add(script);
@@ -780,7 +800,10 @@ var __spulIdle = (() => {
             if (!isNaming(node)) continue;
             name(node);
             const added = doc.readyState !== "loading" ? addedByVite(node) : void 0;
-            if (added === "code") bundled.add(bare(node.href));
+            if (added === "code") {
+              bundled.add(bare(node.href));
+              awaitBundled(node);
+            }
             if (added === "style") {
               sheets.set(node, tracker.begin(`style sheet ${bare(node.href)}`));
             }
@@ -797,6 +820,7 @@ var __spulIdle = (() => {
         called &&= !(inline && isGecko(win));
         const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
         asked.add({ url, called, there: false, broken: false, finishing: false, end });
+        for (const [link, one] of [...untold]) if (one.file === file) isPreloaded(link);
         tracker.flush();
       },
       ended(url, loaded) {

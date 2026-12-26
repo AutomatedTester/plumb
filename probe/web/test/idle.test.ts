@@ -1766,9 +1766,11 @@ const viteLink = (href: string) => ({
 
 test("a chunk that Vite's build preloads is imported again, as it imports it", async () => {
   const p = withCode();
-  p.add(viteLink("/page.js"));
+  const link = viteLink("/page.js");
+  p.add(link);
   p.code.started("/page.js", false);
   p.code.ended("/page.js", true);
+  p.say("load", link);
   await p.frames(RUN_FRAMES + 2);
   assert.deepEqual(p.imported, ["/page.js"]);
   assert.notDeepEqual(p.sent.at(-1), QUIET);
@@ -1777,14 +1779,80 @@ test("a chunk that Vite's build preloads is imported again, as it imports it", a
   assert.deepEqual(p.sent.at(-1), QUIET);
 });
 
+test("such a chunk is pending from when its link is added, however late the daemon says so", async () => {
+  const p = withCode();
+  const link = viteLink("/page.js");
+  p.add(link);
+  await p.frames(10);
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["preload GET /page.js"] });
+  // It has come, and the daemon has yet to say that it was asked for. The
+  // browser may have no room left to list what it fetched.
+  p.say("load", link);
+  await p.frames(10);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  p.code.started("/page.js", false);
+  await p.frames(10);
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["import GET /page.js"] });
+  p.code.ended("/page.js", true);
+  await p.frames(RUN_FRAMES);
+  assert.deepEqual(p.imported, ["/page.js"]);
+  p.runs.get("/page.js")!();
+  await p.frames(1);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
+test("such a chunk is only an import once the daemon has told of it", async () => {
+  // One whose answer waits for the clock must not hold the page up.
+  const p = withCode();
+  p.add(viteLink("/page.js"));
+  await p.frames(2);
+  p.code.started("/page.js", false);
+  await p.frames(1);
+  assert.deepEqual(p.sent.at(-1), { type: "busy", reasons: ["import GET /page.js"] });
+});
+
+test("a link for such a chunk is let go once it is there, taken out or silent", async () => {
+  // The HTML named this one: nothing is asked for, so the daemon says nothing.
+  const p = withCode("/entry.js");
+  const there = viteLink("/entry.js");
+  p.add(there);
+  p.say("load", there);
+  await p.frames(RUN_FRAMES + 2);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+  const gone = viteLink("/gone.js");
+  p.add(gone);
+  await p.frames(2);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  p.remove(gone);
+  await p.frames(RUN_FRAMES + 2);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+  // Told of nothing by either.
+  p.add(viteLink("/silent.js"));
+  await p.frames(PRELOAD_FRAMES - 1);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  await p.frames(RUN_FRAMES + 3);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+  // The daemon never says that this one was asked for.
+  const untold = viteLink("/untold.js");
+  p.add(untold);
+  p.fetched.push("/untold.js");
+  p.say("load", untold);
+  await p.frames(AWAIT_FRAMES - 1);
+  assert.notDeepEqual(p.sent.at(-1), QUIET);
+  await p.frames(RUN_FRAMES + 3);
+  assert.deepEqual(p.sent.at(-1), QUIET);
+});
+
 test("such a chunk waits for the style sheets added with it, as Vite does", async () => {
   for (const ends of ["load", "error", "removed"]) {
     const p = withCode();
     const sheet = { ...viteLink("/page.css"), rel: "stylesheet", as: "" };
-    p.add(viteLink("/page.js"));
+    const link = viteLink("/page.js");
+    p.add(link);
     p.add(sheet);
     p.code.started("/page.js", false);
     p.code.ended("/page.js", true);
+    p.say("load", link);
     // It can wait for more sheets, that the daemon does not tell of.
     await p.frames(AWAIT_FRAMES * 2);
     assert.deepEqual(p.imported, []);
