@@ -3,7 +3,7 @@
 //! `component:<name>` node and rebuilt whenever that node's hash moves.
 //!
 //! The page is served by the session's gated world: each file it serves
-//! becomes a fixture, answering `GET` at its path on any origin, so the
+//! becomes a fixture, answering `GET` at its path, so the
 //! page opens on the app's origin and its relative fetches meet the app's
 //! fixtures and tapes.
 
@@ -14,7 +14,7 @@ use std::{
 };
 
 use spul_build::{
-    components::{page_dir, Components, Page, PREFIX},
+    components::{page_dir, page_url, Components, Page, PREFIX},
     driver::Driver,
 };
 use spul_daemon::engine::EngineResult;
@@ -36,17 +36,22 @@ pub(crate) struct Built {
 
 impl Built {
     /// One fixture per file the page serves, named by its path: a fixture
-    /// of the same name from an earlier build is replaced.
-    pub(crate) fn fixtures(&self) -> Vec<(String, Fixture)> {
+    /// of the same name from an earlier build is replaced. What Spul puts
+    /// under a path of its own is served on any origin, since a project can
+    /// load its code from another host. What the project keeps at the root of
+    /// its app is served on the page's `origin` only.
+    pub(crate) fn fixtures(&self, origin: &str) -> Vec<(String, Fixture)> {
+        let own = page_url(&self.name);
         self.page
             .files
             .iter()
             .map(|(path, served)| {
                 let file = self.dir.join(&served.file);
+                let origin = if path.contains(&own) { "*" } else { origin };
                 let fixture = Fixture {
                     matches: RequestMatch {
                         method: Some("GET".into()),
-                        url: format!("*{path}"),
+                        url: format!("{origin}{path}"),
                     },
                     response: FixtureResponse {
                         headers: Some(BTreeMap::from([
