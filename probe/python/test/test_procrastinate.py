@@ -63,6 +63,32 @@ async def slow(order):
 async def tidy(timestamp):
     note("ran", ["tidy", timestamp])
 
+def _dump():
+    import asyncio, gc, sys, traceback
+    from spul_probe import _clock, _service
+    threading_event.wait(9)
+    for _ in range(2):
+        clock = _service.current and _service.current.clock
+        print("=== DUMP now", clock and clock.now, "real", _clock._real_monotonic(), flush=True)
+        if clock:
+            print("pending", [(t[0], repr(t[2])[:200]) for t in clock._pending], "library", [(t[0], repr(t[2])[:200]) for t in clock._library])
+            print("real timers", [(t[0], repr(t[2])[:200]) for t in clock.real_timers._heap])
+        for ident, frame in sys._current_frames().items():
+            print("--- thread", ident); print("".join(traceback.format_stack(frame)))
+        for loop in [o for o in gc.get_objects() if isinstance(o, asyncio.BaseEventLoop)]:
+            print("loop", loop, "ready", list(loop._ready))
+            try: print("selector", dict(loop._selector.get_map()))
+            except Exception as e: print(e)
+            for t in asyncio.all_tasks(loop):
+                print("--- task", t); t.print_stack(file=sys.stdout)
+        sys.stdout.flush()
+        threading_event.wait(3)
+
+import threading
+threading_event = threading.Event()
+if "worker" in __import__("sys").argv:
+    threading.Thread(target=_dump, daemon=True).start()
+
 async def app(scope, receive, send):
     if scope["type"] == "lifespan":
         async with jobs.open_async():

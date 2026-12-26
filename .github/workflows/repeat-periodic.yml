@@ -1,0 +1,37 @@
+# Scratch: repeats the Python probe's Procrastinate tests on Windows. It runs
+# only on a push to this branch, which has no pull request.
+name: Repeat the periodic jobs on Windows
+on:
+  push:
+    branches: [claude/project-thread-iaj5v2-windows-repeat]
+permissions:
+  contents: read
+concurrency:
+  group: repeat-periodic
+  cancel-in-progress: true
+jobs:
+  repeat:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4]
+    defaults:
+      run:
+        shell: bash
+        working-directory: probe/python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m venv .venv
+          .venv/Scripts/python -m pip install --quiet --disable-pip-version-check -e '.[test]'
+      - run: |
+          export SPUL_REQUIRE_POSTGRES=1 SPUL_POSTGRES_BIN="$PGBIN"
+          for i in $(seq 25); do
+            .venv/Scripts/python -m pytest -q --tb=short test/test_procrastinate.py -k "periodic or begins or at_once" > out.txt 2>&1 || { echo "=== run $i failed"; cat out.txt; }
+            tail -1 out.txt
+          done
