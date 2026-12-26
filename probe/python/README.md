@@ -41,8 +41,9 @@ probes"; `probe/conformance` checks it.
   timers (`asyncio.sleep`, `call_later`, `call_at`, timeouts), uvloop's too, and the
   `random` module and `uuid.uuid4`, seeded (a forked worker reseeds from
   the seed and which fork it is). `time.localtime`, `gmtime`, `ctime` and
-  `strftime` read it when given no time. Timers aiohttp, httpx
-  and asyncpg set for themselves (keep-alive, timeouts) run on the virtual clock but are not work and
+  `strftime` read it when given no time. Timers aiohttp, httpx,
+  asyncpg and Procrastinate set for themselves (keep-alive,
+  timeouts, the next periodic job) run on the virtual clock but are not work and
   not counted as pending, so the service is never waiting on them. What
   uvicorn, gunicorn and waitress time for themselves (whether a worker is
   alive, when to look for a signal to stop) keeps real time, and so do psycopg's
@@ -96,6 +97,23 @@ they were queued in, which the probe keeps in the task's row beside its
 arguments. A task with a `run_after` is recorded with when it falls due, and
 is not work until then. The worker's own queries are not recorded.
 
+Jobs of Procrastinate's are reported without a call too: queued once the
+transaction that defers them commits, also on the application's own psycopg
+connection or Django's, and run by `procrastinate worker` in the trace they
+were queued in, which the probe keeps in the job's row beside its arguments.
+Procrastinate asks the database which jobs are due, and a database keeps real
+time. Under the virtual clock each of the worker's connections therefore asks
+with a temporary copy of Procrastinate's function that reads the probe's
+clock, so a job tried again in ten minutes runs once the clock has moved ten
+minutes. That needs `PsycopgConnector` and a role that may make temporary
+functions; otherwise the database's clock decides, which is reported as
+`escaped`, as is a Procrastinate before 3.2. The worker's own queries, and
+its look for new jobs every few seconds, are neither work nor recorded. A job
+deferred in a savepoint that is rolled back, in a transaction that commits,
+is recorded as queued though it never runs. A worker that runs without the
+probe hands the trace to the job as one more argument, `spul_traceparent`,
+which it does not know: give the probe to both sides.
+
 Not yet: other ASGI and WSGI servers (hypercorn, daphne, uWSGI), asyncpg's
 `executemany`, cursors and `copy_*`, psycopg's server-side cursors,
 pipelines the application opens, `stream` and `copy`, and psycopg 2.
@@ -103,7 +121,7 @@ pipelines the application opens, `stream` and `copy`, and psycopg 2.
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp, asyncpg, django-tasks-db, httpx, psycopg, and the web servers),
+(aiohttp, asyncpg, django-tasks-db, httpx, procrastinate, psycopg, and the web servers),
 which its tests use (those of `test_postgres.py` also need a Postgres server's programs,
 and a user other than root):
 
