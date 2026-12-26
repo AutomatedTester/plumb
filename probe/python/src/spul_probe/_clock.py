@@ -63,9 +63,12 @@ SERVERS = (
     "gunicorn.workers.gasgi",
     "gunicorn.workers.gthread",
     "gunicorn.workers.workertmp",
+    "psycopg.connection",
+    "psycopg.connection_async",
     "psycopg.waiting",
     "psycopg_pool._acompat",
     "psycopg_pool.base",
+    "psycopg_pool.null_pool_async",
     "psycopg_pool.pool",
     "psycopg_pool.pool_async",
     "psycopg_pool.sched",
@@ -442,8 +445,14 @@ class _RealTimer(asyncio.TimerHandle):
     out in real time: the loop's own timers follow its clock, which is the
     virtual one."""
 
+    #: Those that hold it until it is due.
+    timers = None
+
     def cancel(self):
+        was = self._cancelled
         asyncio.Handle.cancel(self)
+        if not was and self.timers is not None:
+            self.timers._cancelled(self)
 
 
 class _RealTimers:
@@ -452,11 +461,27 @@ class _RealTimers:
     def __init__(self):
         self._changed = threading.Condition()
         self._heap = []
+        #: How many of the heap's are cancelled.
+        self._dead = 0
         self._seq = itertools.count()
         self._thread = None
 
+    def _cancelled(self, timer):
+        """Lets go of the cancelled once they are most of the heap: a database
+        driver sets a timer of minutes for each query, and cancels it."""
+        with self._changed:
+            if timer.timers is None:
+                return  # It fell due just now.
+            timer.timers = None
+            self._dead += 1
+            if self._dead > 64 and self._dead * 2 > len(self._heap):
+                self._heap = [entry for entry in self._heap if entry[2].timers is not None]
+                heapq.heapify(self._heap)
+                self._dead = 0
+
     def call_later(self, loop, delay, callback, args, context):
         timer = _RealTimer(loop.time() + delay, callback, args, loop, context)
+        timer.timers = self
         with self._changed:
             heapq.heappush(self._heap, (_real_monotonic() + delay, next(self._seq), timer))
             if self._thread is None:
@@ -471,6 +496,10 @@ class _RealTimers:
                 while not self._heap or self._heap[0][0] > _real_monotonic():
                     self._changed.wait(self._heap[0][0] - _real_monotonic() if self._heap else None)
                 timer = heapq.heappop(self._heap)[2]
+                if timer.timers is None:
+                    self._dead -= 1
+                    continue
+                timer.timers = None
             try:
                 timer._loop.call_soon_threadsafe(self._fire, timer)
             except RuntimeError:
