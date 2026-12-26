@@ -9,7 +9,7 @@
 //!
 //! The browser is slower to say that a page asked for a script than the
 //! page is to say that it is idle: by a millisecond, or by ten on a busy
-//! machine. So the word of a page that has loaded any script is kept
+//! machine. So the word of a page that has asked for any code is kept
 //! ([`Imports::hold`]) until the page has answered a call that asks nothing,
 //! then the browser's cookie store, which is where requests go too, and then
 //! the page once more if any was told something in the meantime. It has said
@@ -216,7 +216,8 @@ pub(crate) struct Imports {
     /// Whether the cookie store has been asked for since.
     past_store: bool,
     /// Whether a page has been told something since the last time that the
-    /// one Spul drives was asked: a frame tells that one of its work.
+    /// one Spul drives was asked, or had not replied by then: a frame tells
+    /// that one of its work.
     told_more: bool,
 }
 
@@ -261,7 +262,7 @@ impl Imports {
         self.news.try_recv().ok()
     }
 
-    /// Whether any page so far has loaded a script. One that has not may
+    /// Whether any page so far has asked for code. One that has not may
     /// still import something, in a script of its own text: the first time,
     /// Spul can take it for idle too soon.
     pub(crate) fn load_code(&self) -> bool {
@@ -299,7 +300,9 @@ impl Imports {
     pub(crate) fn hold(&mut self, idle: Option<BidiEvent>) {
         self.held = idle;
         self.past_store = false;
-        self.told_more = false;
+        // The page is asked now, but what a frame says once it is told can
+        // come to the page after that.
+        self.told_more = !self.told();
     }
 
     /// What to ask next while it is kept, or `None` once its word counts.
@@ -336,7 +339,7 @@ pub(crate) enum Round {
 struct Pages {
     /// The window each browsing context shows.
     realms: HashMap<String, String>,
-    /// Whether any has asked for a script. Not kept for each: a browser can
+    /// Whether any has asked for code. Not kept for each: a browser can
     /// ask for a page's first ones before it says that there is a new page.
     load_code: bool,
     /// The requests under way, by their ids: the window that asked, and for
@@ -377,7 +380,7 @@ impl Pages {
             }
             let realm = self.realms.get(context)?.clone();
             let url = request["url"].as_str()?.to_owned();
-            self.load_code |= request["destination"] == "script";
+            self.load_code |= request["destination"] == "script" || is_code(params);
             if !is_code(params) {
                 return None;
             }
@@ -542,6 +545,50 @@ mod tests {
         let mut workers = said;
         workers["params"]["frameId"] = Value::Null;
         assert_eq!(in_bidi_words(&workers), None);
+    }
+
+    #[tokio::test]
+    async fn the_page_is_asked_again_if_a_frame_was_being_told_as_it_went_idle() {
+        let (news, tap) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
+        let mut imports = Imports {
+            news,
+            pages: Arc::default(),
+            _tap: tap,
+            telling: FuturesUnordered::new(),
+            held: None,
+            past_store: false,
+            told_more: false,
+        };
+        let idle = || Some(event("script.message", Value::Null));
+        // The frame's report can come to the page behind the first question.
+        imports.telling(tokio::sync::oneshot::channel().1);
+        imports.hold(idle());
+        imports.asking(tokio::sync::oneshot::channel().1);
+        while !imports.told() {
+            imports.progress().await;
+        }
+        assert_eq!(imports.next_round(), Some(Round::Store));
+        assert_eq!(imports.next_round(), Some(Round::Page));
+        assert_eq!(imports.next_round(), None);
+        // A frame that had replied by then had reported.
+        imports.telling(tokio::sync::oneshot::channel().1);
+        imports.progress().await;
+        imports.hold(idle());
+        assert_eq!(imports.next_round(), Some(Round::Store));
+        assert_eq!(imports.next_round(), None);
+    }
+
+    #[test]
+    fn a_page_that_loads_only_styles_or_json_loads_code() {
+        for destination in ["style", "json"] {
+            let mut pages = Pages::default();
+            let realm = json!({"context": "tab", "realm": "1", "userContext": "mine"});
+            pages.hear(&event(REALM_CREATED, realm), "mine");
+            assert!(!pages.load_code);
+            let asked = request(destination, json!("link"), "other", false);
+            assert!(pages.hear(&event(REQUEST, asked), "mine").is_some());
+            assert!(pages.load_code, "{destination}");
+        }
     }
 
     #[test]
