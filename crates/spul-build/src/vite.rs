@@ -1021,6 +1021,28 @@ mod tests {
         }
     }
 
+    /// To Windows `' '` in the root is the root, as it leaves out a space at the
+    /// end of a name, but it cannot be listed.
+    #[test]
+    fn text_that_only_windows_finds_a_directory_for_is_no_path() {
+        let files = [("shop/VERSION", ""), ("ui/a.ts", "")];
+        for text in [
+            "say(names.join(' ')); say('VERSION');",
+            "say('...', 'a '); say('VERSION');",
+            "export default { publicDir: ' ' }; say('VERSION');",
+        ] {
+            let text = format!("import './build/alias';\n{}", text.replace("; ", ";\n"));
+            let config = ("shop/vite.config.ts", &*text);
+            assert!(is_read(&[config, files[0]], "shop/VERSION"), "{text}");
+        }
+        // One before a real path takes nothing from it.
+        for before in [" ", "Loading..."] {
+            let text = format!("import './build/alias';\nsay('{before}', '../ui');");
+            let config = ("shop/vite.config.ts", &*text);
+            assert!(is_read(&[config, files[1]], "ui/a.ts"), "{text}");
+        }
+    }
+
     #[test]
     fn a_path_can_come_from_a_configuration_that_another_extends() {
         let t = project(&[
