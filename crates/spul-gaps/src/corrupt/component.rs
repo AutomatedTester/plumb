@@ -257,7 +257,7 @@ pub(super) fn functions(
     own = first(own, first_changed(&text, changed));
     // Only HTML can be emptied with a comment.
     let is_html =
-        |b: &Block| b.tag != "template" || b.attribute("lang").is_none_or(|l| l == "html");
+        |b: &Block| b.tag != "template" || matches!(b.attribute("lang"), None | Some("html"));
     let can_empty = !text.trim().is_empty() && blocks.iter().all(is_html);
     match own {
         Some(line) if can_empty => functions.push(emptied(name, line, source, &shown)),
