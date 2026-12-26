@@ -570,9 +570,24 @@ mod tests {
         assert_eq!(imports.next_round(), Some(Round::Page));
         assert_eq!(imports.next_round(), None);
         // A frame that had replied by then had reported.
+        imports.telling(tokio::sync::oneshot::channel().1);
+        imports.progress().await;
         imports.hold(idle());
         assert_eq!(imports.next_round(), Some(Round::Store));
         assert_eq!(imports.next_round(), None);
+    }
+
+    #[test]
+    fn a_page_that_loads_only_styles_or_json_loads_code() {
+        for destination in ["style", "json"] {
+            let mut pages = Pages::default();
+            let realm = json!({"context": "tab", "realm": "1", "userContext": "mine"});
+            pages.hear(&event(REALM_CREATED, realm), "mine");
+            assert!(!pages.load_code);
+            let asked = request(destination, json!("link"), "other", false);
+            assert!(pages.hear(&event(REQUEST, asked), "mine").is_some());
+            assert!(pages.load_code, "{destination}");
+        }
     }
 
     #[test]
