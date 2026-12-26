@@ -58,7 +58,8 @@ in one matches its own event in the other. The group comes first, then the
 block's other events in `seq` order. A real clock gives no two events the
 same `t` on purpose, so there every event stands alone.
 
-What a service does by itself, with no `cause` and no `trace_id`, can fall
+A query, a job or a request that a service makes by itself, with no `cause`
+and no `trace_id`, can fall
 anywhere among the events with the same `t`: a queue that looks for lost
 jobs, or a query made while the service starts. So on a virtual clock such
 an event ends no block. All those with one `t` are a group of their own,

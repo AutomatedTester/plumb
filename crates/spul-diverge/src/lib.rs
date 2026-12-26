@@ -248,10 +248,8 @@ fn trees(all: &[&Event], group: bool) -> Trees {
         .collect();
     for (i, e) in all.iter().enumerate().filter(|(i, _)| known[*i]) {
         let concurrent = |next: &Event| {
-            group
-                && next.stream == Stream::Service
-                && next.t == e.t
-                && (next.cause == e.cause || own_work(next))
+            let same = next.stream == Stream::Service && next.cause == e.cause;
+            group && next.t == e.t && (same || own_work(next))
         };
         let next = (i + 1..all.len()).find(|&j| !concurrent(all[j]));
         if next.is_some_and(|j| known[j] && all[j].cause == e.cause) {
@@ -307,12 +305,16 @@ fn on_virtual_clock(events: &[&Event]) -> bool {
         .is_some_and(|e| e.body.get("mode") == Some(&json!("virtual")))
 }
 
-/// Whether a service did this by itself: no action caused it and it belongs
+/// Whether this is a query, a job or a request that a service made by
+/// itself: no action caused it and it belongs
 /// to no trace, such as a queue's look for lost jobs or a query made while
 /// the service starts.
 fn own_work(e: &Event) -> bool {
     let traced = e.origin.as_ref().is_some_and(|o| o.trace_id.is_some());
-    causes::service(e).is_some() && e.cause.is_none() && !traced
+    matches!(e.stream, Stream::Network | Stream::Service)
+        && causes::service(e).is_some()
+        && e.cause.is_none()
+        && !traced
 }
 
 /// Positions of events compared as a whole, in `seq` order.
@@ -534,8 +536,11 @@ pub fn compare_with(run: Side<'_>, baseline: Side<'_>, options: &Options) -> Div
             .map(|&i| side[i].seq)
             .max()
             .unwrap_or(u64::MAX),
-        None => units
-            .get(n)
+        // What services did by themselves stands after the rest of its
+        // moment in the walk, wherever it happened.
+        None => units[n.min(units.len())..]
+            .iter()
+            .find(|u| !(group && own_work(side[u[0]])))
             .and_then(|u| u.iter().map(|&i| side[i].seq).min())
             .unwrap_or(u64::MAX),
     };
