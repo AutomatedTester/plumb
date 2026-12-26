@@ -544,6 +544,35 @@ mod tests {
         assert_eq!(in_bidi_words(&workers), None);
     }
 
+    #[tokio::test]
+    async fn the_page_is_asked_again_if_a_frame_was_being_told_as_it_went_idle() {
+        let (news, tap) = (mpsc::unbounded_channel().1, mpsc::unbounded_channel().1);
+        let mut imports = Imports {
+            news,
+            pages: Arc::default(),
+            _tap: tap,
+            telling: FuturesUnordered::new(),
+            held: None,
+            past_store: false,
+            told_more: false,
+        };
+        let idle = || Some(event("script.message", Value::Null));
+        // The frame's report can come to the page behind the first question.
+        imports.telling(tokio::sync::oneshot::channel().1);
+        imports.hold(idle());
+        imports.asking(tokio::sync::oneshot::channel().1);
+        while !imports.told() {
+            imports.progress().await;
+        }
+        assert_eq!(imports.next_round(), Some(Round::Store));
+        assert_eq!(imports.next_round(), Some(Round::Page));
+        assert_eq!(imports.next_round(), None);
+        // A frame that had replied by then had reported.
+        imports.hold(idle());
+        assert_eq!(imports.next_round(), Some(Round::Store));
+        assert_eq!(imports.next_round(), None);
+    }
+
     #[test]
     fn code_is_of_the_document_that_was_there_when_it_was_asked_for() {
         let mut pages = Pages::default();
