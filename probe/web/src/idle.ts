@@ -428,8 +428,8 @@ interface Asked {
  * `import()` for, as far as the browser can tell, and never for the URL of
  * an element there has been or one an import map would change. The exception
  * is a link that Vite's build adds: it imports what that names, once the style
- * sheets it adds with it have loaded. The page is busy for those and for the
- * link itself, whenever the daemon tells of them.
+ * sheets it adds with it have loaded. The page is busy for those, and for the
+ * link until the daemon tells of it.
  * After anything else the page has RUN_FRAMES to go on in.
  *
  * Code can await what no work here brings: a timer of the virtual clock, or
@@ -580,8 +580,8 @@ function trackCode(
   // when the page imports it on its way: nothing would be pending.
   const heardOf = new WeakSet<object>();
   const preloads = new Map<CodeElement, () => void>();
-  /** What is left to wait for once a link of Vite's has its chunk. */
-  const untold = new Map<CodeElement, () => boolean>();
+  /** Vite's links whose file the daemon has not told of, and whether the page had that already. */
+  const untold = new Map<CodeElement, { file: string; had: () => boolean }>();
   const isPreloaded = (link: CodeElement) => {
     heardOf.add(link);
     preloads.get(link)?.();
@@ -590,28 +590,29 @@ function trackCode(
   };
   /**
    * A busy browser can tell the daemon of a request long after the page has
-   * gone quiet. So the page waits for a link that Vite's build adds itself:
-   * until it has loaded, and the daemon has told of it if it was fetched.
+   * gone quiet. So the page waits for a link that Vite's build adds itself,
+   * until the daemon tells of its import.
    */
   const awaitBundled = (link: CodeElement) => {
     const file = bare(link.href)!;
     const fetches = () =>
       (timings?.("resource") ?? []).filter((one) => bare(one.name) === file).length;
-    const [fetched, before] = [fetches(), told.get(file) ?? 0];
-    untold.set(link, () => fetches() - fetched > (told.get(file) ?? 0) - before);
+    const before = fetches();
+    untold.set(link, { file, had: () => before > 0 && fetches() === before });
     preloads.set(link, tracker.begin(`preload GET ${file}`));
     after(PRELOAD_FRAMES, () => isPreloaded(link));
   };
   /** A link has its file, or never will. */
   const isFetched = (link: CodeElement) => {
-    const waits = untold.get(link);
-    if (!waits) return isPreloaded(link);
     let frames = AWAIT_FRAMES;
     const look = () => {
-      if (frames-- > 0 && waits()) later(look);
+      const waits = untold.get(link);
+      // One that the page had already was not asked for: nobody tells of it.
+      if (waits && !waits.had() && frames-- > 0) later(look);
       else isPreloaded(link);
     };
-    after(RUN_FRAMES, look);
+    if (untold.has(link)) after(RUN_FRAMES, look);
+    else isPreloaded(link);
   };
   const awaitPreloads = () => {
     const links = doc?.querySelectorAll?.(
@@ -693,6 +694,7 @@ function trackCode(
       called &&= !(inline && isGecko(win));
       const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
       asked.add({ url, called, there: false, broken: false, finishing: false, end });
+      for (const [link, one] of [...untold]) if (one.file === file) isPreloaded(link);
       // Said before the daemon has its answer, so it never takes the page for
       // idle in between.
       tracker.flush();

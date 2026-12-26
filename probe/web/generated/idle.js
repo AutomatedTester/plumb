@@ -381,20 +381,20 @@ var __spulIdle = (() => {
     const awaitBundled = (link) => {
       const file = bare(link.href);
       const fetches = () => (timings?.("resource") ?? []).filter((one) => bare(one.name) === file).length;
-      const [fetched, before] = [fetches(), told.get(file) ?? 0];
-      untold.set(link, () => fetches() - fetched > (told.get(file) ?? 0) - before);
+      const before = fetches();
+      untold.set(link, { file, had: () => before > 0 && fetches() === before });
       preloads.set(link, tracker.begin(`preload GET ${file}`));
       after(PRELOAD_FRAMES, () => isPreloaded(link));
     };
     const isFetched = (link) => {
-      const waits = untold.get(link);
-      if (!waits) return isPreloaded(link);
       let frames = AWAIT_FRAMES;
       const look = () => {
-        if (frames-- > 0 && waits()) later(look);
+        const waits = untold.get(link);
+        if (waits && !waits.had() && frames-- > 0) later(look);
         else isPreloaded(link);
       };
-      after(RUN_FRAMES, look);
+      if (untold.has(link)) after(RUN_FRAMES, look);
+      else isPreloaded(link);
     };
     const awaitPreloads = () => {
       const links = doc?.querySelectorAll?.(
@@ -465,6 +465,7 @@ var __spulIdle = (() => {
         called &&= !(inline && isGecko(win));
         const end = tracker.begin(`${IMPORT}GET ${bare(url)}`);
         asked.add({ url, called, there: false, broken: false, finishing: false, end });
+        for (const [link, one] of [...untold]) if (one.file === file) isPreloaded(link);
         tracker.flush();
       },
       ended(url, loaded) {
