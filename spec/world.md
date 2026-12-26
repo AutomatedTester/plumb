@@ -351,6 +351,16 @@ tape, and it is not refused when nothing else would have answered it. The
 response an `answer` gives has no `answered_by`, as its fault says what gave
 it.
 
+A call that a page makes meets a fault only when the session runs services
+behind the page. For a page's calls, a `reorder`, and a `latency` on a document
+or on a call that neither a service nor an `answer` answers, are not
+implemented yet: they are tool errors. A `latency` on something the page has to
+have before it is loaded, such as a script in its HTML, keeps `app.open` from
+settling. The question a browser asks by itself before a cross-origin request
+(a preflight) meets no fault, as not every browser reports it. The faults of a
+page's call are listed on its response or its error, and not on its request,
+which can be written before the gate has decided.
+
 A faulted call's network event lists every fault
 applied to it (`FaultRef`: its kind and its index in the test's list). A
 faulted call is never written to a tape. A fault is part of the world, so the
