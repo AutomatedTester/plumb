@@ -7,6 +7,9 @@
 // done another way: the trace is put in the statement that adds a job, and
 // taken from the row that a claim gives.
 //
+// `PgBoss` itself is found so too, wherever it is, for the database it asks:
+// all that goes through what it holds is its own asking, whoever opened it.
+//
 // Everything here runs in constructors of the service's own classes too, so
 // nothing may be thrown, nor anything that is the service's be changed.
 
@@ -48,8 +51,10 @@ export function findPgBoss(probe: BossProbe, known: WeakSet<object>): void {
     if (making && DATABASE.every((name) => own(proto, name))) setUpDatabase(made, probe.own);
     // Each kind once, and what it extends: the service can extend `PgBoss`.
     for (let at: object | null = proto; at && at !== EventEmitter.prototype && !seen.has(at); at = Object.getPrototypeOf(at) as object | null) {
-      if (isBoss(at) && own(at, "schedule")) bosses.add(at);
-      else if (isBoss(at) && !known.has(at)) {
+      if (isBoss(at) && own(at, "schedule")) {
+        bosses.add(at);
+        askApart(at, probe.asking);
+      } else if (isBoss(at) && !known.has(at)) {
         known.add(at);
         instrumentPgBoss({ Manager: { prototype: at }, isOwnClock: (clock) => ours.has(clock), carried, traceOf: (job) => traces.get(job), follows }, probe);
         found.add(at);
@@ -144,6 +149,42 @@ function setUpDatabase(db: { clock?: PgBossClock }, real: BossProbe["own"]): voi
   });
 }
 
+/**
+ * Has what a `PgBoss` asks of its database be known as its own asking. It
+ * takes the database once, as it is made. Whoever asks it for that later is
+ * the application, and gets the one there is.
+ */
+function askApart(proto: object, asking: BossProbe["asking"]): void {
+  const getDb = own(proto, "getDb")?.value as ((this: object) => Database) | undefined;
+  if (typeof getDb !== "function") throw new Error("this version has no getDb");
+  const held = new WeakMap<object, { db: Database }>();
+  (proto as { getDb: unknown }).getDb = function (this: object) {
+    const before = held.get(this);
+    if (before) return before.db;
+    const db = getDb.call(this);
+    held.set(this, { db });
+    return standIn(db, (value) => (...args) => asking.run("pg-boss", () => value.apply(db, args)));
+  };
+}
+
+type Call = (...args: unknown[]) => unknown;
+
+/**
+ * What stands in for `db`, with each of its functions as `made` makes it. It
+ * is the application's, perhaps, so it is not changed.
+ */
+function standIn(db: Database, made: (value: Call, key: string | symbol) => Call): Database {
+  // Its target is empty, as what a proxy says of a frozen one must be true.
+  return new Proxy({} as Database, {
+    get(_target, key) {
+      const value = Reflect.get(db, key, db) as unknown;
+      return typeof value === "function" ? made(value as Call, key) : value;
+    },
+    set: (_target, key, value) => Reflect.set(db, key, value, db),
+    has: (_target, key) => key in db,
+  });
+}
+
 /** Has what a part sets as it starts count as pg-boss's own. */
 function startApart(proto: object): void {
   const start = own(proto, "start")!.value as (...args: unknown[]) => unknown;
@@ -180,8 +221,7 @@ function carried(args: unknown[]): unknown[] {
 
 /**
  * `db`, but one through which the jobs added get the trace they are added in,
- * and those claimed bring theirs. It is the application's, perhaps, so it is
- * not changed.
+ * and those claimed bring theirs.
  */
 function carrying(db: Database): Database {
   if (wrappers.has(db)) return db;
@@ -197,17 +237,10 @@ function carrying(db: Database): Database {
     return result;
   };
   const withTransaction: Database["withTransaction"] = (fn, ...rest) => db.withTransaction!((tx) => fn(carrying(tx)), ...rest);
-  // Its target is empty, as what a proxy says of a frozen one must be true.
-  const wrapper = new Proxy({} as Database, {
-    get(_target, key) {
-      if (key === "executeSql") return executeSql;
-      const value = Reflect.get(db, key, db) as unknown;
-      if (typeof value !== "function") return value;
-      if (key === "withTransaction") return withTransaction;
-      return (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(db, args);
-    },
-    set: (_target, key, value) => Reflect.set(db, key, value, db),
-    has: (_target, key) => key in db,
+  const wrapper = standIn(db, (value, key) => {
+    if (key === "executeSql") return executeSql as Call;
+    if (key === "withTransaction") return withTransaction as Call;
+    return (...args) => value.apply(db, args);
   });
   carriers.set(db, wrapper);
   wrappers.add(wrapper);
