@@ -38,6 +38,42 @@ test("moving between screens never loads a second page", async () => {
   }
 });
 
+test("back and forward move between screens on the one page", async () => {
+  const shop = await open();
+  await shop.product("Enamel mug").tap();
+  await shop.addToBasket().tap();
+  await shop.menu("Basket").tap();
+  await expect(shop.heading("Your basket")).toBeVisible();
+  await shop.session.lifecycle({ event: "back" });
+  await expect(shop.heading("Enamel mug")).toBeVisible();
+  await shop.session.lifecycle({ event: "back" });
+  await expect(shop.product("Hand grinder")).toBeVisible();
+  await shop.session.lifecycle({ event: "forward" });
+  await expect(shop.heading("Enamel mug")).toBeVisible();
+  await shop.session.lifecycle({ event: "forward" });
+  await expect(shop.heading("Your basket")).toBeVisible();
+  await expect(shop.line("Enamel mug")).toBeVisible();
+  await shop.session.history.once(get("/"));
+  for (const path of ["/products/enamel-mug", "/basket"]) {
+    await shop.session.history.never(get(path));
+  }
+});
+
+test("back returns to the search that was made, and to what it found", async () => {
+  const shop = await open();
+  await shop.search().type("grinder");
+  await shop.startSearch().tap();
+  await shop.product("Hand grinder").tap();
+  await expect(shop.heading("Hand grinder")).toBeVisible();
+  await shop.session.lifecycle({ event: "back" });
+  await expect(shop.product("Hand grinder")).toBeVisible();
+  await expect(shop.product("Enamel mug")).toBeHidden();
+  await expect(shop.search()).toHaveValue("grinder");
+  await shop.session.lifecycle({ event: "back" });
+  await expect(shop.product("Enamel mug")).toBeVisible();
+  await expect(shop.search()).toHaveValue("");
+});
+
 test("a screen opened directly is the one page that is loaded", async () => {
   const shop = await open("/products/hand-grinder");
   await expect(shop.heading("Hand grinder")).toBeVisible();
