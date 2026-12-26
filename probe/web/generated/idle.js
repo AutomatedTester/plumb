@@ -887,8 +887,8 @@ var __spulIdle = (() => {
     return tracker;
   }
   function registerIdleHandlers(probe, tracker) {
-    probe.handlers["mark"] = () => {
-      tracker.input();
+    probe.handlers["mark"] = (command) => {
+      tracker.mark(command.reason ?? INPUT);
       return null;
     };
     probe.handlers["navigation.ended"] = (command) => {

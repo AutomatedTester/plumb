@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use spul_protocol::{
-    protocol::{ProbeCommand, ProbeMessage},
+    protocol::{MarkReason, ProbeCommand, ProbeMessage},
     tool::{ToolError, ToolResult},
 };
 use tokio::{
@@ -52,6 +52,7 @@ use tokio::{
 
 use crate::{
     bidi::{BidiClient, BidiEvent},
+    history::{History, HistoryStep, Traversed},
     leaving::{self, Navigations},
     BrowserSession,
 };
@@ -434,6 +435,7 @@ pub struct Browser {
     opened: Opened,
     /// Which frame input goes to.
     input: crate::input::Router,
+    history: History,
     // Field order matters: the browser is stopped before its driver.
     browser: BrowserGuard,
     server: BidiServer,
@@ -809,6 +811,7 @@ impl Browser {
             realms,
             opened,
             input,
+            history: History::of(options.browser),
             browser,
             server,
         })
@@ -877,6 +880,7 @@ pub struct Tab {
     realms: Mutex<mpsc::UnboundedReceiver<BidiEvent>>,
     opened: Opened,
     input: crate::input::Router,
+    history: History,
     left: Leftovers,
     closed: bool,
 }
@@ -944,6 +948,7 @@ impl Browser {
             realms: realms(&self.bidi, &user_context),
             opened: Opened::of(&self.bidi, &user_context),
             input: crate::input::Router::of(&self.bidi, &user_context),
+            history: History::of(self.kind),
             user_context,
             context: String::new(),
             left: Leftovers::default(),
@@ -1002,6 +1007,13 @@ impl Tab {
         Ok(())
     }
 
+    /// Whatever the tab has shown until now came before the app: no step
+    /// back in its history leads there.
+    pub async fn app_comes_next(&self) -> ToolResult<()> {
+        let next = self.history.app_comes_next(self.bidi(), &self.context);
+        Ok(next.await?)
+    }
+
     /// The ids of the subscriptions the tab made, which go when it closes.
     pub fn subscriptions(&self) -> Vec<String> {
         self.left.lock().subscriptions.clone()
@@ -1032,6 +1044,8 @@ impl Tab {
             realms: &self.realms,
             opened: &self.opened,
             input: &self.input,
+            history: &self.history,
+            kind: self.browser.kind,
         }
     }
 }
@@ -1207,7 +1221,7 @@ fn session_events(kind: BrowserKind) -> Vec<&'static str> {
 
 /// The event that says a context shows another page. It is all both browsers
 /// say of one shown again.
-const REALM_CREATED: &str = "script.realmCreated";
+pub(crate) const REALM_CREATED: &str = "script.realmCreated";
 
 /// The realms created in a user context.
 fn realms(bidi: &BidiClient, user_context: &str) -> Mutex<mpsc::UnboundedReceiver<BidiEvent>> {
@@ -1576,6 +1590,8 @@ struct Driving<'a> {
     opened: &'a Opened,
     /// Which frame input goes to.
     input: &'a crate::input::Router,
+    history: &'a History,
+    kind: BrowserKind,
 }
 
 impl Driving<'_> {
@@ -1583,6 +1599,7 @@ impl Driving<'_> {
     /// Settling beyond that is the probe's job.
     async fn navigate(&self, url: &str) -> ToolResult<()> {
         self.input.reset();
+        self.history.forget();
         self.bidi
             .command(
                 "browsingContext.navigate",
@@ -1707,6 +1724,13 @@ impl Driving<'_> {
                     // The connection closed; the probe's queue says so.
                     None => std::future::pending().await,
                 },
+                () = self.history.arrived(self.context) => {
+                    let mark = ProbeCommand::Mark { reason: Some(MarkReason::Lifecycle) };
+                    self.bidi.send_and_forget(
+                        "script.callFunction",
+                        probe_call_params(self.context, &json!(mark)),
+                    );
+                }
             }
         };
         let Some(event) = event else {
@@ -1766,7 +1790,23 @@ impl Driving<'_> {
         Ok(true)
     }
 
+    async fn traverse_history(&self, step: HistoryStep) -> ToolResult<Traversed> {
+        self.input.reset();
+        let (traversed, mark) = self
+            .history
+            .traverse(self.bidi, self.kind, self.context, step)
+            .await?;
+        if mark {
+            let mark = ProbeCommand::Mark {
+                reason: Some(MarkReason::Lifecycle),
+            };
+            self.probe_call(json!(mark)).await?;
+        }
+        Ok(traversed)
+    }
+
     async fn perform_input(&self, actions: Value) -> ToolResult<()> {
+        self.history.forget();
         // The input can send away a page shown again since the last one
         // settled, which would take its mark with it. Whoever holds the
         // queue is settling, and reconnects it.
@@ -1853,6 +1893,9 @@ macro_rules! drive_session {
             async fn show(&self) -> ToolResult<bool> {
                 self.driving().show().await
             }
+            async fn traverse_history(&self, step: HistoryStep) -> ToolResult<Traversed> {
+                self.driving().traverse_history(step).await
+            }
             async fn perform_input(&self, actions: Value) -> ToolResult<()> {
                 self.driving().perform_input(actions).await
             }
@@ -1878,6 +1921,8 @@ impl Browser {
             realms: &self.realms,
             opened: &self.opened,
             input: &self.input,
+            history: &self.history,
+            kind: self.kind,
         }
     }
 }

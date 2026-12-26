@@ -1283,13 +1283,14 @@ export type ProbeHandlers = ProbeGlobal;
 
 /**
  * Adds the idle probe's commands to the shared probe object: `mark` marks
- * an input the page may not have seen as one, such as a hover, and
+ * an input the page may not have seen as one, such as a hover, or an event
+ * it may have been told nothing of (`lifecycle`), and
  * `navigation.ended` says that no page is coming from a URL. Both reply
  * null.
  */
 export function registerIdleHandlers(probe: ProbeHandlers, tracker: IdleTracker): void {
-  probe.handlers["mark"] = () => {
-    tracker.input();
+  probe.handlers["mark"] = (command) => {
+    tracker.mark((command as { reason?: string }).reason ?? INPUT);
     return null;
   };
   probe.handlers["navigation.ended"] = (command) => {
