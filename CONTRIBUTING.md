@@ -178,7 +178,7 @@ limits. `spul-bench ci-job` adds how long a CI run's slowest Linux job took.
 CI runs both: `compare` on a pull request, with its table in the job's
 summary, and `nightly` on trunk, which keeps its results in `results.jsonl`
 on the branch `performance-results`. A pull request that touches only what no
-budget measures, such as docs or skills, is not compared: `ci.yml` lists those
+budget runs, such as docs or skills, is not compared: `ci.yml` lists those
 paths. When you add a budget for a time, run
 the "Speed budgets' noise" workflow on your branch to find the margin it can
 bear: it compares a commit with itself 50 times.
