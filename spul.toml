@@ -383,6 +383,10 @@ slice = "shop-nuxt"
 match = { method = "POST", url = "https://mail.example.com/send" }
 response = { status = 202 }
 
+[[world.overrides]]
+tests = "@spul/shop-next::slow scripts: *"
+slice = "shop-next-slowly"
+
 # The [services], [slices] and [databases] tables declare the services
 # behind a client, in any language: how Spul starts each one, what it runs
 # on, its port, its database, its declared periodic work and whether it
@@ -527,6 +531,17 @@ env = { NODE_ENV = "production", SITE_URL = "http://shop-next", MAIL_TO = "", RE
 
 [slices.shop-next]
 services = ["shop-next"]
+
+# The same shop, with its scripts slow to arrive.
+[services.shop-next-slowly]
+start = ["node", "proxy.ts"]
+dir = "examples/shop/slow-scripts"
+runtime = "other"
+port = 4030
+env = { SHOP = "shop-next" }
+
+[slices.shop-next-slowly]
+services = ["shop-next", "shop-next-slowly"]
 
 [databases.shop-next]
 engine = "postgres"
