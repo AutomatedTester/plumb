@@ -113,8 +113,10 @@ env = ["SPUL_BROWSER", "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER"]
 [build.targets."cargo:spul-service"]
 env = ["SPUL_POSTGRES_BIN", "SPUL_REQUIRE_POSTGRES"]
 
-# Its slice tests start services with the Node.js probe, as built.
+# Its slice tests start services with the Node.js probe, as built, and its
+# component tests mount the samples of spul-build's.
 [build.targets."cargo:spul-engine"]
+inputs = ["crates/spul-build/tests/samples"]
 deps = ["npm:@spul/probe-node"]
 env = ["SPUL_BROWSER", "SPUL_FIREFOX", "SPUL_FIREFOX_ARGS", "SPUL_GECKODRIVER"]
 

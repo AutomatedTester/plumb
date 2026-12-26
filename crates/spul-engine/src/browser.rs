@@ -1657,7 +1657,7 @@ async fn mount(
                 )
             })?;
             // Not the app's origin: an app opened later keeps its own.
-            gate.serve(built.fixtures());
+            gate.serve(built.fixtures(&origin));
         }
         live.opened.store(true, Ordering::SeqCst);
         let mut mounted = live.mounted.lock().await;
