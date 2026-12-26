@@ -2,6 +2,6 @@ source "https://rubygems.org"
 
 gemspec
 
-# Every Ruby comes with both, so nothing has to be fetched.
+# Every Ruby comes with both.
 gem "minitest"
 gem "rake"

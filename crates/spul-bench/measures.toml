@@ -72,7 +72,7 @@ tests = "py:sample-price"
 [edit-to-ruby-result]
 kind = "edit"
 sample = "ruby"
-file = "lib/price.rb"
+file = "lib/sample/price.rb"
 find = "EDITION = 0"
 replace = "EDITION = {n}"
 tests = "rb:sample-price"
