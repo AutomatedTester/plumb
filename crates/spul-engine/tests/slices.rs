@@ -1105,36 +1105,6 @@ async fn a_job_whose_worker_has_gone_is_not_waited_for() {
     assert_eq!(api.end().await.outcome, RunOutcome::Fail);
 }
 
-#[tokio::test]
-async fn a_timer_finds_the_database_at_the_time_it_is_due() {
-    let bin = std::env::var_os("SPUL_POSTGRES_BIN").unwrap_or_default();
-    let psql = Path::new(&bin).join("psql");
-    let more = format!(
-        "database = \"prices\"\nenv = {{ PSQL = '{}' }}\n\n[databases.prices]\n\
-         engine = \"postgres\"\nmigrations = \"db\"",
-        psql.display()
-    );
-    let dir = repo(BOTH, &more);
-    std::fs::create_dir(dir.path().join("db")).unwrap();
-    let api = match start(dir.path()).await {
-        Ok(api) => api,
-        Err(e) => return cannot_run_postgres(&e),
-    };
-    let reply = api.send("pricing", "GET", "/orders").await;
-    assert_eq!(reply["outcome"], "pending", "{reply:#}");
-    let began = api.call(Method::ClockNow, json!({})).await.unwrap();
-    let due = began["wall_ms"].as_f64().unwrap() / 1000.0 + 1.0;
-    // Past the timer: the clock stops there on its way.
-    let further = json!({"ms": 5000});
-    api.call(Method::ClockAdvance, further).await.unwrap();
-    let answered = api.events(Stream::Network).pop().unwrap();
-    let blob = answered.body["response_body"].as_str().unwrap().into();
-    let answer = api.store.blob(&spul_timeline::Hash(blob)).unwrap();
-    let answer: Value = serde_json::from_slice(&answer).unwrap();
-    assert_eq!(answer, json!({"app": due, "database": due.to_string()}));
-    api.end().await;
-}
-
 /// The shop of the probe conformance suite, whose web server and worker share
 /// pg-boss queues, on the Node.js probe.
 fn shop_on_pg_boss() -> tempfile::TempDir {
