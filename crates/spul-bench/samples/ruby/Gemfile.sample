@@ -1,0 +1,7 @@
+source "https://rubygems.org"
+
+gemspec
+
+# Every Ruby comes with both, so nothing has to be fetched.
+gem "minitest"
+gem "rake"
