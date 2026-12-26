@@ -230,7 +230,9 @@ jobs:
 
       # The other way round from the two above: this names what no budget
       # measures, so that anything new is measured. A file that moved counts
-      # by its old name too. speed-nightly.yml measures trunk whatever changed.
+      # by its old name too. The example apps are not in it: Spul works out the
+      # build graph of the whole repository, so more to build is slower.
+      # speed-nightly.yml measures trunk whatever changed.
       - name: Does it touch anything that can change Spul's speed?
         id: speed
         shell: bash
@@ -240,7 +242,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
-          pattern='^((docs|skills|\.agents|\.claude|examples/shop[^/]*|probe/(ruby|conformance))/|(.*\.md|LICENSE|\.gitignore)$)'
+          pattern='^((docs|skills|\.agents|\.claude|probe/(ruby|conformance))/|(.*\.md|LICENSE|\.gitignore)$)'
           if grep -qvE "$pattern" <<< "$files"; then
             echo "touched=true" >> "$GITHUB_OUTPUT"
           else
