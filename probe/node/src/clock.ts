@@ -659,14 +659,18 @@ export function installRandomBytes(next: () => number, nodeCrypto: Record<string
       return target;
     },
     randomFill(target, ...rest) {
-      const callback = rest.pop();
+      const at = rest.findIndex((one) => typeof one === "function");
+      if (at < 0) return randomFill(target, ...rest);
+      const callback = rest[at];
+      rest.length = at;
       let drawn = new Uint8Array(0);
       const answer: Callback = (error, filled) => {
         if (!error) part(target as ArrayBufferView, ...rest).set(drawn);
         (callback as Callback)(error, filled);
       };
-      randomFill(target, ...rest, typeof callback === "function" ? answer : callback);
+      randomFill(target, ...rest, answer);
       drawn = draw(part(target as ArrayBufferView, ...rest).length);
+      return undefined;
     },
     randomInt(...args) {
       const callback = typeof args.at(-1) === "function" ? (args.pop() as Callback) : undefined;
