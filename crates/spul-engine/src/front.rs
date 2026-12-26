@@ -131,7 +131,7 @@ impl<'a> Front<'a> {
         error
     }
 
-    /// The idle that the page's last state stands for.
+    /// The idle that stands for what the page last said.
     fn idle(&self) -> ProbeMessage {
         let seen = self.seen.lock().expect("seen lock");
         ProbeMessage::Idle {
