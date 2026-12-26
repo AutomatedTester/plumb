@@ -811,12 +811,18 @@ pub(crate) fn is_application(dir: &Path) -> bool {
     dir.join("config.ru").is_file() || dir.join("config/application.rb").is_file()
 }
 
-/// Whether `path`, below the project or application at `at`, is what its
-/// tools write there and not its code.
-pub(crate) fn is_written(at: &Path, path: &Path) -> bool {
-    let is = |p: &str| path == at.join(p);
-    path == at.join("vendor/bundle")
-        || (is_application(at) && APPLICATION_WRITES.iter().any(|p| is(p)))
+/// Whether the directory `path` is what an application or Bundler writes, and
+/// not code.
+pub(crate) fn is_written(path: &Path) -> bool {
+    // Where `p` is, if `path` is it.
+    let place = |p: &str| {
+        let at = path.ancestors().nth(Path::new(p).components().count());
+        at.filter(|at| path == at.join(p))
+    };
+    place("vendor/bundle").is_some_and(|at| at.join(GEMFILE).is_file())
+        || APPLICATION_WRITES
+            .iter()
+            .any(|p| place(p).is_some_and(is_application))
 }
 
 /// The name of the one gemspec in `dir`.
@@ -859,18 +865,12 @@ fn written(project: &Path, path: &Path) -> bool {
         true => SKIP_DIRS,
         false => files::SKIP_DIRS,
     };
-    // Those of an application are up to three directories down in it.
-    let mut around = path.ancestors().skip(1);
     name.starts_with('.')
         || name == "node_modules"
         || files::SKIP_ALWAYS.contains(&name.as_ref())
         || path.join("pyvenv.cfg").is_file()
         || (path.parent() == Some(project) && at_top.contains(&name.as_ref()))
-        || around
-            .by_ref()
-            .take(3)
-            .take_while(|at| at.starts_with(project))
-            .any(|at| is_written(at, path))
+        || is_written(path)
 }
 
 /// Whether running the tests writes the file `path` of `project`.
