@@ -87,7 +87,9 @@ On web, with no step to go to in that direction, the call fails with
 to have left a step there. Nothing the tab showed before the app's first page
 is a step, also when `foreground` has started the app again. The browser
 counts its empty first page as one and goes to it without an error, so Spul
-has to know that edge itself. On Android `back` always does something: on the
+has to know that edge itself. Where the app's first page is the one it would
+have to come back to, from another origin and out of the back-forward cache,
+the step Spul takes to find the edge can load that page again. On Android `back` always does something: on the
 first screen the app leaves the screen.
 
 An event the platform has none of fails with `invalid_params`, whose
