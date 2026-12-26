@@ -55,7 +55,7 @@ const GENERATOR: &str = "harness page 3";
 /// The file in a page's directory that lists what the page serves.
 const MANIFEST: &str = "page.json";
 
-/// The file beside it that says what the page was built from.
+/// The file beside it that says what a test run built the page from.
 const BUILT_AT: &str = "built-at";
 
 /// The id of the element the harness mounts into.
@@ -88,11 +88,11 @@ pub fn page_dir(root: &Path, name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The hash of component `name`'s node that its harness page was last built
-/// at, when there is such a page. It is the page's own, so a daemon that did
-/// not build the page can tell what it is.
-pub fn built_at(root: &Path, name: &str) -> Option<String> {
-    std::fs::read_to_string(page_dir(root, name).join(BUILT_AT)).ok()
+/// The hash of the component's node that a test run built the page in `dir`
+/// at. A page that a build wrote says nothing: only a test run looks
+/// whether its inputs changed while it ran.
+pub fn built_at(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(BUILT_AT)).ok()
 }
 
 /// What a built harness page serves.
@@ -273,7 +273,7 @@ impl Components {
     /// Builds component `name`'s harness page. `Err` is the tool's
     /// failure; `Ok(Err(why))` is the component's own: an import the page
     /// cannot serve, or a module node cannot compile. The page keeps `hash`,
-    /// its node's, for [`built_at`].
+    /// its node's in a test run, for [`built_at`].
     fn write_page(
         &self,
         name: &str,
@@ -590,15 +590,6 @@ impl Components {
         Ok(found)
     }
 
-    /// Builds target `t`'s harness page, whose node is at `hash`.
-    fn build_at(&self, t: &str, hash: Option<&str>) -> ToolResult<RunItem> {
-        let (name, c) = self.component(t)?;
-        Ok(match self.write_page(&name, &c, hash)? {
-            Ok(()) => item(t, ItemOutcome::Pass, None),
-            Err(why) => item(t, ItemOutcome::Fail, Some(why)),
-        })
-    }
-
     fn test_at(&self, targets: &[String], dep_hash: Option<&str>) -> ToolResult<Vec<RunItem>> {
         let mut items = Vec::new();
         for t in targets {
@@ -737,12 +728,16 @@ impl BuildAdapter for Components {
     }
 
     fn build(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
-        targets.iter().map(|t| self.build_at(t, None)).collect()
-    }
-
-    fn build_hashed(&self, targets: &[String], hashes: &[&str]) -> ToolResult<Vec<RunItem>> {
-        let each = targets.iter().zip(hashes);
-        each.map(|(t, hash)| self.build_at(t, Some(hash))).collect()
+        targets
+            .iter()
+            .map(|t| {
+                let (name, c) = self.component(t)?;
+                Ok(match self.write_page(&name, &c, None)? {
+                    Ok(()) => item(t, ItemOutcome::Pass, None),
+                    Err(why) => item(t, ItemOutcome::Fail, Some(why)),
+                })
+            })
+            .collect()
     }
 
     fn test(&self, targets: &[String]) -> ToolResult<Vec<RunItem>> {
