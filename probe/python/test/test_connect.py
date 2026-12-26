@@ -244,9 +244,19 @@ async def move():
 """ % SRC
 
 
-@pytest.mark.parametrize("connecting", ["asyncpg.connect(URL, timeout=2)", "from_pool()"])
-def test_the_wait_for_an_asyncpg_connection_outlives_a_move_of_the_clock(connecting):
+CONNECTING = {
+    "connect": "asyncpg.connect(URL, timeout=2)",
+    "acquire": "from_pool()",
+    # The server says yes to TLS, and then nothing.
+    "handshake": "asyncpg.connect(URL.replace('disable', 'require'), timeout=2)",
+}
+
+
+@pytest.mark.parametrize("loop", ["asyncio", "uvloop"])
+@pytest.mark.parametrize("kind", CONNECTING)
+def test_the_wait_for_an_asyncpg_connection_outlives_a_move_of_the_clock(kind, loop):
     pytest.importorskip("asyncpg")
+    pytest.importorskip(loop)
     # How long a server takes is real time: ten minutes that a test moves the
     # clock are no slow server.
     code = """
@@ -256,17 +266,26 @@ def test_the_wait_for_an_asyncpg_connection_outlives_a_move_of_the_clock(connect
 
     async def main():
         task = asyncio.ensure_future(CONNECTING)
-        taken = await asyncio.to_thread(server.accept)
+        taken, _ = await asyncio.to_thread(server.accept)
+        if TLS:
+            await asyncio.to_thread(taken.recv, 8)
+            taken.sendall(b"S")
+            await asyncio.to_thread(taken.recv, 1)
+        pending = clock.state()["pending"]
         await move()
         await asyncio.to_thread(threading.Event().wait, 0.5)
         moved = task.done()
         await asyncio.to_thread(threading.Event().wait, 2.5)
         timed_out = task.done() and isinstance(task.exception(), asyncio.TimeoutError)
-        print(json.dumps([moved, timed_out]), flush=True)
+        print(json.dumps([pending, moved, timed_out]), flush=True)
         os._exit(0)
 
-    asyncio.run(main())
+    import LOOP
+    LOOP.run(main())
     """
-    moved, timed_out = run(code.replace("CONNECTING", connecting), prelude=CLOCK)
+    for name, value in {"CONNECTING": CONNECTING[kind], "TLS": str(kind == "handshake"), "LOOP": loop}.items():
+        code = code.replace(name, value)
+    pending, moved, timed_out = run(code, prelude=CLOCK)
+    assert pending == 0, "a timeout of the driver's is no work of the service's"
     assert not moved, "the move ended it"
     assert timed_out, "its own timeout still ends it"
