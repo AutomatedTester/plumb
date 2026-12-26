@@ -350,9 +350,10 @@ fn daemon(dir: &Path) -> Daemon {
 }
 
 async fn call(daemon: &Daemon, method: Method, params: Value) -> Result<Value, Error> {
+    let what = format!("{method:?} {params}");
     tokio::time::timeout(Duration::from_secs(60), daemon.call(method, params))
         .await
-        .expect("timed out")
+        .unwrap_or_else(|_| panic!("no answer in 60 s: {what}"))
 }
 
 #[tokio::test]
