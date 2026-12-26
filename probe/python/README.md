@@ -81,9 +81,20 @@ async with job("jobs", "order-email", str(id)).run():   # or with
     await send_email(payload)
 ```
 
-Without Spul, `job` only runs the job. A job queued in one process and
-run in another stays work in the first, so that service never settles:
-call `queued()` only where the same process runs the job.
+A job for later, such as one tried again in ten minutes, is
+`queued(due)`, with when it falls due in milliseconds since 1970.
+
+Without Spul, `job` only runs the job. A job can be queued in one process of
+the service and run in another, such as one of its `workers`: give both the
+same queue, kind and id. It then runs in the worker's own trace, since nothing
+carries the first one's to it.
+
+Tasks of Django's own (`django.tasks`), kept in the database by
+django-tasks-db, are reported without a call: queued once the transaction
+that enqueues them commits, and run by `manage.py db_worker` in the trace
+they were queued in, which the probe keeps in the task's row beside its
+arguments. A task with a `run_after` is recorded with when it falls due, and
+is not work until then. The worker's own queries are not recorded.
 
 Not yet: other ASGI and WSGI servers (hypercorn, daphne, uWSGI), asyncpg's
 `executemany`, cursors and `copy_*`, psycopg's server-side cursors,
@@ -92,8 +103,8 @@ pipelines the application opens, `stream` and `copy`, and psycopg 2.
 It is a standard Python package (`pyproject.toml`), built and tested the
 way a Python project is. The probe itself needs only the standard
 library; the `test` extra adds pytest and the libraries it instruments
-(aiohttp, asyncpg, httpx, psycopg, and the web servers), which its
-tests use (those of `test_postgres.py` also need a Postgres server's programs,
+(aiohttp, asyncpg, django-tasks-db, httpx, psycopg, and the web servers),
+which its tests use (those of `test_postgres.py` also need a Postgres server's programs,
 and a user other than root):
 
 ```sh

@@ -8,9 +8,11 @@
 //! same process, which ran `exec` after a launcher loaded the probe, takes
 //! the place of the earlier. Anyone holding a service's token can so take
 //! the place of one of its processes' probes; the token is in the
-//! service's environment only. A service is idle when every
+//! service's environment only. Each of a service's workers has a token of its
+//! own, and its processes are the service's. A service is idle when every
 //! one of its connected processes is idle, leaving out periodic work; its
-//! clock has moved when every process's has.
+//! clock has moved when every process's has. A job that waits to run is work
+//! until some process of its service has started it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -24,7 +26,7 @@ use spul_protocol::protocol::{
     LogLevel, ProbeClockState, ServiceProbeCommand, ServiceProbeMessage, ServiceWork, WorkKind,
 };
 use spul_protocol::services::PeriodicWork;
-use spul_protocol::timeline::{ClockMode, Origin, ServiceBody};
+use spul_protocol::timeline::{ClockMode, JobPhase, Origin, ServiceBody};
 use spul_protocol::tool::{ToolError, ToolResult};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -34,6 +36,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::plan::Member;
 use crate::token::TokenKey;
 
 /// How long a probe has to say `hello` once connected.
@@ -50,6 +53,15 @@ pub struct SessionClock {
     /// The clock's position, a `Date.now` value.
     pub now_ms: f64,
     pub seed: u32,
+}
+
+/// What a session admits the probes of one service with.
+#[derive(Debug, Clone, Default)]
+pub struct Admits {
+    /// Its declared periodic work.
+    pub periodic: Vec<PeriodicWork>,
+    /// How many workers it runs, each with a token of its own.
+    pub workers: usize,
 }
 
 /// What the hub passes on from the probes.
@@ -101,6 +113,8 @@ type States = ToolResult<Vec<(String, u64, ProbeClockState)>>;
 
 /// One connected process.
 struct Process {
+    /// The worker that is this process, or started it, by its token.
+    worker: Option<usize>,
     /// Tells this connection from a later one with the same service and
     /// pid, in a session closed and opened again.
     conn: u64,
@@ -114,9 +128,54 @@ struct Process {
 
 struct Session {
     clock: SessionClock,
-    /// Each service the session runs, with its periodic work.
-    services: BTreeMap<String, Vec<PeriodicWork>>,
+    /// Each service the session runs.
+    services: BTreeMap<String, Admits>,
     processes: BTreeMap<(String, u64), Process>,
+    /// The steps recorded of each job, by its service and the id it has as
+    /// work.
+    jobs: BTreeMap<(String, String), Steps>,
+    /// The waiting jobs of processes that have gone, by service: a worker
+    /// still has them to run.
+    left: Vec<(String, ServiceWork)>,
+}
+
+/// What the records so far say of a job, in any process.
+#[derive(Default)]
+struct Steps {
+    /// How often it was queued and has not started since. Below zero when a
+    /// start was heard of before its queueing. Never less than -1, as a job
+    /// that also runs unqueued (a nightly one) would then hide each later
+    /// queueing.
+    waits: i64,
+    started: bool,
+}
+
+impl Session {
+    /// Whether `work` is a job said to wait that has started since, as far
+    /// as the records so far tell. The process that queued it may not know.
+    fn has_started(&self, service: &str, work: &ServiceWork) -> bool {
+        if work.kind != WorkKind::Job || work.queued != Some(true) {
+            return false;
+        }
+        let steps = self.jobs.get(&(service.to_owned(), work.id.clone()));
+        steps.is_some_and(|s| s.started && s.waits <= 0)
+    }
+
+    /// Keeps the jobs that wait after the process that queued them went, when
+    /// `service` has workers to run them. Another queue may live in the
+    /// process and go with it.
+    fn keep_waiting(&mut self, service: &str, work: Option<Vec<ServiceWork>>) {
+        if self.services.get(service).map_or(true, |s| s.workers == 0) {
+            return;
+        }
+        for work in work.into_iter().flatten() {
+            let waits = work.kind == WorkKind::Job && work.queued == Some(true);
+            let known = |(of, w): &(String, ServiceWork)| of == service && w.id == work.id;
+            if waits && !self.has_started(service, &work) && !self.left.iter().any(known) {
+                self.left.push((service.to_owned(), work));
+            }
+        }
+    }
 }
 
 struct State {
@@ -188,19 +247,16 @@ impl Hub {
         self.state.lock().expect("hub state")
     }
 
-    /// Opens `session`, running `services` (each with its periodic work).
-    pub fn open(
-        &self,
-        session: &str,
-        clock: SessionClock,
-        services: BTreeMap<String, Vec<PeriodicWork>>,
-    ) {
+    /// Opens `session`, running `services`.
+    pub fn open(&self, session: &str, clock: SessionClock, services: BTreeMap<String, Admits>) {
         self.lock().sessions.insert(
             session.to_string(),
             Session {
                 clock,
                 services,
                 processes: BTreeMap::new(),
+                jobs: BTreeMap::new(),
+                left: Vec::new(),
             },
         );
         self.notify();
@@ -226,23 +282,25 @@ impl Hub {
         self.changed.send_modify(|n| *n += 1);
     }
 
-    /// The services with a probe connected in `session`.
-    pub fn connected(&self, session: &str) -> BTreeSet<String> {
+    /// The services and workers with a probe connected in `session`.
+    pub fn connected(&self, session: &str) -> BTreeSet<Member> {
         let state = self.lock();
         state
             .sessions
             .get(session)
             .map(|s| {
-                s.processes
-                    .keys()
-                    .map(|(service, _)| service.clone())
-                    .collect()
+                let processes = s.processes.iter();
+                let member = |((service, _), p): (&(String, u64), &Process)| Member {
+                    service: service.clone(),
+                    worker: p.worker,
+                };
+                processes.map(member).collect()
             })
             .unwrap_or_default()
     }
 
-    /// The pending work, leaving out periodic work, of every process in
-    /// `session`, by service. A process that has not yet reported its work
+    /// The pending work, leaving out periodic work and jobs that wait no
+    /// more, of every process in `session`, by service. A process that has not yet reported its work
     /// shows as one item, `other` `first work report`.
     pub fn busy(&self, session: &str) -> Vec<(String, ServiceWork)> {
         let state = self.lock();
@@ -259,16 +317,22 @@ impl Hub {
                         id: "first work report".into(),
                         detail: Some(format!("process {pid} has not reported its work yet")),
                         periodic: None,
+                        queued: None,
                         trace_id: None,
                     },
                 )),
                 Some(work) => busy.extend(
                     work.iter()
-                        .filter(|w| w.periodic != Some(true))
+                        .filter(|w| w.periodic != Some(true) && !s.has_started(service, w))
                         .map(|w| (service.clone(), w.clone())),
                 ),
             }
         }
+        let left = s.left.iter();
+        busy.extend(
+            left.filter(|(service, w)| !s.has_started(service, w))
+                .cloned(),
+        );
         busy
     }
 
@@ -285,6 +349,18 @@ impl Hub {
             .values()
             .filter_map(|p| p.next_due_ms)
             .reduce(f64::min)
+    }
+
+    /// Whether a worker of `service` has set a timer, which may be what
+    /// starts the jobs that wait, or a heartbeat that has nothing to do with
+    /// them.
+    pub fn worker_has_timer(&self, session: &str, service: &str) -> bool {
+        let state = self.lock();
+        let Some(s) = state.sessions.get(session) else {
+            return false;
+        };
+        let mut its = s.processes.iter().filter(|((of, _), _)| of == service);
+        its.any(|(_, p)| p.worker.is_some() && p.next_due_ms.is_some())
     }
 
     /// Moves the clock of every process in `session` to `to_ms`, together,
@@ -442,7 +518,7 @@ impl Hub {
                 return;
             }
         };
-        let (session, service, pid, welcome) = match self.admit(&hello) {
+        let (session, member, pid, welcome) = match self.admit(&hello) {
             Ok(admitted) => admitted,
             Err(reason) => {
                 let _ = sink.send(refuse(reason)).await;
@@ -450,6 +526,7 @@ impl Hub {
                 return;
             }
         };
+        let Member { service, worker } = member;
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let conn = {
             let mut state = self.lock();
@@ -464,6 +541,7 @@ impl Hub {
             let earlier = s.processes.insert(
                 (service.clone(), pid),
                 Process {
+                    worker,
                     conn,
                     work: None,
                     next_due_ms: None,
@@ -480,6 +558,7 @@ impl Hub {
                     let _ = reply.send(Err(REPLACED.into()));
                 }
                 let _ = earlier.commands.send(refuse(REPLACED));
+                s.keep_waiting(&service, earlier.work);
             }
             conn
         };
@@ -523,7 +602,8 @@ impl Hub {
             let key = (service.clone(), pid);
             match state.sessions.get_mut(&session) {
                 Some(s) if s.processes.get(&key).is_some_and(|p| p.conn == conn) => {
-                    s.processes.remove(&key);
+                    let gone = s.processes.remove(&key).expect("found above");
+                    s.keep_waiting(&service, gone.work);
                     true
                 }
                 _ => false,
@@ -540,9 +620,9 @@ impl Hub {
         self.notify();
     }
 
-    /// Checks `hello`; returns the session, service, pid and the `welcome`
-    /// to send, or why the probe is refused.
-    fn admit(&self, hello: &str) -> Result<(String, String, u64, String), String> {
+    /// Checks `hello`; returns the session, what of the service it is in, the
+    /// pid and the `welcome` to send, or why the probe is refused.
+    fn admit(&self, hello: &str) -> Result<(String, Member, u64, String), String> {
         let Ok(ServiceProbeMessage::Hello {
             protocol,
             service,
@@ -559,14 +639,14 @@ impl Hub {
             ));
         }
         let mut state = self.lock();
-        let found = state
-            .sessions
-            .iter()
-            .find(|(id, s)| {
-                s.services.contains_key(&service) && self.key.verify(&token, id, &service)
-            })
-            .map(|(id, _)| id.clone());
-        let Some(session) = found else {
+        let found = state.sessions.iter().find_map(|(id, s)| {
+            let workers = 0..s.services.get(&service)?.workers;
+            let workers = workers.map(|worker| Member::worker(&service, worker));
+            let mut members = std::iter::once(Member::start(&service)).chain(workers);
+            let member = members.find(|member| self.key.verify(&token, id, member))?;
+            Some((id.clone(), member))
+        });
+        let Some((session, member)) = found else {
             return Err(format!("the token is not one for service {service}"));
         };
         let s = state.sessions.get_mut(&session).expect("found above");
@@ -574,15 +654,45 @@ impl Hub {
             session: session.clone(),
             clock: s.clock.clock,
             now_ms: s.clock.now_ms,
-            seed: s.clock.seed,
-            periodic: s.services[&service].clone(),
+            seed: seed_for(s.clock.seed, member.worker),
+            periodic: s.services[&service].periodic.clone(),
         };
         Ok((
             session,
-            service,
+            member,
             pid,
             serde_json::to_string(&welcome).expect("welcome"),
         ))
+    }
+
+    /// Counts a job's step, if it is one that decides whether it waits.
+    fn count(&self, session: &str, service: &str, body: &ServiceBody) {
+        let ServiceBody::Job {
+            phase, queue, id, ..
+        } = body
+        else {
+            return;
+        };
+        {
+            let mut state = self.lock();
+            let Some(s) = state.sessions.get_mut(session) else {
+                return;
+            };
+            let job = (service.to_owned(), format!("{queue} {id}"));
+            let steps = s.jobs.entry(job).or_default();
+            match phase {
+                JobPhase::Queued => steps.waits += 1,
+                JobPhase::Started => {
+                    steps.started = true;
+                    steps.waits = (steps.waits - 1).max(-1);
+                }
+                JobPhase::Finished | JobPhase::Failed => return,
+            }
+            let mut left = std::mem::take(&mut s.left);
+            left.retain(|(service, work)| !s.has_started(service, work));
+            s.left = left;
+        }
+        self.notify();
     }
 
     /// Takes one message from a probe. `Err` ends the connection, with a
@@ -639,6 +749,7 @@ impl Hub {
             }
             ServiceProbeMessage::Record { origin, body } => {
                 if origin.process == format!("service:{service}") {
+                    self.count(session, service, &body);
                     event(HubEvent::Record {
                         session: session.into(),
                         service: service.into(),
@@ -679,6 +790,16 @@ impl Hub {
         }
         Ok(())
     }
+}
+
+/// The seed one process of a service draws its random numbers from. Its
+/// workers each have their own: with the same one, a worker would make the
+/// ids that the service's start makes.
+fn seed_for(world: u32, worker: Option<usize>) -> u32 {
+    // An odd number, so that no two workers share a seed.
+    const APART: u32 = 0x9E37_79B9;
+    let nth = worker.map_or(0, |worker| worker as u32 + 1);
+    world.wrapping_add(nth.wrapping_mul(APART))
 }
 
 async fn next_text<S>(source: &mut S) -> Option<String>

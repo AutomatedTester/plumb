@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use spul_protocol::protocol::WorkKind;
 use spul_protocol::services::PeriodicWork;
 use spul_protocol::timeline::ClockMode;
-use spul_service::{Hub, HubEvent, SessionClock, TokenKey};
+use spul_service::{Admits, Hub, HubEvent, Member, SessionClock, TokenKey};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -21,15 +22,17 @@ async fn hub() -> (Hub, tokio::sync::mpsc::UnboundedReceiver<HubEvent>, String) 
     let (url, listener) = hub.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
     // The listener stops when its handle is dropped: keep it for the test.
     std::mem::forget(listener);
-    let services: BTreeMap<String, Vec<PeriodicWork>> = [
-        (
-            "cart".to_string(),
-            vec![PeriodicWork {
-                name: "sweep".into(),
-                every_ms: 60000,
-            }],
-        ),
-        ("pricing".to_string(), vec![]),
+    let sweep = PeriodicWork {
+        name: "sweep".into(),
+        every_ms: 60000,
+    };
+    let cart = Admits {
+        periodic: vec![sweep],
+        workers: 2,
+    };
+    let services: BTreeMap<String, Admits> = [
+        ("cart".to_string(), cart),
+        ("pricing".to_string(), Admits::default()),
     ]
     .into();
     hub.open(
@@ -73,12 +76,13 @@ fn hello(service: &str, pid: u64, token: &str) -> Value {
 }
 
 async fn connect(url: &str, hub: &Hub, service: &str, pid: u64) -> (Probe, Value) {
+    connect_as(url, hub, Member::start(service), pid).await
+}
+
+async fn connect_as(url: &str, hub: &Hub, member: Member, pid: u64) -> (Probe, Value) {
     let (mut probe, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    send(
-        &mut probe,
-        hello(service, pid, &hub.key().sign("s1", service)),
-    )
-    .await;
+    let token = hub.key().sign("s1", &member);
+    send(&mut probe, hello(&member.service, pid, &token)).await;
     let welcome = next(&mut probe).await.expect("welcome");
     (probe, welcome)
 }
@@ -110,7 +114,7 @@ async fn a_probe_with_its_token_is_welcomed_with_the_session_s_clock_and_its_per
     );
     assert_eq!(
         hub.connected("s1").into_iter().collect::<Vec<_>>(),
-        ["cart"]
+        [Member::start("cart")]
     );
 }
 
@@ -119,9 +123,9 @@ async fn a_wrong_token_or_another_service_s_token_is_refused() {
     let (hub, _events, url) = hub().await;
     for (service, token) in [
         ("cart", "nope".to_string()),
-        ("cart", hub.key().sign("s1", "pricing")),
-        ("cart", hub.key().sign("s2", "cart")),
-        ("billing", hub.key().sign("s1", "billing")),
+        ("cart", hub.key().sign("s1", &Member::start("pricing"))),
+        ("cart", hub.key().sign("s2", &Member::start("cart"))),
+        ("billing", hub.key().sign("s1", &Member::start("billing"))),
     ] {
         let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         send(&mut probe, hello(service, 1, &token)).await;
@@ -137,10 +141,44 @@ async fn a_wrong_token_or_another_service_s_token_is_refused() {
 }
 
 #[tokio::test]
+async fn a_workers_probe_is_told_apart_by_its_token() {
+    let (hub, _events, url) = hub().await;
+    let (start, second) = (Member::start("cart"), Member::worker("cart", 1));
+    let (mut worker, welcome) = connect_as(&url, &hub, second.clone(), 8).await;
+    assert_eq!(welcome["periodic"][0]["name"], "sweep");
+    assert_eq!(hub.connected("s1"), [second.clone()].into());
+    let (_web, _) = connect(&url, &hub, "cart", 7).await;
+    assert_eq!(hub.connected("s1"), [start, second].into());
+
+    // Its work is its service's.
+    let work = json!({ "type": "work", "items": [{ "kind": "job", "id": "mail 1" }], "next_due_ms": null });
+    send(&mut worker, work).await;
+    until(&hub, || {
+        hub.busy("s1")
+            .iter()
+            .any(|(s, w)| s == "cart" && w.id == "mail 1")
+    })
+    .await;
+
+    // A worker the service does not have, or that another service has.
+    for (service, member) in [
+        ("cart", Member::worker("cart", 2)),
+        ("pricing", Member::worker("pricing", 0)),
+        ("pricing", Member::worker("cart", 0)),
+    ] {
+        let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let token = hub.key().sign("s1", &member);
+        send(&mut probe, hello(service, 9, &token)).await;
+        let refused = next(&mut probe).await.unwrap_err();
+        assert!(refused.contains("token"), "{member}: {refused}");
+    }
+}
+
+#[tokio::test]
 async fn a_protocol_the_hub_does_not_speak_is_refused() {
     let (hub, _events, url) = hub().await;
     let (mut probe, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let mut h = hello("cart", 1, &hub.key().sign("s1", "cart"));
+    let mut h = hello("cart", 1, &hub.key().sign("s1", &Member::start("cart")));
     h["protocol"] = json!(2);
     send(&mut probe, h).await;
     assert!(next(&mut probe).await.unwrap_err().contains("protocol 2"));
@@ -150,7 +188,11 @@ async fn a_protocol_the_hub_does_not_speak_is_refused() {
 async fn a_second_hello_is_refused_with_a_reason() {
     let (hub, _events, url) = hub().await;
     let (mut probe, _) = connect(&url, &hub, "cart", 1).await;
-    send(&mut probe, hello("cart", 1, &hub.key().sign("s1", "cart"))).await;
+    send(
+        &mut probe,
+        hello("cart", 1, &hub.key().sign("s1", &Member::start("cart"))),
+    )
+    .await;
     assert!(next(&mut probe).await.unwrap_err().contains("hello"));
 }
 
@@ -379,7 +421,7 @@ async fn a_later_hello_from_the_same_process_replaces_its_connection() {
     until(&hub, || hub.idle("s1")).await;
     assert_eq!(
         hub.connected("s1").into_iter().collect::<Vec<_>>(),
-        ["cart"]
+        [Member::start("cart")]
     );
     drop(service);
     assert!(matches!(
@@ -468,4 +510,195 @@ async fn caught_up_waits_for_the_processes_of_that_service_alone() {
     let cart: Vec<_> = busy.iter().filter(|(s, _)| s == "cart").collect();
     assert_eq!(cart.len(), 1);
     assert_eq!(cart[0].1.id, "7");
+}
+
+fn job_work(ids: &[&str], queued: bool) -> Value {
+    let item = |id: &&str| match queued {
+        true => {
+            json!({"kind": "job", "id": format!("mail {id}"), "detail": "receipt", "queued": true})
+        }
+        false => json!({"kind": "job", "id": format!("mail {id}"), "detail": "receipt"}),
+    };
+    let items: Vec<_> = ids.iter().map(item).collect();
+    json!({"type": "work", "items": items, "next_due_ms": null})
+}
+
+fn job_step(service: &str, phase: &str, id: &str) -> Value {
+    json!({"type": "record", "origin": {"process": format!("service:{service}")},
+           "body": {"kind": "job", "phase": phase, "queue": "mail", "job": "receipt", "id": id}})
+}
+
+/// The jobs the hub counts as work, once it has all `probes` sent.
+async fn jobs(
+    hub: &Hub,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<HubEvent>,
+    probes: &mut [&mut Probe],
+) -> Vec<String> {
+    for probe in probes.iter_mut() {
+        send(
+            probe,
+            json!({"type": "log", "level": "info", "text": "sent"}),
+        )
+        .await;
+    }
+    let mut left = probes.len();
+    while left > 0 {
+        if matches!(events.recv().await.unwrap(), HubEvent::Log { .. }) {
+            left -= 1;
+        }
+    }
+    let busy = hub.busy("s1").into_iter();
+    busy.filter(|(_, w)| w.kind == WorkKind::Job)
+        .map(|(_, w)| w.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_job_queued_in_one_process_is_work_until_another_starts_it() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+
+    // Said to be work before it is recorded.
+    send(&mut web, job_work(&["1"], true)).await;
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut web, &mut worker]).await,
+        ["mail 1"]
+    );
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
+
+    // It runs, which its worker's item says, and then it is done, though the
+    // process that queued it does not know.
+    send(&mut worker, job_work(&["1"], false)).await;
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut worker]).await,
+        ["mail 1"]
+    );
+    send(&mut worker, job_work(&[], false)).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut worker]).await.is_empty());
+
+    // Queued again to be tried again, it is work again.
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
+    // Another job, or another service's job of that name, is not it.
+    let (mut pricing, _) = connect(&url, &hub, "pricing", 3).await;
+    send(&mut pricing, job_work(&[], true)).await;
+    send(&mut pricing, job_step("pricing", "started", "1")).await;
+    send(&mut worker, job_step("cart", "started", "2")).await;
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut pricing, &mut worker]).await,
+        ["mail 1"]
+    );
+}
+
+#[tokio::test]
+async fn a_job_started_before_its_queueing_is_heard_of_is_no_work() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    send(&mut worker, job_work(&[], false)).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut worker]).await.is_empty());
+    send(&mut web, job_work(&["1"], true)).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut web]).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_job_s_step_wakes_what_waits_for_the_services_to_settle() {
+    let (hub, _events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    send(&mut web, job_work(&["1"], true)).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    until(&hub, || !hub.busy("s1").is_empty()).await;
+    let woken = until(&hub, || hub.idle("s1"));
+    send(&mut web, job_step("cart", "started", "1")).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), woken)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn only_a_workers_own_timer_can_start_a_job_later() {
+    let (hub, _events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let due = json!({"type": "work", "items": [], "next_due_ms": START + 5.0});
+    send(&mut web, due.clone()).await;
+    until(&hub, || hub.next_due("s1").is_some()).await;
+    assert!(!hub.worker_has_timer("s1", "cart"));
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 1), 2).await;
+    send(&mut worker, due).await;
+    until(&hub, || hub.worker_has_timer("s1", "cart")).await;
+    assert!(!hub.worker_has_timer("s1", "pricing"));
+}
+
+#[tokio::test]
+async fn each_worker_draws_random_numbers_of_its_own() {
+    let (hub, _events, url) = hub().await;
+    let (_web, web) = connect(&url, &hub, "cart", 1).await;
+    let (_first, first) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    let (_second, second) = connect_as(&url, &hub, Member::worker("cart", 1), 3).await;
+    // The service's start keeps the world's seed. Were a worker's the same,
+    // both would make the same ids, and a row of one refuse the other's.
+    assert_eq!(web["seed"], 7);
+    assert_ne!(first["seed"], web["seed"]);
+    assert_ne!(second["seed"], web["seed"]);
+    assert_ne!(first["seed"], second["seed"]);
+    // The same in each run.
+    let (_again, again) = connect_as(&url, &hub, Member::worker("cart", 0), 4).await;
+    assert_eq!(again["seed"], first["seed"]);
+}
+
+#[tokio::test]
+async fn a_waiting_job_outlives_the_process_that_queued_it() {
+    let (hub, mut events, url) = hub().await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 1).await;
+    send(&mut worker, job_work(&[], true)).await;
+    // A child of the web process, as gunicorn makes and replaces, queues one
+    // job that starts before it goes and one that does not.
+    let (mut child, _) = connect(&url, &hub, "cart", 2).await;
+    send(&mut child, job_work(&["1", "2"], true)).await;
+    send(&mut child, job_step("cart", "queued", "1")).await;
+    send(&mut child, job_step("cart", "queued", "2")).await;
+    send(&mut worker, job_step("cart", "started", "1")).await;
+    jobs(&hub, &mut events, &mut [&mut child, &mut worker]).await;
+    child.close(None).await.unwrap();
+    while !matches!(
+        events.recv().await.unwrap(),
+        HubEvent::Disconnected { pid: 2, .. }
+    ) {}
+    assert_eq!(
+        jobs(&hub, &mut events, &mut [&mut worker]).await,
+        ["mail 2"]
+    );
+    send(&mut worker, job_step("cart", "started", "2")).await;
+    assert!(jobs(&hub, &mut events, &mut [&mut worker]).await.is_empty());
+
+    // Without workers, a queue may live in the process and go with it.
+    let (mut pricing, _) = connect(&url, &hub, "pricing", 3).await;
+    send(&mut pricing, job_work(&["1"], true)).await;
+    jobs(&hub, &mut events, &mut [&mut pricing]).await;
+    pricing.close(None).await.unwrap();
+    until(&hub, || hub.idle("s1")).await;
+}
+
+#[tokio::test]
+async fn a_job_run_again_unqueued_does_not_hide_that_it_is_queued_later() {
+    let (hub, mut events, url) = hub().await;
+    let (mut web, _) = connect(&url, &hub, "cart", 1).await;
+    let (mut worker, _) = connect_as(&url, &hub, Member::worker("cart", 0), 2).await;
+    send(&mut worker, job_work(&[], true)).await;
+    // A nightly job the scheduler starts three times and nobody queues.
+    for _ in 0..3 {
+        send(&mut worker, job_step("cart", "started", "1")).await;
+    }
+    jobs(&hub, &mut events, &mut [&mut worker]).await;
+    send(&mut web, job_work(&["1"], true)).await;
+    // The first may be the queueing of the last start, heard of late.
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    send(&mut web, job_step("cart", "queued", "1")).await;
+    assert_eq!(jobs(&hub, &mut events, &mut [&mut web]).await, ["mail 1"]);
 }
