@@ -664,6 +664,38 @@ async fn a_chunk_vite_preloads_is_waited_for_until_it_has_run() {
 }
 
 #[tokio::test]
+async fn a_page_that_opens_with_a_chunk_vite_preloads_settles() {
+    // A router asks for the first page's chunk as soon as the app runs, just
+    // before the page's load event.
+    let Some((browser, site, log)) = pressed(
+        "",
+        &[
+            (
+                "/",
+                page!(
+                    "<script type=module>\
+                         const l = document.createElement('link');\
+                         l.rel = 'modulepreload'; l.as = 'script'; l.crossOrigin = '';\
+                         l.href = '/page.js?600';\
+                         document.head.appendChild(l);\
+                         import('/page.js?600').then(() => log.push('shown'));\
+                         go.onclick = () => log.push('pressed');\
+                       </script>"
+                ),
+            ),
+            ("/page.js", "log.push('page');"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(log, "page,shown,pressed");
+    assert_eq!(site.asked("/page.js"), 1);
+    close(browser).await;
+}
+
+#[tokio::test]
 async fn a_chunk_vite_preloads_runs_once_its_style_sheets_are_there() {
     // And not at all if one never is. No event tells of what a sheet needs.
     let files: &[_] = &[
