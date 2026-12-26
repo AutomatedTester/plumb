@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Reply, checkBuild, checkRebuild, checkTests } from "../src/checks.ts";
+import { type Reply, checkBuild, checkRebuild, checkTests, unseenTests } from "../src/checks.ts";
 import { starters } from "../src/starters.ts";
 
 const reply = (outcome: string, ...items: [string, string][]): Reply => ({ outcome, items: items.map(([name, outcome]) => ({ name, outcome })) });
@@ -36,6 +36,15 @@ test("a starter with no tests says so, and one that gains a test does not pass i
   assert.match(checkTests(reply("pass", ["app::new", "pass"]), none).problem!, /and has/);
   assert.match(checkTests(reply("fail", ["check: ruby syntax app", "fail"]), none).problem!, /failed with no tests/);
   assert.match(checkTests({}, none).problem!, /failed with no tests/);
+});
+
+test("tests that Spul would not see are found too", () => {
+  const none = ["package.json", "src/App.tsx", "test/test_helper.rb", "mysite/settings.py", "src/latest.ts"];
+  assert.equal(unseenTests(none, { build: "vite build" }), undefined);
+  assert.match(unseenTests([...none, "src/App.test.tsx"], {})!, /src\/App\.test\.tsx/);
+  assert.match(unseenTests(["app/tests/test_main.py"], {})!, /test_main/);
+  assert.match(unseenTests(["test/models/user_test.rb"], {})!, /user_test/);
+  assert.match(unseenTests(none, { "test:unit": "vitest" })!, /test:unit/);
 });
 
 test("every starter has a fixed version", () => {

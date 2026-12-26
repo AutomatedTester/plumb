@@ -2,7 +2,7 @@
 # own starter command, with no file of it changed (starters/). A starter is one
 # line of starters/src/starters.ts, so a new one is run with no change here.
 # The starters have fixed versions; what they install is the newest they allow.
-# A failure says whether the project works without Spul.
+# A failed build or test says whether the project works without Spul.
 name: Starters
 
 on:
@@ -108,7 +108,7 @@ jobs:
         with:
           ruby-version: "4.0"
       - if: contains(fromJSON('["django", "fastapi"]'), matrix.starter)
-        run: pipx install uv
+        run: pipx install uv==0.14.0
       # An artifact does not keep that a file is a program.
       - run: |
           chmod +x spul-bin/*
