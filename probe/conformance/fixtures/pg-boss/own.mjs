@@ -48,7 +48,10 @@ const boss = new Shop({ db, clock });
 boss.on("error", (error) => console.error(error));
 await boss.start();
 await boss.createQueue("receipt");
-await boss.work("receipt", { pollingIntervalSeconds: 0.5 }, async () => {});
+await boss.work("receipt", { pollingIntervalSeconds: 0.5 }, async () => {
+  await pool.query("UPDATE orders SET receipt_sent = true");
+  await boss.getDb().executeSql("SELECT count(*) FROM orders");
+});
 
 const server = createServer(async (_req, res) => {
   res.end(JSON.stringify({ job: await boss.send("receipt", {}) }));

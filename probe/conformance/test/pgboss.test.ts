@@ -173,6 +173,8 @@ test("the jobs of a service that has pg-boss in its own files are seen too", asy
   assert.deepEqual(said(conn), ["started receipt", "finished receipt"]);
   await idle(conn);
   assert.equal(conn.lastWork()!.next_due_ms, null);
+  assert.deepEqual(statements(conn), ["UPDATE orders SET receipt_sent = true WHERE id = $1"]);
+  assert.deepEqual(statements(web.conn), ["BEGIN", "INSERT INTO orders (email) VALUES ($1) RETURNING id", "COMMIT"]);
 });
 
 test("pg-boss in a service's own files can be extended, and given a clock and a database that cannot be changed", async (t) => {
@@ -183,6 +185,8 @@ test("pg-boss in a service's own files can be extended, and given a clock and a 
   const finished = await step(web.conn, "finished", "receipt");
   assert.equal(finished.origin.trace_id, TRACE_ID);
   assert.deepEqual(said(web.conn), ["queued receipt", "started receipt", "finished receipt"]);
+  // The shop's own, through the database it shares with pg-boss.
+  assert.deepEqual(statements(web.conn), ["UPDATE orders SET receipt_sent = true", "SELECT count(*) FROM orders"]);
 });
 
 for (const where of ["installed", "in the service's own files"]) {
