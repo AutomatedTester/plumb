@@ -228,3 +228,35 @@ fn uncoloured(text: &str) -> String {
     }
     out + rest
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runner may name a file by another spelling of its directory than the
+    /// one Spul has: through a link, or on Windows without `\\?\` or with a
+    /// short name such as `RUNNER~1`.
+    #[test]
+    fn a_test_is_named_by_its_file_in_the_package_however_its_directory_is_spelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("app");
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::write(package.join("src/app.test.ts"), "").unwrap();
+        #[cfg(unix)]
+        let other = {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&package, &link).unwrap();
+            link
+        };
+        #[cfg(windows)]
+        let other = package.clone();
+        let report = serde_json::json!({ "testResults": [{
+            "name": other.join("src/app.test.ts").to_string_lossy().replace('\\', "/"),
+            "status": "passed",
+            "assertionResults": [{ "ancestorTitles": [], "title": "adds", "status": "passed" }],
+        }] });
+        let dir = package.canonicalize().unwrap();
+        let items = parse(&report.to_string(), "app", &dir).unwrap();
+        assert_eq!(items[0].name, "app::src/app.test.ts > adds");
+    }
+}
