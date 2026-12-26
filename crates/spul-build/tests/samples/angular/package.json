@@ -2,9 +2,6 @@
   "name": "@spul/sample-angular",
   "private": true,
   "version": "0.0.0",
-  "scripts": {
-    "test": "ngc -p tsconfig.app.json --noEmit"
-  },
   "dependencies": {
     "@angular/common": "^22.3.0",
     "@angular/compiler": "^22.3.0",
