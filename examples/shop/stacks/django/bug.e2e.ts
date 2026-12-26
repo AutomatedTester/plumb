@@ -9,5 +9,5 @@ pricingBug(
     was: "filter(minimum__lte=subtotal).last()",
     now: "filter(minimum__lte=subtotal).first()",
   },
-  /because .*query SELECT .*FROM "basket_discount"/,
+  /because service:shop-django's query SELECT .* while it answered POST \/basket: statement is ".*ASC.*", was ".*DESC.*"/,
 );

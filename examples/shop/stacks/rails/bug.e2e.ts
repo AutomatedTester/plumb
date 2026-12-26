@@ -9,5 +9,5 @@ pricingBug(
     was: "order(minimum_subtotal_cents: :desc).first",
     now: "order(minimum_subtotal_cents: :asc).first",
   },
-  /because .*GET \/basket.*query SELECT .*FROM "discounts"/,
+  /because service:shop-rails's query SELECT "discounts".* while it answered GET \/basket: statement is ".*ASC.*", was ".*DESC.*"/,
 );
