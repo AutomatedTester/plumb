@@ -790,6 +790,29 @@ fn another_request_that_differs_does_not_silence_a_query() {
     assert!(line.contains(" while it answered POST /basket: "), "{line}");
 }
 
+#[test]
+fn two_requests_that_differ_in_their_query_are_told_apart() {
+    let build = |run: &str, rows: u64, total: &str| {
+        let mut t = Trace::new(run);
+        t.tap("Apply");
+        asked(&mut t, "received", "GET", "/items?page=1");
+        asked(&mut t, "received", "GET", "/items?page=2");
+        asked(&mut t, "answered", "GET", "/items?page=2");
+        t.query(RULES, rows);
+        asked(&mut t, "answered", "GET", "/items?page=1");
+        t.screen(total);
+        in_one_span(&mut t);
+        t
+    };
+    let a = build("r9", 2, "Total £42.00");
+    let z = build("r7", 1, "Total £40.00");
+    let line = check(&a, &z).first.unwrap().line;
+    assert!(
+        line.contains(" while it answered GET /items?page=1: "),
+        "{line}"
+    );
+}
+
 /// A service's own work, such as a queue's look for lost jobs, which no
 /// action asked for.
 fn background(t: &mut Trace, statement: &str, rows: u64) {
@@ -914,27 +937,4 @@ fn a_services_own_work_still_counts() {
     z.tap("Pay").screen("Paid");
     background(&mut z, LOST_JOBS, 0);
     assert_eq!(check(&a, &z).outcome, DivergeOutcome::Diverged);
-}
-
-#[test]
-fn two_requests_that_differ_in_their_query_are_told_apart() {
-    let build = |run: &str, rows: u64, total: &str| {
-        let mut t = Trace::new(run);
-        t.tap("Apply");
-        asked(&mut t, "received", "GET", "/items?page=1");
-        asked(&mut t, "received", "GET", "/items?page=2");
-        asked(&mut t, "answered", "GET", "/items?page=2");
-        t.query(RULES, rows);
-        asked(&mut t, "answered", "GET", "/items?page=1");
-        t.screen(total);
-        in_one_span(&mut t);
-        t
-    };
-    let a = build("r9", 2, "Total £42.00");
-    let z = build("r7", 1, "Total £40.00");
-    let line = check(&a, &z).first.unwrap().line;
-    assert!(
-        line.contains(" while it answered GET /items?page=1: "),
-        "{line}"
-    );
 }
