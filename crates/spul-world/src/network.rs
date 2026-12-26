@@ -191,9 +191,9 @@ pub struct Report {
     /// In record mode, requests sent to the real network whose response
     /// never completed (such as an open event stream), by method and URL.
     pub incomplete: Vec<(String, String)>,
-    /// In record mode, why each request sent to the real network failed, in
-    /// the browser's words (`net::ERR_CONNECTION_REFUSED`), in the order
-    /// they did.
+    /// In record mode, why each request to be taped failed, in the browser's
+    /// words (`net::ERR_CONNECTION_REFUSED`), empty where it gave none, in
+    /// the order they did.
     pub failed: Vec<String>,
     /// Spul's own failures while gating: a request the world could not
     /// decide, a command the browser rejected, a lost connection. Any one
