@@ -159,12 +159,16 @@ pub(crate) fn parse(report: &str, package: &str, dir: &Path) -> ToolResult<Vec<R
     let mut items = Vec::new();
     for file in report.test_results {
         let path = Path::new(&file.name);
-        let path = [Some(dir), real.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|dir| path.strip_prefix(dir).ok())
-            .unwrap_or(path);
-        let path = path.to_string_lossy().replace('\\', "/");
+        // The runner may spell the directory another way, so both are also
+        // compared by their real paths.
+        let real_path = path.canonicalize().ok();
+        let within = path.strip_prefix(dir).ok().or_else(|| {
+            let real = real.as_deref()?;
+            let path = real_path.as_deref().unwrap_or(path);
+            path.strip_prefix(real).ok()
+        });
+        let path = within.unwrap_or(path).to_string_lossy();
+        let path = path.replace('\\', "/");
         let before = items.len();
         for test in file.assertion_results {
             let outcome = match test.status.as_str() {
