@@ -36,6 +36,8 @@ type Query = (this: PgClient, ...args: unknown[]) => unknown;
 interface PgClient {
   database?: string;
   connectionParameters?: { database?: string };
+  once?(event: "end", listener: () => void): unknown;
+  off?(event: "end", listener: () => void): unknown;
 }
 
 // A quoted literal or name, which is kept as it is, or a run of whitespace.
@@ -68,7 +70,14 @@ export function instrumentPg(pg: { Client: { prototype: object } }, probe: Query
   const proto = pg.Client.prototype as { connect: Connect; query: Query };
   const connect = proto.connect;
   proto.connect = function (this: PgClient, callback) {
-    const end = probe.work.add(itemOf(`connect ${databaseOf(this)}`, probe.trace.getStore()));
+    const ended = probe.work.add(itemOf(`connect ${databaseOf(this)}`, probe.trace.getStore()));
+    // pg says no more of a connection whose client is ended meanwhile.
+    this.once?.("end", ended);
+    const end = () => {
+      this.off?.("end", ended);
+      ended();
+    };
+    let opened: unknown;
     try {
       if (typeof callback === "function") {
         return connect.call(this, function (this: unknown, ...answer) {
@@ -80,13 +89,25 @@ export function instrumentPg(pg: { Client: { prototype: object } }, probe: Query
           }
         });
       }
-      const opened = connect.call(this) as Promise<unknown>;
-      void opened.then(end, end);
-      return opened;
+      opened = connect.call(this);
     } catch (e) {
       end();
       throw e;
     }
+    if (typeof (opened as Promise<unknown> | undefined)?.then !== "function") {
+      end();
+      return opened;
+    }
+    return (opened as Promise<unknown>).then(
+      (client) => {
+        end();
+        return client;
+      },
+      (e: unknown) => {
+        end();
+        throw e;
+      },
+    );
   };
   const query = proto.query;
   proto.query = function (this: PgClient, ...args: unknown[]) {
