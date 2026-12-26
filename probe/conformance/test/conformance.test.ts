@@ -229,7 +229,6 @@ for (const probe of probes) {
             (w) => w.items.some((i) => i.kind === "job") && !w.items.some((i) => i.kind === "request") && w.next_due_ms === START + 100,
             "the job queued, waiting on its timer",
           );
-          // A probe that cannot know where the job will run says that it waits.
           assert.deepEqual(
             queued.items.filter((i) => i.kind === "job").map(({ queued: _, ...item }) => item),
             [{ kind: "job", id: "jobs 7", detail: "send-receipt", trace_id: TRACE_ID }],
