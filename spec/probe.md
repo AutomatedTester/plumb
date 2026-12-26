@@ -461,8 +461,9 @@ without a probe.
 - Under a virtual clock the probe takes over the runtime's clock and
   timers and seeds its random numbers with `seed`, as the page's clock
   probe does. In Node.js that is `Date`, `performance.now`,
-  `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval` and
-  `setImmediate`; in Python `time.time`, `time.monotonic`,
+  `process.hrtime` and `hrtime.bigint`, `setTimeout`, `setInterval`,
+  `setImmediate`, `Math.random`, `crypto.getRandomValues`, `randomUUID`,
+  `randomBytes`, `randomFill`, `randomFillSync` and `randomInt`; in Python `time.time`, `time.monotonic`,
   `time.perf_counter` and their `_ns` forms, `datetime.datetime.now`,
   `utcnow` and `date.today`, `time.sleep`, `threading.Timer`, and the
   asyncio loop's clock and timers; in Ruby `Time.now`, `Time.new` without arguments, `Date.today`,
@@ -475,9 +476,10 @@ without a probe.
   timeouts still work.
   Anything else that reads time or schedules on it is reported as
   `escaped`. Under a real clock it takes nothing over and only reports.
-  A service and each of its workers get seeds of their own, made from the
-  world's seed and the worker's place in `workers`, so that two processes never
-  make the same random id.
+  Each service and each of its workers get seeds of their own, made from the
+  world's seed, the service's name and the worker's place in `workers`, so
+  that two of them do not make the same random ids. Processes that a service
+  starts by itself, such as the forks of a Node.js cluster, share its seed.
 - A `reply` with `error` instead of `result` is a tool error, never a pass
   or a fail.
 
