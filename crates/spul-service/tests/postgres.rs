@@ -475,9 +475,10 @@ fn dead_link(dir: &Path) {
     std::os::unix::fs::symlink("nowhere", dir.join("link")).unwrap();
     #[cfg(windows)]
     {
+        // By name, from there: mklink takes the `/` in a path for an option.
         let mut make = std::process::Command::new("cmd");
-        make.args(["/c", "mklink", "/J"]);
-        let made = make.arg(dir.join("link")).arg(dir.join("nowhere")).output();
+        make.args(["/c", "mklink", "/J", "link", "nowhere"]);
+        let made = make.current_dir(dir).output();
         assert!(made.as_ref().unwrap().status.success(), "{made:?}");
     }
     assert!(std::fs::symlink_metadata(dir.join("link")).is_ok());
