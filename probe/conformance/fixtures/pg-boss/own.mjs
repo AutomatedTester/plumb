@@ -67,6 +67,27 @@ const server = createServer(async (req, res) => {
     down = true;
     return res.end("{}");
   }
+  // On a connection that pg-boss opened, as every one of the pool so far.
+  if (req.url === "/tills") {
+    const till = await pool.connect();
+    const heard = new Promise((resolve, reject) => {
+      till.once("notification", ({ payload }) => pool.query("SELECT $1 AS till", [payload]).then(resolve, reject));
+    });
+    await till.query("LISTEN tills");
+    await till.query("NOTIFY tills, 'open'");
+    await heard;
+    till.release();
+    return res.end("{}");
+  }
+  // A pg-boss from before it had a clock is not followed, and names its
+  // connections so.
+  if (req.url === "/older") {
+    const older = new pg.Client({ connectionString: process.env.DATABASE_URL, application_name: "pgboss" });
+    await older.connect();
+    await older.query("SELECT version FROM pgboss.version");
+    await older.end();
+    return res.end("{}");
+  }
   res.end(JSON.stringify({ job: await boss.send("receipt", {}) }));
 });
 server.listen(Number(process.env.PORT), "127.0.0.1", () => console.log(`listening ${server.address().port}`));

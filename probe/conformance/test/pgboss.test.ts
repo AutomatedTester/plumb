@@ -227,6 +227,18 @@ test("what a service does when pg-boss tells it of an error is its own", async (
   assert.deepEqual(statements(web.conn), ["INSERT INTO undelivered (email) VALUES ($1)"]);
 });
 
+test("what a service does on a connection that pg-boss opened is its own", async (t) => {
+  const { web } = await shop(t, 7, undefined, [], await bundled(t, { web: "own.mjs" }));
+  await web.post("/tills", {});
+  assert.deepEqual(statements(web.conn), ["LISTEN tills", "NOTIFY tills, 'open'", "SELECT $1 AS till"]);
+});
+
+test("what an older pg-boss, which is not followed, asks of the database is still its own", async (t) => {
+  const { web } = await shop(t, 7, undefined, [], await bundled(t, { web: "own.mjs" }));
+  await web.post("/older", {});
+  assert.deepEqual(statements(web.conn), []);
+});
+
 test("a job whose transaction is rolled back was never queued", async (t) => {
   const { web } = await shop(t);
   assert.deepEqual(await web.post("/orders", { email: "ada@example.com", declined: true }), { error: "the card was declined" });
