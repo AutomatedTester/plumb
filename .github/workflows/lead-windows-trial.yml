@@ -1,0 +1,56 @@
+# A trial, not for merging: one test of the checkout, many times.
+name: Lead's Windows trial
+on:
+  push:
+    branches: [claude/project-thread-p6ndi6-win-trial]
+permissions:
+  contents: read
+concurrency:
+  group: lead-windows-trial
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  trial:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: windows-suites-trial }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: |
+          mkdir -p out
+          {
+            echo "SPUL_CHROME=C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+            echo "SPUL_CHROMEDRIVER=$ChromeWebDriver\\chromedriver.exe"
+            echo "SPUL_BROWSER=chrome"
+            echo "SPUL_REQUIRE_POSTGRES=1"
+            echo "SPUL_POSTGRES_BIN=$PGBIN"
+            echo "SPUL_BIN=$GITHUB_WORKSPACE\\target\\release\\spul.exe"
+          } >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: cargo build --release -p spul
+      - run: ./target/release/spul build npm:@spul/probe-node npm:@spul/checkout py:checkout-pricing py:spul-probe || (npm run build -w probe/node; npm run build -w client/ts; npm run build -w @spul/checkout; ls examples/checkout/pricing/.venv)
+      - name: Again and again
+        run: |
+          cd examples/checkout
+          node -e 'const fs=require("fs");const f="suite/services.e2e.ts";fs.writeFileSync(f,fs.readFileSync(f,"utf8").replace(`assert.equal(first!.process, "browser");`,`assert.equal(first!.process, "browser", JSON.stringify(first).slice(0,4000));`))'
+          for i in 1 2 3; do node -e 'const t=Date.now();while(Date.now()-t<25*60e3);' & done
+          end=$((SECONDS+1400)); n=0
+          while [ $SECONDS -lt $end ]; do n=$((n+1))
+            node --test --test-reporter=tap --test-force-exit --test-name-pattern="a wrong total is traced" suite/services.e2e.ts > ../../out/$n.log 2>&1
+            if grep -q '^# fail 0' ../../out/$n.log; then echo "$n ok"; rm ../../out/$n.log; else echo "$n FAIL"; grep -A3 'error:' ../../out/$n.log | cut -c1-4500; fi
+          done
+      - run: mkdir -p out/timelines && cp -r target/spul/timelines/. out/timelines/ || true
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "out-${{ matrix.n }}", path: out }
