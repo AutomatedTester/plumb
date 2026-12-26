@@ -15,6 +15,7 @@
 //! [`Unimplemented`] remains for callers that want an adapter that answers
 //! every call with a tool error.
 
+mod angular;
 mod built;
 pub mod cargo;
 mod commands;
