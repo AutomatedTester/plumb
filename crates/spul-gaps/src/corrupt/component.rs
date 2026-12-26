@@ -70,21 +70,103 @@ impl Block<'_> {
     }
 }
 
-/// Where the tag that starts at `from` ends, past its `>`. One in quotes or
-/// in braces is not its end.
-fn tag_end(source: &str, from: usize) -> Option<usize> {
+/// Where the tag that starts at `from` ends, past its `>`. One in quotes, or
+/// in Svelte's braces, is not its end.
+fn tag_end(framework: Framework, source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
     let mut quote = None;
-    let mut braces = 0usize;
-    for (i, b) in source.bytes().enumerate().skip(from) {
+    let mut at = from;
+    while let Some(&b) = bytes.get(at) {
         match (quote, b) {
+            (_, b'{') if framework == Framework::Svelte => {
+                at = braces_end(source, at)?;
+                continue;
+            }
             (Some(q), _) if b == q => quote = None,
             (Some(_), _) => {}
             (None, b'"' | b'\'') => quote = Some(b),
-            (None, b'{') => braces += 1,
-            (None, b'}') => braces = braces.saturating_sub(1),
-            (None, b'>') if braces == 0 => return Some(i + 1),
+            (None, b'>') => return Some(at + 1),
             _ => {}
         }
+        at += 1;
+    }
+    None
+}
+
+/// Where the braces around code that open at `from` close, past the last.
+/// Those in its strings, comments and regular expressions do not count.
+fn braces_end(source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    // The last character that was no space: a `/` after a value divides.
+    let mut last = b'{';
+    let mut at = from;
+    while let Some(&b) = bytes.get(at) {
+        let start = at;
+        let rest = &bytes[at..];
+        let is_value = last.is_ascii_alphanumeric() || matches!(last, b'_' | b'$' | b')' | b']');
+        at = match b {
+            b'"' | b'\'' | b'`' => string_end(source, at)?,
+            b'/' if rest.starts_with(b"//") => at + source[at..].find('\n')?,
+            b'/' if rest.starts_with(b"/*") => at + source[at..].find("*/")? + 2,
+            b'/' if !is_value && !source[from + 1..at].trim().is_empty() => regex_end(source, at)?,
+            b'{' => {
+                depth += 1;
+                at + 1
+            }
+            b'}' if depth == 1 => return Some(at + 1),
+            b'}' => {
+                depth -= 1;
+                at + 1
+            }
+            _ => at + 1,
+        };
+        if !b.is_ascii_whitespace() && !rest.starts_with(b"//") && !rest.starts_with(b"/*") {
+            last = match b {
+                b'"' | b'\'' | b'`' => b')',
+                // A whole regular expression is a value.
+                b'/' if at > start + 1 => b')',
+                _ => b,
+            };
+        }
+    }
+    None
+}
+
+/// Where the string that starts at `from` ends, past its quote.
+fn string_end(source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let quote = bytes[from];
+    let mut at = from + 1;
+    while let Some(&b) = bytes.get(at) {
+        at = match b {
+            b'\\' => at + 2,
+            _ if b == quote => return Some(at + 1),
+            b'$' if quote == b'`' && bytes.get(at + 1) == Some(&b'{') => {
+                braces_end(source, at + 1)?
+            }
+            _ => at + 1,
+        };
+    }
+    None
+}
+
+/// Where the regular expression that starts at `from` ends, past its last
+/// `/`. One in square brackets is not it.
+fn regex_end(source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut in_brackets = false;
+    let mut at = from + 1;
+    while let Some(&b) = bytes.get(at) {
+        match b {
+            b'\\' => at += 1,
+            b'\n' => return None,
+            b'[' => in_brackets = true,
+            b']' => in_brackets = false,
+            b'/' if !in_brackets => return Some(at + 1),
+            _ => {}
+        }
+        at += 1;
     }
     None
 }
@@ -102,14 +184,14 @@ fn tag_name(source: &str) -> &str {
 /// Where the block `tag` that was opened before `from` is closed: the place
 /// of its last tag, and past it. A template holds templates; what is in any
 /// other block is only text.
-fn closed(source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
+fn closed(framework: Framework, source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
     let mut depth = 1;
     let mut at = from;
     loop {
         at += source[at..].find(['<', '{'])?;
         let rest = &source[at..];
         if rest.strip_prefix("</").is_some_and(|r| tag_name(r) == tag) {
-            let end = tag_end(source, at)?;
+            let end = tag_end(framework, source, at)?;
             depth -= 1;
             if depth == 0 {
                 return Some((at, end));
@@ -122,7 +204,7 @@ fn closed(source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
         } else if rest.starts_with("{{") {
             at += rest.find("}}").map_or(2, |end| end + 2);
         } else if rest.starts_with('<') && !tag_name(&rest[1..]).is_empty() {
-            let end = tag_end(source, at)?;
+            let end = tag_end(framework, source, at)?;
             if tag_name(&rest[1..]) == tag && !source[..end].ends_with("/>") {
                 depth += 1;
             }
@@ -134,12 +216,12 @@ fn closed(source: &str, tag: &str, from: usize) -> Option<(usize, usize)> {
 }
 
 /// The block that starts with a tag at `at`.
-fn block(source: &str, at: usize) -> Option<Block<'_>> {
+fn block(framework: Framework, source: &str, at: usize) -> Option<Block<'_>> {
     let tag = tag_name(&source[at + 1..]);
-    let start = tag_end(source, at)?;
+    let start = tag_end(framework, source, at)?;
     let (end, past) = match source[..start].ends_with("/>") {
         true => (start, start),
-        false => closed(source, tag, start)?,
+        false => closed(framework, source, tag, start)?,
     };
     Some(Block {
         tag,
@@ -161,7 +243,7 @@ fn vue_blocks(source: &str) -> Option<Vec<Block<'_>>> {
         } else if tag_name(&rest[1..]).is_empty() {
             at += 1;
         } else {
-            let block = block(source, at)?;
+            let block = block(Framework::Vue, source, at)?;
             at = block.whole.end;
             out.push(block);
         }
@@ -221,13 +303,13 @@ fn svelte_blocks(source: &str) -> Option<(Vec<Block<'_>>, Vec<&str>)> {
             if tag.is_empty() {
                 at += 1;
             } else if matches!(tag, "script" | "style") || (apart && open.is_empty()) {
-                let block = block(source, at)?;
+                let block = block(Framework::Svelte, source, at)?;
                 at = block.whole.end;
                 if open.is_empty() {
                     out.push(block);
                 }
             } else {
-                at = tag_end(source, at)?;
+                at = tag_end(Framework::Svelte, source, at)?;
                 if !source[..at].ends_with("/>") && !VOID.contains(&tag) {
                     open.push(tag);
                 }
@@ -235,27 +317,6 @@ fn svelte_blocks(source: &str) -> Option<(Vec<Block<'_>>, Vec<&str>)> {
         }
     }
     Some((out, snippets))
-}
-
-/// Where the braces that open at `from` close, past the last. One in quotes
-/// is not counted.
-fn braces_end(source: &str, from: usize) -> Option<usize> {
-    let mut quote = None;
-    let mut depth = 0usize;
-    let mut bytes = source.bytes().enumerate().skip(from);
-    while let Some((i, b)) = bytes.next() {
-        match (quote, b) {
-            (Some(_), b'\\') => drop(bytes.next()),
-            (Some(q), _) if b == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'' | b'`') => quote = Some(b),
-            (None, b'{') => depth += 1,
-            (None, b'}') if depth == 1 => return Some(i + 1),
-            (None, b'}') => depth -= 1,
-            _ => {}
-        }
-    }
-    None
 }
 
 /// `source` with only what is in `kept` left: the rest is spaces, so that
@@ -271,16 +332,28 @@ fn only(source: &str, kept: &[Range<usize>]) -> String {
     String::from_utf8(out).expect("whole characters")
 }
 
-/// `source` without its comments, which are spaces.
-fn without_comments(source: &str) -> String {
+/// `source`, markup alone, without its comments, which are spaces.
+fn without_comments(framework: Framework, source: &str) -> String {
     let mut kept = Vec::new();
-    let mut at = 0;
-    while let Some(from) = source[at..].find("<!--") {
-        kept.push(at..at + from);
-        let end = source[at + from..].find("-->");
-        at = end.map_or(source.len(), |end| at + from + end + 3);
+    let (mut from, mut at) = (0, 0);
+    while let Some(next) = source[at..].find(['<', '{']) {
+        at += next;
+        let rest = &source[at..];
+        let end = if rest.starts_with("<!--") {
+            kept.push(from..at);
+            from = rest.find("-->").map_or(source.len(), |end| at + end + 3);
+            Some(from)
+        } else if let Some(tag) = rest.strip_prefix('<') {
+            let is_tag = !tag_name(tag).is_empty();
+            is_tag.then(|| tag_end(framework, source, at)).flatten()
+        } else if framework == Framework::Svelte {
+            braces_end(source, at)
+        } else {
+            None
+        };
+        at = end.unwrap_or(at + 1);
     }
-    kept.push(at..source.len());
+    kept.push(from..source.len());
     only(source, &kept)
 }
 
@@ -325,8 +398,7 @@ pub(super) fn functions(
     // of what runs once for all of them.
     let (mut made, mut outside) = (None::<usize>, None::<usize>);
     let first = |line: Option<usize>, other: Option<usize>| line.into_iter().chain(other).min();
-    let scripts = || blocks.iter().filter(|b| b.tag == "script");
-    for script in scripts() {
+    for script in blocks.iter().filter(|b| b.tag == "script") {
         let language = match script.attribute("lang") {
             Some("ts") => Language::TypeScript,
             Some("tsx") => Language::Tsx,
@@ -366,9 +438,10 @@ pub(super) fn functions(
                 .collect()
         }
     };
-    let text = without_comments(&only(source, &shown));
+    let text = without_comments(framework, &only(source, &shown));
     let lost = changed.iter().filter(|(after, before)| after > before);
-    let lost: Vec<usize> = lost.map(|(_, before)| *before).collect();
+    // Those that went from the top were before the first line.
+    let lost: Vec<usize> = lost.map(|(_, before)| (*before).max(1)).collect();
     let template = first(
         first_changed(&text, changed),
         first_lost(source, &shown, &lost),
@@ -379,10 +452,13 @@ pub(super) fn functions(
     outside = first(outside, first_changed(&only(source, &stays), changed));
     let is_html =
         |b: &Block| b.tag != "template" || matches!(b.attribute("lang"), None | Some("html"));
-    // A script cannot name a snippet that is hidden.
+    // Nothing outside the markup can name a snippet that is hidden.
+    let names = blocks.iter().filter(|b| b.tag != "style");
     let named = |snippet: &str| {
         let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-        let mut words = scripts().flat_map(|b| source[b.inner.clone()].split(|c| !word(c)));
+        let mut words = names
+            .clone()
+            .flat_map(|b| source[b.whole.clone()].split(|c| !word(c)));
         words.any(|w| w == snippet)
     };
     let can_hide =
