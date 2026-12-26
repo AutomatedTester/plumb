@@ -788,6 +788,7 @@ fn another_request_that_differs_does_not_silence_a_query() {
     let z = build("r7", 1, "sha256:b", "Total £40.00");
     let line = check(&a, &z).first.unwrap().line;
     assert!(line.contains(" while it answered POST /basket: "), "{line}");
+}
 
 /// A service's own work, such as a queue's look for lost jobs, which no
 /// action asked for.
