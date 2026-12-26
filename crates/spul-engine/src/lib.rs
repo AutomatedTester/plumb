@@ -100,7 +100,7 @@ pub struct Wired {
     /// The inputs the tests that open sessions run on, when the build
     /// driver said (see [`Wired::with_dep_hash`]).
     dep_hash: Option<Hash>,
-    /// The harness pages `component.mount` has built.
+    /// The harness pages that `component.mount` opens.
     pages: Arc<components::Pages>,
     /// While recording: whether the snapshots of earlier recordings have
     /// been forgotten.
@@ -434,14 +434,11 @@ impl Wired {
             (i.outcome == ItemOutcome::Pass).then(|| name.to_owned())
         });
         for name in rebuilt {
-            // The build just wrote the page: take it as built at the
-            // node's hash rather than build it again.
-            let (pages, driver, adopted) = (self.pages.clone(), self.driver.clone(), name.clone());
-            let _ = tokio::task::spawn_blocking(move || pages.adopt(&driver, &adopted)).await;
             let built = match components::built(
                 self.pages.clone(),
                 self.driver.clone(),
                 name.clone(),
+                None,
             )
             .await
             {
@@ -676,6 +673,7 @@ impl Engine for Wired {
             self.pages.clone(),
             self.driver.clone(),
             params.component.clone(),
+            self.dep_hash_of(session),
         )
         .await?;
         self.browsers.component_mount(session, params, built).await
