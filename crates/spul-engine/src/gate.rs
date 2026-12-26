@@ -373,6 +373,13 @@ impl SessionGate {
             .collect()
     }
 
+    /// The first request that reached the network without passing the gate,
+    /// as the tool error it is.
+    pub(crate) fn escaped(&self) -> Option<ToolError> {
+        let first = self.interceptor.escaped().into_iter().next();
+        first.map(ToolError::Internal)
+    }
+
     /// The requests so far that fail the test because its tape did not
     /// record them, each named with how it differs.
     pub(crate) async fn unrecorded(&self) -> Vec<String> {
