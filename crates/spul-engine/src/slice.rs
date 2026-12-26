@@ -2110,6 +2110,7 @@ impl Prepared {
                 services: services.collect(),
                 code,
                 now_ms: clock.as_ref().map(|c| c.now()),
+                outside: None,
             },
             Arc::new(steps),
         )
