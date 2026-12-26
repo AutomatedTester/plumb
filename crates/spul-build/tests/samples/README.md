@@ -8,4 +8,5 @@ and link the packages in from this repository's `node_modules`.
 Angular's is a project of its own, with its own lockfile. Its packages are many,
 and its compiler takes an older TypeScript than the rest of this repository.
 Install them with `npm ci --prefix crates/spul-build/tests/samples/angular`.
-The others are not packages, so that Spul does not build them as projects.
+Spul finds it as a project, so it has no scripts to run where those are not
+installed. The others are not packages.
