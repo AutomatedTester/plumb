@@ -134,7 +134,9 @@ from the nearest cause to the deepest, so a changed total on screen reads
 as the pricing service's response that changed and then the query behind
 it that returned another row. It holds at most 32; past that, the ones in
 the middle are left out. Each `Cause` names an event that exists in at
-least one run. An event with no trace has no `causes`.
+least one run. An event with no trace has no `causes`. A query's report
+says which request its service was answering, unless that request or its
+answer is among the causes itself.
 
 ## The reply
 
