@@ -31,7 +31,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 url = "2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util"] }
 tokio-tungstenite.workspace = true
 
 [lints]
