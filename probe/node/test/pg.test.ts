@@ -78,7 +78,6 @@ class Pool {
   }
 }
 
-
 function setup(quiet?: () => boolean) {
   const records: Array<{ body: QueryBody; trace: Trace | undefined }> = [];
   let clock = 0;

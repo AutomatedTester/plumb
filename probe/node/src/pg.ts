@@ -23,8 +23,10 @@ export interface QueryProbe {
   trace: AsyncLocalStorage<Trace | undefined>;
   record(body: QueryBody, trace: Trace | undefined): void;
   now(): number;
-  /** Whether `client` is about to connect, or run a statement, for a library itself, which is left out. */
+  /** Whether what `client` is about to do, connect or run a statement, is a library's own, which is left out. */
   quiet?(client: object): boolean;
+  /** Runs `open` as if nobody asked for it. */
+  unasked?<T>(open: () => T): T;
 }
 
 interface Result {
@@ -59,14 +61,6 @@ function rowsOf(res: unknown): number {
   return r?.rowCount ?? r?.rows?.length ?? 0;
 }
 
-function databaseOf(client: PgClient): string {
-  return client.database || client.connectionParameters?.database || "postgres";
-}
-
-function itemOf(id: string, trace: Trace | undefined): Parameters<Work["add"]>[0] {
-  return trace ? { kind: "message", id, trace_id: trace.trace_id } : { kind: "message", id };
-}
-
 /**
  * Has whoever waits for one of a pool's connections go on where it asked for
  * it, and not where another gave one back. `Pool.query` waits so too. The
@@ -83,13 +77,27 @@ function instrumentPool(pool: { prototype: object }): void {
   };
 }
 
+function databaseOf(client: PgClient): string {
+  return client.database || client.connectionParameters?.database || "postgres";
+}
+
+function itemOf(id: string, trace: Trace | undefined): Parameters<Work["add"]>[0] {
+  return trace ? { kind: "message", id, trace_id: trace.trace_id } : { kind: "message", id };
+}
+
 /** Wraps `Client.prototype.connect` and `query`, which pg's `Pool` uses too. */
 export function instrumentPg(pg: { Client: { prototype: object }; Pool?: { prototype: object } }, probe: QueryProbe): void {
   if (pg.Pool) instrumentPool(pg.Pool);
   const proto = pg.Client.prototype as { connect: Connect; query: Query };
   const connect = proto.connect;
   proto.connect = function (this: PgClient, callback) {
-    if (probe.quiet?.(this)) return connect.call(this, callback);
+    if (probe.quiet?.(this)) {
+      // What a connection tells later comes where it was opened, and another
+      // may use it by then: only whoever waits for it goes on as the library.
+      const waiting = typeof callback === "function" ? AsyncResource.bind(callback) : callback;
+      const open = () => connect.call(this, waiting);
+      return probe.unasked ? probe.unasked(open) : open();
+    }
     const ended = probe.work.add(itemOf(`connect ${databaseOf(this)}`, probe.trace.getStore()));
     // pg says no more of a connection whose client is ended meanwhile.
     this.once?.("end", ended);
