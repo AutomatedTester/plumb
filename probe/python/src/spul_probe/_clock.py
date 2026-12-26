@@ -62,6 +62,15 @@ LIBRARIES = ("aiohttp", "aiohappyeyeballs", "asyncpg", "gunicorn", "httpcore", "
 #: to answer, how old a pooled connection is.
 SERVERS = (
     "aiohttp.worker",
+    "asyncpg.compat",
+    "asyncpg._asyncio_compat",
+    "asyncpg.connect_utils",
+    "asyncpg.connection",
+    "asyncpg.cursor",
+    "asyncpg.pool",
+    "asyncpg.prepared_stmt",
+    "asyncpg.protocol.protocol",
+    "asyncpg.transaction",
     "django.utils.autoreload",
     "django_tasks_db.management.commands.db_worker",
     "gunicorn.arbiter",
@@ -87,7 +96,7 @@ own_time = contextvars.ContextVar("spul_own_time", default=False)
 
 #: What sets a timer on behalf of the code that called it: who that was
 #: decides whose timer it is.
-_BETWEEN = ("asyncio", "anyio", "contextlib", "spul_probe")
+_BETWEEN = ("asyncio", "async_timeout", "anyio", "contextlib", "spul_probe")
 
 #: How long ``clock.advance`` waits for a loop to run one of its timers.
 RUN_TIMEOUT_S = 10.0
