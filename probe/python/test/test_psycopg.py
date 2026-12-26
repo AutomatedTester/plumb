@@ -69,10 +69,10 @@ def execute(kind, *args, **kwargs):
 """ % SRC
 
 
-def run(code):
+def run(code, prelude=PRELUDE):
     """Runs ``code`` after the prelude; returns the JSON it prints."""
     out = subprocess.run(
-        [sys.executable, "-c", PRELUDE + textwrap.dedent(code)],
+        [sys.executable, "-c", prelude + textwrap.dedent(code)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -170,3 +170,55 @@ def test_a_query_that_fails_is_not_recorded_nor_left_as_work():
         """
     )
     assert out == ["gone", [], []]
+
+
+@pytest.mark.parametrize("kind", ["Connection", "AsyncConnection"])
+def test_a_connection_that_is_being_opened_outlives_a_move_of_the_clock(kind):
+    # The server answers in real time, so how long to wait for it is real
+    # time too: a minute that a test moves the clock is no slow server.
+    moved, error, took = run(
+        """
+        import asyncio, json, socket, sys, threading
+        sys.path.insert(0, SRC)
+        from spul_probe import _clock
+
+        class Hooks:
+            busy = staticmethod(lambda: False)
+            begin = staticmethod(lambda id: lambda: None)
+            changed = staticmethod(lambda: None)
+
+        # As in a service, where the clock is there before psycopg is.
+        clock = _clock.VirtualClock(1000.0, 7, Hooks())
+        _clock.install(clock, lambda api, detail=None: None)
+        import psycopg
+
+        server = socket.create_server(("127.0.0.1", 0))
+        conninfo = "host=127.0.0.1 port=%d user=postgres sslmode=disable connect_timeout=2" % server.getsockname()[1]
+        ended = []
+
+        def connect():
+            began = _clock._real_monotonic()
+            try:
+                if KIND == "Connection":
+                    psycopg.Connection.connect(conninfo)
+                else:
+                    loop = asyncio.SelectorEventLoop()
+                    loop.run_until_complete(psycopg.AsyncConnection.connect(conninfo))
+            except psycopg.OperationalError as e:
+                ended.append(type(e).__name__)
+            ended.append(_clock._real_monotonic() - began)
+
+        thread = threading.Thread(target=connect, daemon=True)
+        thread.start()
+        taken = server.accept()
+        clock.advance(61_000.0)
+        thread.join(0.5)
+        moved = list(ended)
+        thread.join(10)
+        print(json.dumps([moved, *(ended or ["still connecting", 0])]))
+        """.replace("KIND", repr(kind)).replace("SRC", repr(SRC)),
+        prelude="",
+    )
+    assert moved == [], "the move ended it"
+    assert error == "ConnectionTimeout"
+    assert 1.5 < took < 9
