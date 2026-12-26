@@ -58,6 +58,41 @@ const FRAMED: &str = "<!doctype html><title>Framed</title><h1></h1>\
     }\
     </script>";
 
+/// Answers a step back by going elsewhere, as an app does whose person has
+/// signed out.
+const GUARDED: &str = "<!doctype html><title>Guarded</title>\
+    <button onclick=\"history.pushState(null, '', '/guarded?on')\">On</button>\
+    <script>addEventListener('popstate', () => location.replace('/slow/Login'))</script>";
+
+/// Loads its second screen again by itself, later than Spul waits for.
+const RESTLESS: &str = "<!doctype html><title>Restless</title><h1></h1>\
+    <button onclick=\"history.pushState(null, '', '/restless?on'); show()\">On</button>\
+    <script>\
+    const show = async () => {\
+      await fetch('/slow/name');\
+      document.querySelector('h1').textContent = location.search ? 'Second' : 'First';\
+    };\
+    addEventListener('popstate', show);\
+    show();\
+    if (performance.getEntriesByType('navigation')[0].type !== 'reload')\
+      setTimeout(() => location.reload(), 5500);\
+    </script>";
+
+/// A frame of its own history, busy enough to hear of a step late.
+const SCREENS: &str = "<!doctype html><title>Screens</title><script>\
+    const show = async () => {\
+      await fetch('/name');\
+      top.postMessage(location.search ? 'Second' : 'First', '*');\
+    };\
+    addEventListener('popstate', show);\
+    addEventListener('message', () => { history.pushState(null, '', '?on'); show(); });\
+    show();\
+    setInterval(() => {\
+      const end = performance.now() + 75;\
+      while (performance.now() < end);\
+    }, 80);\
+    </script>";
+
 /// Serves the pages above, and `/page/<title>`, whose link leads to the URL
 /// in its query. It takes `/slow/<title>` a
 /// while to come, also when it is gone back to: a page with an `unload`
@@ -79,6 +114,23 @@ async fn serve() -> u16 {
                     "app" => APP.to_owned(),
                     "stubborn" => STUBBORN.to_owned(),
                     "framed" => FRAMED.to_owned(),
+                    "guarded" => GUARDED.to_owned(),
+                    "restless" => RESTLESS.to_owned(),
+                    "screens" => SCREENS.to_owned(),
+                    "around" => format!(
+                        "<!doctype html><title>Around</title>\
+                         <button onclick='on()'>On</button><h1></h1>\
+                         <script>\
+                         const [heading] = document.getElementsByTagName('h1');\
+                         addEventListener('message', (e) => {{ heading.textContent = e.data; }});\
+                         async function on() {{\
+                           while (!heading.textContent) await fetch('/name');\
+                           frames[0].postMessage('on', '*');\
+                           while (heading.textContent !== 'Second') await fetch('/name');\
+                         }}\
+                         </script>\
+                         <iframe src='{query}/screens'></iframe>"
+                    ),
                     "name" if query.is_empty() => "Catalogue".to_owned(),
                     "name" => "Basket".to_owned(),
                     _ => format!(
@@ -303,6 +355,75 @@ async fn a_step_can_move_only_a_frame() {
         app.goes("back", "First").await;
     }
     app.end().await;
+}
+
+/// A page with frames is asked for its frames' history too, so it need not
+/// go and see, which would lose what was done on it.
+#[tokio::test]
+async fn a_first_page_whose_frame_has_moved_stays_as_it_is() {
+    let Some(app) = App::start().await else {
+        return;
+    };
+    let port = serve().await;
+    app.open(&format!("http://127.0.0.1:{port}/framed?")).await;
+    app.tap("button", "Turn").await;
+    app.goes("back", "First").await;
+    let pages = |events: Vec<Value>| {
+        let asked = |e: &&Value| {
+            let url = e["body"]["url"].as_str().unwrap_or_default();
+            e["body"]["phase"] == "request" && url.ends_with("/framed?")
+        };
+        events.iter().filter(asked).count()
+    };
+    app.goes_nowhere("back").await;
+    assert_eq!(pages(app.events().await), 1, "the page was loaded again");
+    app.goes("forward", "Second").await;
+    app.end().await;
+}
+
+#[tokio::test]
+async fn a_step_within_a_frame_of_another_site_settles_once_the_frame_has_made_it() {
+    let Some(app) = App::start().await else {
+        return;
+    };
+    let port = serve().await;
+    app.open(&format!(
+        "http://127.0.0.1:{port}/around?http://localhost:{port}"
+    ))
+    .await;
+    app.tap("button", "On").await;
+    for _ in 0..5 {
+        app.goes("back", "First").await;
+        app.goes("forward", "Second").await;
+    }
+    app.end().await;
+}
+
+#[tokio::test]
+async fn a_step_the_app_answers_by_going_elsewhere_settles_there() {
+    let Some(app) = App::start().await else {
+        return;
+    };
+    let port = serve().await;
+    app.open(&format!("http://127.0.0.1:{port}/guarded")).await;
+    app.tap("button", "On").await;
+    app.goes("back", "Login").await;
+    assert_eq!(app.end().await, RunOutcome::Pass);
+}
+
+#[tokio::test]
+async fn a_page_that_loaded_again_by_itself_does_not_pass_for_the_step() {
+    let Some(app) = App::start().await else {
+        return;
+    };
+    let port = serve().await;
+    app.open(&format!("http://127.0.0.1:{port}/restless")).await;
+    app.tap("button", "On").await;
+    app.shows("Second").await;
+    // Until the page has loaded again, behind the test's back.
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    app.goes("back", "First").await;
+    assert_eq!(app.end().await, RunOutcome::Pass);
 }
 
 #[tokio::test]
