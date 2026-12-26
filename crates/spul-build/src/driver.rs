@@ -130,9 +130,9 @@ impl Driver {
     }
 
     /// A driver with an adapter for each ecosystem found at the root: Cargo
-    /// for a `Cargo.toml`, npm for a `package.json` with workspaces, Python
-    /// for any `pyproject.toml` project under the root and Ruby for any
-    /// `Gemfile` there. The components
+    /// for a `Cargo.toml`, npm for any JavaScript project at or below the
+    /// root, Python for any `pyproject.toml` project there and Ruby for any
+    /// `Gemfile`. The components
     /// adapter is always there, as `spul.toml` may declare one later.
     pub fn for_repo(root: impl Into<PathBuf>) -> Driver {
         Driver::new(root).with_adapters_found()
@@ -186,12 +186,9 @@ impl Driver {
         if root.join("Cargo.toml").is_file() {
             driver = driver.with_adapter(Cargo::new(&root));
         }
-        let has_workspaces = std::fs::read_to_string(root.join("package.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .is_some_and(|v| v.get("workspaces").is_some());
-        if has_workspaces {
-            driver = driver.with_adapter(Npm::new(&root));
+        let npm = Npm::new(&root);
+        if npm.has_projects() {
+            driver = driver.with_adapter(npm);
         }
         let python = Python::new(&root);
         if python.has_projects() {
@@ -2224,9 +2221,17 @@ mod tests {
         fs::write(t.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
         assert_eq!(
             Driver::for_repo(t.path()).adapters(),
+            ["cargo", "npm", "components"]
+        );
+        // One with a lockfile is a project wherever it is.
+        fs::remove_file(t.path().join("package.json")).unwrap();
+        fs::create_dir_all(t.path().join("web")).unwrap();
+        fs::write(t.path().join("web/package.json"), r#"{"name":"x"}"#).unwrap();
+        assert_eq!(
+            Driver::for_repo(t.path()).adapters(),
             ["cargo", "components"]
         );
-        fs::write(t.path().join("package.json"), r#"{"workspaces":["a"]}"#).unwrap();
+        fs::write(t.path().join("web/yarn.lock"), "").unwrap();
         assert_eq!(
             Driver::for_repo(t.path()).adapters(),
             ["cargo", "npm", "components"]
