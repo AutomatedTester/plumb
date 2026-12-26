@@ -251,6 +251,14 @@ pub(crate) fn reads(
     Ok(reads)
 }
 
+/// Whether a directory is at `path`, which can be any text. Windows says that one
+/// is at `src/ `, as it leaves out a space or a dot at the end of a name, but
+/// cannot list it.
+fn is_listed(path: &Path) -> bool {
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    path.is_dir() && !std::fs::read_dir(path).is_err_and(missing)
+}
+
 /// The files directly in `dir`.
 fn list(dir: &Path) -> ToolResult<Vec<PathBuf>> {
     let mut found = Vec::new();
@@ -349,7 +357,7 @@ impl Project<'_> {
                         from.extend(self.roots.clone());
                     }
                     let found = from.iter().map(|base| normalize(&base.join(&path)));
-                    let found = found.filter(|f| f.starts_with(self.root) && f.is_dir());
+                    let found = found.filter(|f| f.starts_with(self.root) && is_listed(f));
                     for found in found.collect::<Vec<_>>() {
                         match setting {
                             "root" => {
@@ -380,7 +388,7 @@ impl Project<'_> {
                     continue;
                 }
                 let apart = !named.starts_with(self.package) && !self.package.starts_with(&named);
-                if apart && named.is_dir() {
+                if apart && is_listed(&named) {
                     dirs.insert(named);
                 } else if named.is_file() {
                     found.push(named);
