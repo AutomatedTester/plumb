@@ -28,7 +28,7 @@ use std::path::{Component, Path, PathBuf};
 
 use spul_protocol::{
     tool::{ToolError, ToolResult},
-    world::{Fixture, World},
+    world::{Fault, Fixture, World},
 };
 
 use crate::npm::{imports, package_of, SOURCE_EXTENSIONS};
@@ -97,6 +97,11 @@ pub fn targets(root: &Path, world: &World, known: &BTreeSet<String>) -> ToolResu
     for (name, fixture) in fixtures(world) {
         if let Some(problem) = fixture.response.problem() {
             return Err(internal(format!("spul.toml: fixture {name}: {problem}")));
+        }
+    }
+    for fault in faults(world) {
+        if let Some(problem) = fault.problem() {
+            return Err(internal(format!("spul.toml: a fault: {problem}")));
         }
     }
     for (name, sources) in fixture_sources(world) {
@@ -219,6 +224,13 @@ fn fixtures(world: &World) -> impl Iterator<Item = (&String, &Fixture)> {
     let overrides = world.overrides.iter().flatten();
     let overridden = overrides.filter_map(|o| o.fixtures.as_ref());
     world.fixtures.iter().chain(overridden).flatten()
+}
+
+/// The table's faults, then each override's list, which replaces it.
+fn faults(world: &World) -> impl Iterator<Item = &Fault> {
+    let overrides = world.overrides.iter().flatten();
+    let overridden = overrides.filter_map(|o| o.faults.as_ref());
+    world.faults.iter().chain(overridden).flatten()
 }
 
 /// Where a fixture's answers come from, relative to `spul.toml`.
