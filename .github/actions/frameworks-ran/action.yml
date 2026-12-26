@@ -11,6 +11,10 @@ inputs:
     description: The shop's stack, such as rails. Without it, each server sample
     default: ""
 
+  previous:
+    description: Whether the shop was on its framework's previous major version
+    default: "false"
+
 runs:
   using: composite
   steps:
@@ -18,12 +22,14 @@ runs:
       env:
         BROWSER: ${{ inputs.browser }}
         SHOP: ${{ inputs.shop }}
+        PREVIOUS: ${{ inputs.previous }}
       run: |
         os=$(echo "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
-        node examples/shop/scripts/frameworks.ts record --out frameworks-ran --os "$os" --browser "$BROWSER" ${SHOP:+"shop-$SHOP"}
+        if [ "$PREVIOUS" = true ]; then previous=(--previous); else previous=(); fi
+        node examples/shop/scripts/frameworks.ts record --out frameworks-ran --os "$os" --browser "$BROWSER" "${previous[@]}" ${SHOP:+"shop-$SHOP"}
     - uses: actions/upload-artifact@v4
       with:
-        name: frameworks-ran-${{ inputs.shop || 'samples' }}-${{ runner.os }}-${{ inputs.browser }}
+        name: frameworks-ran-${{ inputs.shop || 'samples' }}-${{ runner.os }}-${{ inputs.browser }}${{ inputs.previous == 'true' && '-previous' || '' }}
         path: frameworks-ran
         retention-days: 7
         if-no-files-found: ignore
