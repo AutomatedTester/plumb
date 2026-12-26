@@ -8,8 +8,9 @@ import { opener, test, type Stack } from "./harness.ts";
 import type { Shop } from "./shop.ts";
 
 /** Registers the test. With `bug`, BULK takes 5% off a basket of £119.85
- * where it should take 10%. `query` is the one that `bug` changes the
- * answer of. */
+ * where it should take 10%. `query` is what
+ * the first divergence has to say: the query that `bug` changes, and the
+ * request it was for. */
 export function pricingBug(stack: Stack, bug: Bug, query: RegExp): void {
   const open = opener(stack);
 
@@ -32,9 +33,6 @@ export function pricingBug(stack: Stack, bug: Bug, query: RegExp): void {
 
     const { outcome, first } = await open.compare(run, baseline);
     assert.equal(outcome, "diverged");
-    // What a person sees first is wrong because of the request, and that
-    // because of the query.
-    assert.equal(first!.process, "browser", first!.line);
     assert.match(first!.line, query);
   });
 }
