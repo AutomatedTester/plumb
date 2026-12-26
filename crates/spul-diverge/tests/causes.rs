@@ -725,4 +725,15 @@ fn a_long_text_is_shown_where_it_differs() {
             && line.ends_with("DESC LIMIT $2\""),
         "{line}"
     );
+
+    // The screen can be the same: then the query is what differs first.
+    let z = basket("r7", &ordered("DESC"), 1, "Total £42.00");
+    let line = check(&a, &z).first.unwrap().line;
+    assert!(
+        line.starts_with("event 4 (service): service:pricing's query SELECT ")
+            && line.contains("… while it answered POST /basket: statement is \"…")
+            && line.contains("ASC LIMIT $2\"; the baseline r7 had \"…")
+            && line.ends_with("DESC LIMIT $2\" at event 4"),
+        "{line}"
+    );
 }
